@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""SPECTRE-style online benchmark client for SGLang.
+
+Requests arrive according to a Poisson process and are admitted through a
+client-side FIFO concurrency cap. Prompts come from converted ShareGPT JSONL,
+are truncated by tokenizer length, and use greedy fixed-length decoding.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import random
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_DATASET = ROOT / "dataset" / "sharegpt.jsonl"
+DEFAULT_LOAD_POINTS = "4:2:16,8:4:32,16:8:64,32:16:128,64:32:256,128:64:512"
+
+
+@dataclass(frozen=True)
+class LoadPoint:
+    max_concurrency: int
+    request_rate_rps: float
+    num_requests: int
+
+
+def parse_load_points(value: str) -> list[LoadPoint]:
+    points = []
+    for chunk in value.split(","):
+        fields = chunk.strip().split(":")
+        if len(fields) != 3:
+            raise ValueError(f"bad load point {chunk!r}; expected concurrency:qps:num_requests")
+        point = LoadPoint(int(fields[0]), float(fields[1]), int(fields[2]))
+        if point.max_concurrency < 1 or point.request_rate_rps <= 0 or point.num_requests < 1:
+            raise ValueError(f"invalid load point {chunk!r}")
+        points.append(point)
+    return points
+
+
+@dataclass
+class RequestResult:
+    request_index: int
+    scheduled_offset_s: float
+    dispatch_offset_s: float
+    ttft_s: float | None
+    e2e_s: float | None
+    completion_offset_s: float | None
+    stream_close_s: float
+    tpot_s: float | None
+    completion_tokens: int | None
+    prompt_tokens: int | None
+    accept_length: float | None
+    server_accept_length: float | None
+    dcut_keep_ratio: float | None
+    spec_verify_ct: int | None
+    spec_num_correct_drafts: int | None
+    error: str | None = None
+
+
+@dataclass
+class PointSummary:
+    label: str
+    max_concurrency: int
+    request_rate_rps: float
+    num_requests: int
+    completed: int
+    measurement_duration_s: float
+    output_throughput_tok_s: float
+    request_throughput_req_s: float
+    ttft_p50_s: float | None
+    ttft_p99_s: float | None
+    mean_tpot_s: float | None
+    tpot_p50_s: float | None
+    tpot_p90_s: float | None
+    tpot_p99_s: float | None
+    mean_accept_length: float | None
+    request_mean_accept_length: float | None
+    accept_length_p50: float | None
+    accept_length_p90: float | None
+    accept_length_p99: float | None
+    mean_dcut_keep_ratio: float | None
+    weighted_dcut_keep_ratio: float | None
+    spec_metric_requests: int
+    total_spec_verify_ct: int
+    total_spec_num_correct_drafts: int
+    peak_active: int
+    max_queue: int
+    arrivals_at_cap: int
+
+
+class MetricState:
+    def __init__(self) -> None:
+        self.first_token_s = self.last_token_s = None
+        self.completion_tokens = self.prompt_tokens = None
+        self.server_accept_length = self.dcut_keep_ratio = None
+        self.spec_verify_ct = self.spec_num_correct_drafts = None
+        self.finish_reason = None
+        self.finished = False
+
+    def observe(self, meta: dict, elapsed: float) -> None:
+        n = meta.get("completion_tokens")
+        if isinstance(n, int) and n >= 0:
+            previous = self.completion_tokens or 0
+            if n < previous:
+                raise ValueError("completion_tokens decreased")
+            if n > previous:
+                self.first_token_s = self.first_token_s or elapsed
+                self.last_token_s = elapsed
+            self.completion_tokens = n
+        p = meta.get("prompt_tokens")
+        if isinstance(p, int) and p >= 0:
+            self.prompt_tokens = p
+        for field in ("spec_verify_ct", "spec_num_correct_drafts"):
+            value = meta.get(field)
+            if isinstance(value, int) and value >= 0:
+                old = getattr(self, field)
+                if old is not None and value < old:
+                    raise ValueError(f"{field} decreased")
+                setattr(self, field, value)
+        if meta.get("spec_accept_length") is not None:
+            self.server_accept_length = float(meta["spec_accept_length"])
+        if meta.get("spec_dcut_keep_ratio") is not None:
+            self.dcut_keep_ratio = float(meta["spec_dcut_keep_ratio"])
+        if meta.get("finish_reason") is not None:
+            self.finish_reason = meta["finish_reason"]
+            self.finished = True
+
+    @property
+    def accept_length(self):
+        if not self.spec_verify_ct or self.spec_num_correct_drafts is None:
+            return None
+        return (self.spec_num_correct_drafts + self.spec_verify_ct) / self.spec_verify_ct
+
+    @property
+    def tpot_s(self):
+        if self.first_token_s is None or self.last_token_s is None or not self.completion_tokens or self.completion_tokens <= 1:
+            return None
+        return (self.last_token_s - self.first_token_s) / (self.completion_tokens - 1)
+
+    def error(self, expected_tokens: int) -> str | None:
+        if not self.finished:
+            return "stream ended without finish_reason"
+        if self.completion_tokens != expected_tokens:
+            return f"completion_tokens={self.completion_tokens}, expected={expected_tokens}"
+        reason = self.finish_reason.get("type") if isinstance(self.finish_reason, dict) else self.finish_reason
+        if reason != "length":
+            return f"unexpected finish_reason type {reason!r}"
+        return None
+
+
+def percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    values = sorted(values)
+    position = (len(values) - 1) * q
+    lo, hi = math.floor(position), math.ceil(position)
+    return values[lo] if lo == hi else values[lo] * (hi - position) + values[hi] * (position - lo)
+
+
+async def iter_sse_data(response: httpx.Response):
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        buffer.extend(chunk)
+        while True:
+            indexes = [i for i in (buffer.find(b"\n\n"), buffer.find(b"\r\n\r\n")) if i >= 0]
+            if not indexes:
+                break
+            boundary = min(indexes)
+            delimiter = 4 if buffer[boundary:boundary + 4] == b"\r\n\r\n" else 2
+            event = bytes(buffer[:boundary]).replace(b"\r\n", b"\n")
+            del buffer[:boundary + delimiter]
+            lines = [line[5:].lstrip() for line in event.split(b"\n") if line.startswith(b"data:")]
+            if lines:
+                yield b"\n".join(lines)
+    if buffer.strip(b"\r\n"):
+        raise ValueError("incomplete SSE event")
+
+
+def render_chat(tokenizer, user_text: str) -> str:
+    """Apply the target chat template with thinking off (Qwen3 default is on)."""
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": user_text}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+
+
+def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer) -> list[str]:
+    prompts = []
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("category") != "conversation":
+                continue
+            turns = row.get("turns") or []
+            if not turns or not isinstance(turns[0], str):
+                continue
+            text = turns[0].strip()
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            if len(ids) > max_tokens:
+                text = tokenizer.decode(ids[:max_tokens], skip_special_tokens=True)
+            if text:
+                prompts.append(render_chat(tokenizer, text))
+            if len(prompts) >= limit:
+                break
+    if len(prompts) < limit:
+        raise RuntimeError(f"only {len(prompts)} prompts available in {path}, need {limit}")
+    return prompts
+
+
+async def request_once(client, prompt, index, scheduled, benchmark_started, config):
+    metrics = MetricState()
+    started = time.perf_counter()
+    dispatch = started - benchmark_started
+    error = None
+    try:
+        payload = {"text": prompt, "sampling_params": {"temperature": config.temperature, "max_new_tokens": config.max_tokens, "ignore_eos": True}, "stream": True}
+        async with client.stream("POST", "/generate", json=payload) as response:
+            response.raise_for_status()
+            async for raw in iter_sse_data(response):
+                if not raw or raw.strip() == b"[DONE]":
+                    continue
+                chunk = json.loads(raw)
+                metrics.observe(chunk.get("meta_info") or {}, time.perf_counter() - started)
+    except Exception as exc:  # noqa: BLE001
+        error = repr(exc)
+    close = time.perf_counter() - started
+    error = error or metrics.error(config.max_tokens)
+    completion_offset = dispatch + metrics.last_token_s if error is None and metrics.last_token_s is not None else None
+    return RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error)
+
+
+async def run_point(config, point, prompts):
+    rng = random.Random(config.seed)
+    arrivals, offset = [], 0.0
+    for _ in range(point.num_requests):
+        offset += rng.expovariate(point.request_rate_rps)
+        arrivals.append(offset)
+    count = min(point.max_concurrency, point.num_requests)
+    queue, results = asyncio.Queue(), []
+    active = peak_active = max_queue = arrivals_at_cap = 0
+    clients = [httpx.AsyncClient(base_url=config.url, timeout=httpx.Timeout(config.request_timeout_s), limits=httpx.Limits(max_connections=1, max_keepalive_connections=1)) for _ in range(count)]
+    started = time.perf_counter()
+
+    async def worker(client):
+        nonlocal active, peak_active
+        while True:
+            item = await queue.get()
+            if item is None:
+                queue.task_done(); return
+            prompt, index, scheduled = item
+            active += 1; peak_active = max(peak_active, active)
+            try:
+                results.append(await request_once(client, prompt, index, scheduled, started, config))
+            finally:
+                active -= 1; queue.task_done()
+
+    try:
+        tasks = [asyncio.create_task(worker(client)) for client in clients]
+        for index, (prompt, scheduled) in enumerate(zip(prompts[:point.num_requests], arrivals)):
+            delay = started + scheduled - time.perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            depth = queue.qsize()
+            arrivals_at_cap += int(active >= point.max_concurrency or depth > 0)
+            max_queue = max(max_queue, depth)
+            queue.put_nowait((prompt, index, scheduled))
+        for _ in clients:
+            queue.put_nowait(None)
+        await queue.join(); await asyncio.gather(*tasks)
+    finally:
+        await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)
+
+    results.sort(key=lambda item: item.request_index)
+    good = [item for item in results if item.error is None]
+    duration = max((item.completion_offset_s for item in good if item.completion_offset_s is not None), default=time.perf_counter() - started)
+    total_tokens = sum(item.completion_tokens or 0 for item in good)
+    ttft = [item.ttft_s for item in good if item.ttft_s is not None]
+    tpot = [item.tpot_s for item in good if item.tpot_s is not None]
+    spec = [item for item in good if item.spec_verify_ct and item.spec_num_correct_drafts is not None]
+    accepts = [item.accept_length for item in spec if item.accept_length is not None]
+    dcut = [item for item in spec if item.dcut_keep_ratio is not None]
+    verify = sum(item.spec_verify_ct or 0 for item in spec)
+    correct = sum(item.spec_num_correct_drafts or 0 for item in spec)
+    summary = PointSummary(config.label, point.max_concurrency, point.request_rate_rps, point.num_requests, len(good), duration, total_tokens / duration if duration else 0, len(good) / duration if duration else 0, percentile(ttft, .5), percentile(ttft, .99), sum(tpot) / len(tpot) if tpot else None, percentile(tpot, .5), percentile(tpot, .9), percentile(tpot, .99), (correct + verify) / verify if verify else None, sum(accepts) / len(accepts) if accepts else None, percentile(accepts, .5), percentile(accepts, .9), percentile(accepts, .99), sum(item.dcut_keep_ratio for item in dcut) / len(dcut) if dcut else None, sum((item.dcut_keep_ratio or 0) * (item.spec_verify_ct or 0) for item in dcut) / sum(item.spec_verify_ct or 0 for item in dcut) if dcut and sum(item.spec_verify_ct or 0 for item in dcut) else None, len(spec), verify, correct, peak_active, max_queue, arrivals_at_cap)
+    return results, summary
+
+
+async def warmup(config, prompt):
+    async with httpx.AsyncClient(base_url=config.url, timeout=httpx.Timeout(config.request_timeout_s)) as client:
+        for _ in range(4):
+            response = await client.post("/generate", json={"text": prompt, "sampling_params": {"temperature": 0, "max_new_tokens": 32, "ignore_eos": True}})
+            response.raise_for_status()
+    await asyncio.sleep(config.cooldown_s)
+
+
+async def main_async(config):
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(config.tokenizer, revision=config.tokenizer_revision, trust_remote_code=True)
+    prompts = load_prompts(Path(config.dataset), max(p.num_requests for p in config.points), config.prompt_max_tokens, tokenizer)
+    output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
+    await warmup(config, prompts[0])
+    summaries = []
+    for point in config.points:
+        results, summary = await run_point(config, point, prompts)
+        summaries.append(summary)
+        with (output / f"{config.label}_c{point.max_concurrency}.jsonl").open("w") as handle:
+            for result in results:
+                handle.write(json.dumps(asdict(result)) + "\n")
+        print(json.dumps(asdict(summary), indent=2), flush=True)
+        await asyncio.sleep(config.cooldown_s)
+    (output / f"{config.label}_summary.json").write_text(json.dumps([asdict(item) for item in summaries], indent=2))
+    return summaries
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--label", required=True)
+    parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
+    parser.add_argument("--tokenizer", default="Qwen/Qwen3-8B")
+    parser.add_argument("--tokenizer-revision", default="main")
+    parser.add_argument("--load-points", default=DEFAULT_LOAD_POINTS)
+    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--prompt-max-tokens", type=int, default=2048)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--request-timeout-s", type=float, default=1800.0)
+    parser.add_argument("--cooldown-s", type=float, default=10.0)
+    parser.add_argument("--output-dir", default=str(ROOT / "results"))
+    config = parser.parse_args(); config.points = parse_load_points(config.load_points)
+    summaries = asyncio.run(main_async(config))
+    incomplete = [item for item in summaries if item.completed != item.num_requests]
+    if incomplete:
+        raise SystemExit("benchmark completed with failed requests: " + ", ".join(f"C={x.max_concurrency}: {x.completed}/{x.num_requests}" for x in incomplete))
+
+
+if __name__ == "__main__":
+    main()

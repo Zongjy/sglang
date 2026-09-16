@@ -455,6 +455,14 @@ class Envs:
     # reaches this many requests (0 = first decode batch). Lets a batch-size bench
     # capture steady-state full-admission decode steps instead of the ramp-up.
     SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS = EnvInt(0)
+    # CUDA-event per-phase timing for speculative workers (draft / verify /
+    # draft_extend). Stats drain on demand via the scheduler internal state.
+    SGLANG_SPEC_PHASE_PROF = EnvBool(False)
+    # Restrict every draft/verify forward (and CUDA-graph capture/replay) to a
+    # green-context stream that owns this many SMs. 0 = off. Used to measure
+    # η_intra = T_verify(sm_v) / T_verify(full). Requires
+    # --disable-overlap-schedule so capture and replay stay on that stream.
+    SGLANG_SPEC_GREENCTX_SMS = EnvInt(0)
     SGLANG_ENABLE_NVTX_SCHEDULER = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_ENABLE_NVTX"
     )

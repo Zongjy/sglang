@@ -110,6 +110,7 @@ from sglang.srt.speculative.spec_utils import (
     select_top_k_tokens,
     spec_stage_span,
 )
+from sglang.srt.speculative.phase_profiler import spec_phase_record
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -1342,11 +1343,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     speculative_moe_backend_context(),
                     speculative_moe_a2a_backend_context(),
                     spec_stage_span("draft"),
+                    spec_phase_record("draft"),
                 ):
                     verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+            with spec_phase_record("verify"):
+                batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1363,6 +1366,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     speculative_moe_backend_context(),
                     speculative_moe_a2a_backend_context(),
                     spec_stage_span("draft_extend"),
+                    spec_phase_record("draft_extend"),
                 ):
                     self.draft_worker._draft_extend_for_decode(batch, batch_output)
 

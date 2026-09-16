@@ -1091,9 +1091,23 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
+    def maybe_init_spec_greenctx(self):
+        from sglang.srt.speculative.dt_mux_context import maybe_init_spec_greenctx_sms
+
+        stream = maybe_init_spec_greenctx_sms(gpu_id=self.ps.gpu_id)
+        self.spec_greenctx_stream = stream
+        if stream is not None and self.enable_overlap:
+            raise RuntimeError(
+                "SGLANG_SPEC_GREENCTX_SMS requires --disable-overlap-schedule "
+                "(CUDA-graph capture and replay must stay on the greenctx stream)"
+            )
+
     def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
+        # After the device is set, before graph capture: install the restricted
+        # SM stream as the process-wide capture stream when measuring η_intra.
+        self.maybe_init_spec_greenctx()
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
@@ -1108,7 +1122,14 @@ class Scheduler(
 
         model_runner = self.tp_worker.model_runner
         device_module = torch.get_device_module(model_runner.device)
-        self.schedule_stream = None if use_mlx() else device_module.Stream(priority=0)
+        if self.spec_greenctx_stream is not None:
+            # Capture already used this stream (installed as cuda_graph_capture).
+            # Replay must stay on the same greenctx so η_intra is well-defined.
+            self.schedule_stream = self.spec_greenctx_stream
+        else:
+            self.schedule_stream = (
+                None if use_mlx() else device_module.Stream(priority=0)
+            )
         # Match run_batch / _pp_launch_batch so warmup allocations stay reusable.
         forward_stream = (
             model_runner.forward_stream
@@ -1874,13 +1895,16 @@ class Scheduler(
             # stream aliases forward_stream, which would eliminate scheduler
             # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
             # other accelerators (e.g. NPU/XPU) skip the alias check.
-            _redraws = 0
-            while (
-                self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream
-                and _redraws < 64
-            ):
-                self.schedule_stream = self.device_module.Stream(priority=0)
-                _redraws += 1
+            # Skip when a spec greenctx stream is installed: capture and replay
+            # must stay on that stream.
+            if self.spec_greenctx_stream is None:
+                _redraws = 0
+                while (
+                    self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream
+                    and _redraws < 64
+                ):
+                    self.schedule_stream = self.device_module.Stream(priority=0)
+                    _redraws += 1
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_cuda() or envs.SGLANG_ENABLE_WAR_BARRIER.get()
@@ -5019,6 +5043,13 @@ class Scheduler(
                 self.metrics_reporter.spec_total_num_accept_tokens
                 / self.metrics_reporter.spec_total_num_forward_ct
             )
+
+        if not self.spec_algorithm.is_none():
+            from sglang.srt.speculative.phase_profiler import spec_phase_profiler
+
+            spec_phase_prof = spec_phase_profiler.collect()
+            if spec_phase_prof is not None:
+                ret["spec_phase_prof"] = spec_phase_prof
 
         if RECORD_STEP_TIME:
             ret["step_time_dict"] = self.metrics_reporter.step_time_dict

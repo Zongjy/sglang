@@ -53,6 +53,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.phase_profiler import spec_phase_begin, spec_phase_end
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -2327,6 +2328,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         device = self.device
 
         # --- 1) Draft a fixed block with the draft model.
+        spec_phase_begin("draft")
         target_model = self.target_worker.model_runner.model
         embed_module = unwrap_lora_layer(
             _resolve_dflash_embedding_module(self.draft_model, target_model)
@@ -2579,6 +2581,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        spec_phase_end("draft")
+        spec_phase_begin("verify")
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2759,6 +2764,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bonus_tokens=bonus,
             new_seq_lens=new_seq_lens,
         )
+
+        spec_phase_end("verify")
 
         return GenerationBatchResult(
             logits_output=logits_output,

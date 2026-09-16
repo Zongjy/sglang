@@ -283,3 +283,5 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+benchmark/spec_dec/results/
