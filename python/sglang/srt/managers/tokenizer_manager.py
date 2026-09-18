@@ -2882,6 +2882,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 meta_info["spec_num_correct_drafts"] = num_correct_drafts
                 meta_info["spec_num_proposed_drafts"] = num_proposed_drafts
                 meta_info["spec_verify_ct"] = recv_obj.spec_verify_ct[i]
+                dcut_kept = getattr(recv_obj, "spec_num_dcut_verify_tokens", None)
+                if dcut_kept is not None and len(dcut_kept) > i and dcut_kept[i] > 0:
+                    total = (
+                        recv_obj.spec_verify_ct[i]
+                        * get_spec().speculative_num_draft_tokens
+                    )
+                    meta_info["spec_dcut_kept_tokens"] = dcut_kept[i]
+                    meta_info["spec_dcut_total_tokens"] = total
+                    meta_info["spec_dcut_keep_ratio"] = dcut_kept[i] / total
 
                 if (
                     getattr(recv_obj, "spec_num_cap_tokens", None) is not None

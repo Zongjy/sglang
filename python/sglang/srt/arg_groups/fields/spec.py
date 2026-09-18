@@ -73,6 +73,25 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_dcut_mode: A[
+        str,
+        Arg(
+            help="DFLASH D-Cut verify pruning policy; selector uses the anchor-inclusive expected-output objective.",
+            choices=["off", "fixed_ratio", "selector"],
+        ),
+    ] = "off"
+    speculative_dflash_dcut_ratio: A[
+        float,
+        "DFLASH D-Cut retained verify-token fraction, including anchors, in (0, 1].",
+    ] = 1.0
+    speculative_dflash_dcut_sps_table_path: A[
+        Optional[str],
+        "DFLASH D-Cut selector cost table (SPS or additive JSON); profile for this target/drafter/TP/context.",
+    ] = None
+    speculative_dflash_dcut_confidence_head: A[
+        Optional[str],
+        "Optional safetensors DSpark confidence head trained on this DFlash drafter; default uses softmax maximum probability.",
+    ] = None
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

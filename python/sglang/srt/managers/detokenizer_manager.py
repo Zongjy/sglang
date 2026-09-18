@@ -476,6 +476,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             spec_num_correct_drafts=recv_obj.spec_num_correct_drafts,
             spec_num_block_accept_tokens=recv_obj.spec_num_block_accept_tokens,
             spec_num_cap_tokens=recv_obj.spec_num_cap_tokens,
+            spec_num_dcut_verify_tokens=recv_obj.spec_num_dcut_verify_tokens,
             spec_correct_drafts_histogram=recv_obj.spec_correct_drafts_histogram,
             spec_cap_lens_histogram=recv_obj.spec_cap_lens_histogram,
             input_token_logprobs_val=recv_obj.input_token_logprobs_val,

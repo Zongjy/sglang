@@ -170,6 +170,9 @@ def _handle_output_by_index(output, i):
             spec_num_cap_tokens=_extract_field_by_index(
                 output, "spec_num_cap_tokens", i
             ),
+            spec_num_dcut_verify_tokens=_extract_field_by_index(
+                output, "spec_num_dcut_verify_tokens", i
+            ),
             spec_cap_lens_histogram=_extract_field_by_index(
                 output, "spec_cap_lens_histogram", i
             ),
@@ -299,6 +302,9 @@ def _handle_output_by_index(output, i):
             ),
             spec_num_cap_tokens=_extract_field_by_index(
                 output, "spec_num_cap_tokens", i
+            ),
+            spec_num_dcut_verify_tokens=_extract_field_by_index(
+                output, "spec_num_dcut_verify_tokens", i
             ),
             spec_cap_lens_histogram=_extract_field_by_index(
                 output, "spec_cap_lens_histogram", i

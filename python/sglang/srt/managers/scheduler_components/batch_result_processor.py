@@ -769,6 +769,11 @@ class SchedulerBatchResultProcessor:
         )
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
+        dcut_verify_lens = (
+            result.dcut_verify_lens.tolist()
+            if result.dcut_verify_lens is not None
+            else None
+        )
 
         # Feed the adaptive controller now that accept_lens is on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
@@ -802,6 +807,8 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens = len(accept_tokens)
                 req.kv.kv_committed_len += num_accept_tokens
                 req.spec_verify_ct += 1
+                if dcut_verify_lens is not None:
+                    req.spec_num_dcut_verify_tokens += dcut_verify_lens[i]
 
                 num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
                 req.spec_num_correct_drafts += num_correct_drafts

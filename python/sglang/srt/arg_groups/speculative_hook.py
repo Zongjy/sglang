@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from typing import TYPE_CHECKING, Optional
 
@@ -149,6 +150,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 cfg.speculative_algorithm,
             )
 
+    if cfg.speculative_dflash_dcut_mode != "off":
+        _validate_dflash_dcut(cfg)
+
     algo = None
     if cfg.speculative_algorithm is not None:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -194,6 +198,48 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def _validate_dflash_dcut(cfg) -> None:
+    from sglang.srt.environ import envs
+
+    if cfg.speculative_algorithm != "DFLASH":
+        raise ValueError("D-Cut requires --speculative-algorithm DFLASH")
+    if cfg.speculative_dflash_dcut_mode not in ("fixed_ratio", "selector"):
+        raise ValueError("D-Cut mode must be off, fixed_ratio or selector")
+    ratio = cfg.speculative_dflash_dcut_ratio
+    if not math.isfinite(ratio) or not 0 < ratio <= 1:
+        raise ValueError("D-Cut ratio must be finite and in (0, 1]")
+    if cfg.pp_size != 1 or cfg.enable_dp_attention:
+        raise ValueError("D-Cut supports TP only (PP and DP attention are unsupported)")
+    if not cfg.device.startswith("cuda"):
+        raise ValueError("D-Cut compact verify currently requires CUDA")
+    if (
+        cfg.speculative_dflash_dcut_mode == "selector"
+        and not cfg.speculative_dflash_dcut_sps_table_path
+    ):
+        raise ValueError(
+            "D-Cut selector requires --speculative-dflash-dcut-sps-table-path"
+        )
+    for path in (
+        cfg.speculative_dflash_dcut_sps_table_path,
+        cfg.speculative_dflash_dcut_confidence_head,
+    ):
+        if path and not os.path.isfile(path):
+            raise ValueError(f"D-Cut file not found: {path}")
+    if (
+        envs.SGLANG_RAGGED_VERIFY_MODE.is_set()
+        and envs.SGLANG_RAGGED_VERIFY_MODE.get() != "compact"
+    ):
+        raise ValueError(
+            "D-Cut requires SGLANG_RAGGED_VERIFY_MODE=compact; unset the variable to enable it automatically"
+        )
+    envs.SGLANG_RAGGED_VERIFY_MODE.set("compact")
+    logger.info(
+        "D-Cut enabled: mode=%s ratio=%s, compact verify",
+        cfg.speculative_dflash_dcut_mode,
+        ratio,
+    )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

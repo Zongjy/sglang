@@ -985,6 +985,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
     use_sparse_topk: bool = True,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
 
@@ -1057,6 +1058,17 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
         draft_token_num=draft_token_num,
         device=device,
     )
+
+    if cutoff_verify_lens is not None:
+        # End each chain at its last verified position. Sampling the bonus at
+        # this leaf uses the target distribution without rejecting an unverified
+        # proposal. Never mutate the cached full-width chain buffers.
+        positions = torch.arange(draft_token_num, device=device)
+        retrieve_next_token = torch.where(
+            positions[None, :] + 1 >= cutoff_verify_lens[:, None],
+            -1,
+            retrieve_next_token,
+        )
 
     # The full-vocabulary matrices die with this step, so their bytes may come
     # from the graph pool's idle storage. Anything outliving the scope is not.

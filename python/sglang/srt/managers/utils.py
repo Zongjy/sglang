@@ -95,6 +95,8 @@ class GenerationBatchResult:
     block_accept_lens: Optional[torch.Tensor] = None
 
     cap_lens: Optional[torch.Tensor] = None
+    # D-Cut actual verify widths, including anchors; relayed with accept_lens.
+    dcut_verify_lens: Optional[torch.Tensor] = None
 
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
@@ -173,6 +175,8 @@ class GenerationBatchResult:
 
         if self.cap_lens is not None:
             self.cap_lens = _async_d2h(self.cap_lens)
+        if self.dcut_verify_lens is not None:
+            self.dcut_verify_lens = _async_d2h(self.dcut_verify_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so

@@ -16,7 +16,12 @@ from sglang.kernels.ops.speculative.dflash import (
     _prepare_dflash_draft_block_unchecked,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+    CapCorrectLen,
     accept_sampling,
+)
+from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+    BuildRaggedVerifyWindow,
+    ScatterCompactToStrided,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.distributed import get_tp_group
@@ -51,9 +56,13 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_dcut import (
+    DFlashDcutPlanner,
+    DSparkHeadConfidence,
+    MaxProbConfidence,
+)
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.phase_profiler import spec_phase_begin, spec_phase_end
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -77,6 +86,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_sampler_capture_hook,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative.phase_profiler import spec_phase_begin, spec_phase_end
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -123,7 +133,15 @@ class _DflashDraftSampler:
     """
 
     def __init__(
-        self, *, weight, block_size, num_org, org_vocab_start, max_bs, tp_group=None
+        self,
+        *,
+        weight,
+        block_size,
+        num_org,
+        org_vocab_start,
+        max_bs,
+        tp_group=None,
+        confidence=None,
     ):
         self.weight = weight
         self.block_size = int(block_size)
@@ -134,6 +152,23 @@ class _DflashDraftSampler:
         max_tokens = int(max_bs) * (self.block_size - 1)
         device = weight.device
         self.out = torch.empty((max_tokens,), dtype=torch.int64, device=device)
+        self.confidence = confidence
+        self.confidence_out = (
+            torch.empty(
+                (max_bs, self.block_size - 1), dtype=torch.float32, device=device
+            )
+            if confidence is not None
+            else None
+        )
+        self.gathered_aux = (
+            torch.empty(
+                self.tp_size * confidence.aux_width * max_tokens,
+                dtype=torch.float32,
+                device=device,
+            )
+            if confidence is not None and confidence.aux_width and self.tp_size > 1
+            else None
+        )
         if self.tp_size > 1:
             # Static buffers (fixed addresses) keep the in-graph select replay-safe.
             self.local_max = torch.empty(
@@ -165,6 +200,15 @@ class _DflashDraftSampler:
             hs = hs.to(self.weight.dtype)
         n = hs.shape[0]
         logits = torch.matmul(hs, self.weight[: self.num_org].T)
+        if self.confidence is not None:
+            aux = self.confidence.local(hs, logits)
+            if self.gathered_aux is not None:
+                gathered = self.gathered_aux[: self.tp_size * aux.numel()]
+                self.tp_group.all_gather_into_tensor(gathered, aux)
+                aux = gathered
+            self.confidence_out[:bs].copy_(
+                self.confidence.finalize(aux, n).view(bs, -1)
+            )
         if self.tp_size == 1:
             tokens = torch.argmax(logits, dim=-1).to(torch.long)
             if self.org_vocab_start:
@@ -470,6 +514,35 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.block_size,
                     model_block_size,
                 )
+        self._dcut_planner = None
+        self._dcut_confidence = None
+        self._dcut_eager_sampler = None
+        self._dcut_last_confidence = None
+        if get_spec().speculative_dflash_dcut_mode != "off":
+            if self.block_size < 2 or self._is_domino or self.selector is not None:
+                raise ValueError(
+                    "D-Cut requires vanilla DFlash with block_size >= 2 (Domino and DFlash2 are unsupported)"
+                )
+            if SIMULATE_ACC_LEN > 0:
+                raise ValueError("D-Cut cannot be combined with simulated acceptance")
+            self._dcut_planner = DFlashDcutPlanner(
+                mode=get_spec().speculative_dflash_dcut_mode,
+                ratio=get_spec().speculative_dflash_dcut_ratio,
+                window=self.block_size,
+                table_path=get_spec().speculative_dflash_dcut_sps_table_path,
+            )
+            head_path = get_spec().speculative_dflash_dcut_confidence_head
+            self._dcut_confidence = (
+                DSparkHeadConfidence(
+                    path=head_path,
+                    hidden_size=self.draft_model.config.hidden_size,
+                    gamma=self.block_size - 1,
+                    device=self.device,
+                    dtype=self.model_runner.model.lm_head.weight.dtype,
+                )
+                if head_path
+                else MaxProbConfidence()
+            )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
@@ -610,6 +683,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self):
+        if self._dcut_planner is not None and self._need_mamba_verify_commit:
+            raise ValueError("D-Cut currently supports full-attention target models")
         with self.draft_tp_context(self.draft_model_runner.tp_group):
             capture_decode_cuda_graph = (
                 get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -857,6 +932,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 tp_group.world_size,
             )
         return _DflashDraftSampler(
+            confidence=self._dcut_confidence,
             weight=lm_head.weight,
             block_size=self.block_size,
             num_org=num_org,
@@ -1446,6 +1522,33 @@ class DFlashWorkerV2(BaseSpecWorker):
             # call scatters different ids and reads q across the whole vocabulary.
             draft_probs.scatter_(-1, candidate_ids, 0.0)
         return accept_len.to(torch.int32), bonus.to(torch.int64)
+
+    def _sample_dcut_eager(self, *, hidden_states, lm_head, bs):
+        if not is_dense_head_weight(getattr(lm_head, "weight", None)):
+            raise ValueError("D-Cut requires a dense target LM head")
+        shard = getattr(lm_head, "shard_indices", None)
+        tp_group = get_tp_group()
+        if shard is not None and shard.num_added_elements:
+            raise ValueError("D-Cut does not support added vocabulary shards")
+        if shard is None and tp_group.world_size != 1:
+            raise ValueError("D-Cut TP requires LM head shard metadata")
+        sampler = self._dcut_eager_sampler
+        if sampler is None or sampler.confidence_out.shape[0] < bs:
+            sampler = _DflashDraftSampler(
+                weight=lm_head.weight,
+                block_size=self.block_size,
+                num_org=int(shard.num_org_elements)
+                if shard
+                else lm_head.weight.shape[0],
+                org_vocab_start=int(shard.org_vocab_start_index) if shard else 0,
+                max_bs=bs,
+                tp_group=tp_group,
+                confidence=self._dcut_confidence,
+            )
+            self._dcut_eager_sampler = sampler
+        sampler(hidden_states)
+        self._dcut_last_confidence = sampler.confidence_out[:bs]
+        return sampler.out[: bs * (self.block_size - 1)].view(bs, -1)
 
     def _greedy_sample_from_quantized_head(
         self,
@@ -2063,6 +2166,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_input,
         prefix_lens: torch.Tensor,
         bs: int,
+        cutoff_verify_lens=None,
     ):
         new_seq_lens = None
         target_predict = None
@@ -2088,6 +2192,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 max_top_k=draft_input.max_top_k,
                 uniform_top_k_value=draft_input.uniform_top_k_value,
+                cutoff_verify_lens=cutoff_verify_lens,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
@@ -2135,6 +2240,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                     target_predict=target_predict,
                 )
                 out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+        if cutoff_verify_lens is not None and target_predict is not None:
+            accept_len, _ = CapCorrectLen.execute(
+                correct_len=accept_len, verify_lens=cutoff_verify_lens
+            )
+            bonus = target_predict.gather(1, accept_len.long()[:, None]).flatten()
+            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+            new_seq_lens = None
         return accept_len, commit_lens, bonus, out_tokens, new_seq_lens, target_predict
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
@@ -2555,6 +2667,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self._draft_sampler.candidate_out[:bs],
                     self._draft_sampler.q_out[:bs],
                 )
+        elif self._dcut_planner is not None:
+            with self.draft_tp_context(self.draft_model_runner.tp_group):
+                draft_next = self._sample_dcut_eager(
+                    hidden_states=draft_logits_output.hidden_states,
+                    lm_head=lm_head,
+                    bs=bs,
+                )
         elif self.selector is not None:
             with self.draft_tp_context(self.draft_model_runner.tp_group):
                 draft_next = self._propose_selector_block(
@@ -2593,16 +2712,43 @@ class DFlashWorkerV2(BaseSpecWorker):
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
         custom_mask = None
 
+        layout = None
+        verify_positions = positions
+        target_cache_loc = verify_out_cache_loc
         verify_input_ids = draft_tokens.reshape(-1)
+        if self._dcut_planner is not None:
+            confidence = (
+                self._draft_sampler.confidence_out[:bs]
+                if self._draft_sampler is not None and draft_out.can_run_graph
+                else self._dcut_last_confidence
+            )
+            layout = self._dcut_planner.plan(
+                confidence=confidence, model_runner=self.model_runner
+            )
+            window = BuildRaggedVerifyWindow.execute(
+                batch=batch,
+                layout=layout,
+                draft_block_ids=block_ids[:, :-1],
+                draft_tokens=draft_next,
+                bs=bs,
+                device=device,
+                verify_num_draft_tokens=self.block_size,
+                model_runner=self.model_runner,
+            )
+            verify_input_ids = window.verify_ids
+            verify_positions = window.positions
+            target_cache_loc = window.verify_cache_loc
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
-            positions=positions,
+            positions=verify_positions,
+            ragged_verify_layout=layout,
+            live_seq_lens_cpu=batch.seq_lens_cpu,
             draft_token_num=int(self.block_size),
             custom_mask=custom_mask,
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
-        batch.out_cache_loc = verify_out_cache_loc
+        batch.out_cache_loc = target_cache_loc
         sampling_info = batch.sampling_info
 
         seq_lens_pre_verify = (
@@ -2650,6 +2796,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        if layout is not None:
+            logits_output.next_token_logits = ScatterCompactToStrided.execute(
+                compact=logits_output.next_token_logits,
+                layout=layout,
+                fill_value=0.0,
+                verify_num_draft_tokens=self.block_size,
+            )
+            logits_output.hidden_states = ScatterCompactToStrided.execute(
+                compact=logits_output.hidden_states,
+                layout=layout,
+                fill_value=0.0,
+                verify_num_draft_tokens=self.block_size,
+            )
 
         grammar_mask = None
         if batch.has_grammar:
@@ -2687,6 +2846,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_input=draft_input,
             prefix_lens=prefix_lens,
             bs=bs,
+            cutoff_verify_lens=layout.verify_lens if layout is not None else None,
         )
 
         if SIMULATE_ACC_LEN > 0:
@@ -2777,6 +2937,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=new_seq_lens,
+            dcut_verify_lens=layout.verify_lens if layout is not None else None,
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
         )

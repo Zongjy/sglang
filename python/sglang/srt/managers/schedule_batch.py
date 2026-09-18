@@ -1255,6 +1255,7 @@ class Req(ReqDllmMixin):
         self.spec_num_block_accept_tokens = 0
 
         self.spec_num_cap_tokens = 0
+        self.spec_num_dcut_verify_tokens = 0
 
         # Acceptance histogram for speculative decoding.
         # List index = number of accepted tokens in a step, List value = count of steps with that many accepted tokens.

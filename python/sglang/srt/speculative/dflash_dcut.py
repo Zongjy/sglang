@@ -1,0 +1,195 @@
+"""DFlash D-Cut: confidence sources and shared DSpark verify scheduling.
+
+The verify window includes the anchor. A budget counts only draft tokens.
+Fixed ratios keep exactly ceil(ratio * batch * window) tokens (at least one
+per request); graph padding never silently increases the requested budget.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import Protocol
+
+import torch
+
+from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
+    ScheduleVerifyLensTopk,
+    compute_sort_survival,
+)
+from sglang.srt.speculative.dspark_components.dspark_planner import (
+    DSparkScheduleConfig,
+    compute_verify_token_budget,
+    ragged_capture_num_tokens,
+)
+from sglang.srt.speculative.dspark_components.dspark_sps import (
+    SpsAdditiveCostTable,
+    SpsCostTable,
+    load_sps_table_from_path,
+)
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, round_up_grid
+
+logger = logging.getLogger(__name__)
+
+
+class DraftConfidenceSource(Protocol):
+    aux_width: int
+
+    def local(self, hs: torch.Tensor, logits: torch.Tensor) -> torch.Tensor: ...
+
+    def finalize(self, aux: torch.Tensor, n: int) -> torch.Tensor: ...
+
+
+class MaxProbConfidence:
+    """Global softmax(argmax), excluding vocabulary padding before reduction."""
+
+    aux_width = 2
+
+    def local(self, hs, logits):
+        logits = logits.float()
+        return torch.stack((logits.amax(-1), torch.logsumexp(logits, -1))).flatten()
+
+    def finalize(self, aux, n):
+        shards = aux.view(-1, 2, n)
+        return torch.exp(
+            shards[:, 0].amax(0) - torch.logsumexp(shards[:, 1], dim=0)
+        ).clamp_(0, 1)
+
+
+class DSparkHeadConfidence:
+    """A head trained on this DFlash drafter, with optional per-position STS."""
+
+    aux_width = 0
+
+    def __init__(self, *, path, hidden_size, gamma, device, dtype):
+        from safetensors.torch import load_file
+
+        from sglang.srt.models.dspark import DSparkConfidenceHead
+
+        state = load_file(path)
+        self.head = (
+            DSparkConfidenceHead(
+                hidden_size=hidden_size, markov_rank=0, with_markov=False, dtype=dtype
+            )
+            .to(device)
+            .eval()
+        )
+        self.head.load_state_dict(
+            {
+                key: state[f"confidence_head.{key}"]
+                for key in ("proj.weight", "proj.bias")
+            }
+        )
+        self.head.requires_grad_(False)
+        temperature = state.get("sts_temperatures", torch.ones(()))
+        if temperature.numel() not in (1, gamma):
+            raise ValueError(f"D-Cut STS needs 1 or {gamma} temperatures")
+        if not bool(torch.isfinite(temperature).all() and (temperature > 0).all()):
+            raise ValueError("D-Cut STS temperatures must be finite and positive")
+        self.head.sts_temperatures = temperature.to(
+            device=device, dtype=torch.float32
+        ).reshape(-1)
+        self.gamma = gamma
+
+    def local(self, hs, logits):
+        raw = self.head(hs).view(-1, self.gamma)
+        return self.head.apply_sts(raw).flatten()
+
+    def finalize(self, aux, n):
+        return aux.reshape(n)
+
+
+def fixed_ratio_budget(*, bs: int, window: int, ratio: float) -> int:
+    if not math.isfinite(ratio) or not 0 < ratio <= 1:
+        raise ValueError("D-Cut ratio must be finite and in (0, 1]")
+    return max(0, math.ceil(bs * window * ratio) - bs)
+
+
+class DFlashDcutPlanner:
+    def __init__(self, *, mode, ratio, window, table_path=None):
+        self.mode = mode
+        self.ratio = ratio
+        self.window = window
+        # No probability threshold: even zero/underflowed survival must be
+        # eligible, otherwise rho=1 can accidentally truncate a request.
+        self.cfg = DSparkScheduleConfig(gamma=window - 1, survival_eps=0.0)
+        self.cfg.validate()
+        fixed_ratio_budget(bs=1, window=window, ratio=ratio)
+        self.table = load_sps_table_from_path(table_path) if table_path else None
+        if mode == "selector" and self.table is None:
+            raise ValueError("D-Cut selector requires a profiled SPS table")
+        self._graph_cost_tables = {}
+        self.kept_tokens = self.total_tokens = self.graph_tokens = self.steps = 0
+
+    def _cost_table_for_graph(self, bs, grid):
+        """Price candidate budgets at their executed graph size, before argmax.
+
+        Keep the original request count for the additive draft-cost term. Cache
+        this CPU-only conversion: the table and capture grid are immutable.
+        """
+        if not grid:
+            return self.table
+        key = (bs, tuple(grid))
+        if key not in self._graph_cost_tables:
+            probes = list(range(bs, bs * self.window + 1))
+            sps = []
+            for total in probes:
+                executed = round_up_grid(total, grid) if total <= grid[-1] else total
+                if isinstance(self.table, SpsAdditiveCostTable):
+                    seconds = self.table.step_time(num_reqs=bs, budget=executed - bs)
+                    value = 1.0 / seconds if seconds > 0 else math.nan
+                else:
+                    value = self.table.lookup(executed)
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError(
+                        "D-Cut cost table must predict finite positive step times"
+                    )
+                sps.append(value)
+            self._graph_cost_tables[key] = SpsCostTable(
+                sample_batch_tokens=probes,
+                sample_steps_per_sec=sps,
+                max_batch_tokens=probes[-1],
+            )
+        return self._graph_cost_tables[key]
+
+    def plan(self, *, confidence, model_runner):
+        bs = confidence.shape[0]
+        grid = ragged_capture_num_tokens(model_runner=model_runner)
+        if self.mode == "fixed_ratio":
+            budget = fixed_ratio_budget(bs=bs, window=self.window, ratio=self.ratio)
+        else:
+            # The shared selector operates on CPU and includes the B anchor
+            # term in expected output. This exact-current-confidence mode has
+            # one D2H synchronization; fixed_ratio has none.
+            budget = compute_verify_token_budget(
+                history_survival_probs=compute_sort_survival(confidence).cpu(),
+                sps_table=self._cost_table_for_graph(bs, grid),
+                cfg=self.cfg,
+            ).budget
+        total = bs + budget
+        graph_tokens = (
+            round_up_grid(total, grid) if grid and total <= grid[-1] else total
+        )
+        # Use the deterministic reference scheduler; it keeps ties prefix-closed
+        # and all TP ranks choose the same lengths, including underflow ties.
+        lens = ScheduleVerifyLensTopk.torch(
+            confidence=confidence, budget=budget, cfg=self.cfg
+        )
+        layout = RaggedVerifyLayout._assemble_device(
+            verify_lens=lens, graph_num_tokens=graph_tokens, total_verify_tokens=total
+        )
+        self.steps += 1
+        self.kept_tokens += total
+        self.total_tokens += bs * self.window
+        self.graph_tokens += graph_tokens
+        if self.steps == 1 or self.steps % 100 == 0:
+            logger.info(
+                "D-Cut mode=%s steps=%d kept_tokens=%d total_tokens=%d keep_ratio=%.6f graph_ratio=%.6f",
+                self.mode,
+                self.steps,
+                self.kept_tokens,
+                self.total_tokens,
+                self.kept_tokens / self.total_tokens,
+                self.graph_tokens / self.total_tokens,
+            )
+        return layout

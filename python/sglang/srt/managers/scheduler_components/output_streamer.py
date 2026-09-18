@@ -348,6 +348,7 @@ class _GenerationStreamAccumulator:
     spec_num_correct_drafts: list = field(default_factory=list)
     spec_num_block_accept_tokens: list = field(default_factory=list)
     spec_num_cap_tokens: list = field(default_factory=list)
+    spec_num_dcut_verify_tokens: list = field(default_factory=list)
     spec_correct_drafts_histogram: list = field(default_factory=list)
     spec_cap_lens_histogram: list = field(default_factory=list)
     retraction_counts: list = field(default_factory=list)
@@ -532,6 +533,7 @@ class _GenerationStreamAccumulator:
             self.spec_num_correct_drafts.append(req.spec_num_correct_drafts)
             self.spec_num_block_accept_tokens.append(req.spec_num_block_accept_tokens)
             self.spec_num_cap_tokens.append(req.spec_num_cap_tokens)
+            self.spec_num_dcut_verify_tokens.append(req.spec_num_dcut_verify_tokens)
             self.spec_correct_drafts_histogram.append(req.spec_correct_drafts_histogram)
             self.spec_cap_lens_histogram.append(req.spec_cap_lens_histogram)
 
@@ -700,6 +702,7 @@ class _GenerationStreamAccumulator:
             spec_num_correct_drafts=self.spec_num_correct_drafts,
             spec_num_block_accept_tokens=self.spec_num_block_accept_tokens,
             spec_num_cap_tokens=self.spec_num_cap_tokens,
+            spec_num_dcut_verify_tokens=self.spec_num_dcut_verify_tokens,
             spec_correct_drafts_histogram=self.spec_correct_drafts_histogram,
             spec_cap_lens_histogram=self.spec_cap_lens_histogram,
             time_stats=wrap_as_pickle(self.time_stats),
