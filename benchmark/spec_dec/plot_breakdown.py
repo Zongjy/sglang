@@ -28,7 +28,7 @@ def parse_args():
     parser.add_argument(
         "csv",
         nargs="?",
-        default=Path(__file__).resolve().parent / "results_breakdown" / "breakdown.csv",
+        default=Path(__file__).resolve().parent / "results" / "breakdown" / "breakdown.csv",
         type=Path,
     )
     parser.add_argument("--busy", action="store_true",

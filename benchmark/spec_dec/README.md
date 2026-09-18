@@ -44,39 +44,88 @@ is separate from the online sweep on purpose:
 .venv/bin/python benchmark/spec_dec/profile_breakdown.py \
   --drafts standalone,eagle3,dflash --bsz 16,32,64,128,256
 .venv/bin/python benchmark/spec_dec/plot_breakdown.py \
-  benchmark/spec_dec/results_breakdown/breakdown.csv
+  benchmark/spec_dec/results/breakdown/breakdown.csv
 ```
 
-It uses the same spec config as the sweep (TP 2; standalone k=4,
-eagle3 k=3 / num_steps=2, dflash k=16, mem-fraction 0.7, decode CUDA
-graph on / prefill graph off) plus
-`--disable-overlap-schedule`, which is required for clean phase attribution.
-The fill workload is a Qwen3 chat turn with thinking disabled.
-Each point captures `--steps` decode iterations after the batch reaches full
-admission. TP>1: only the TP-0 trace is parsed (phases are symmetric).
-Phase time is the GPU envelope of the phase's kernels, averaged over
-iterations; `--busy` on the plotter switches to kernel busy-sums.
+The spec config is fixed per draft method (TP 2; standalone k=4,
+eagle3 k=4 / num_steps=3, dflash k=16, decode CUDA graph on / prefill graph
+off) plus `--disable-overlap-schedule`, which is required for clean phase
+attribution. Standalone and eagle3 are matched at k=4 on purpose — MAT grows
+with k, so a k=4 standalone against a k=3 eagle3 is not a method comparison.
+`run_benchmark.sh` still runs the online sweep at eagle3 k=3, so the two are
+deliberately not in sync.
+
+The fill is one dataset prompt per slot (reachable via `--dataset-path`,
+default `dataset/GSM8K.jsonl`), truncated to `--prompt-max-chars 768`
+(~270 tokens for every GSM8K row) with `--decode-tokens 384`, and prefilled
+in one wave via `--chunked-prefill-size 65536` (also passed as
+`--max-prefill-tokens`). Each point then captures `--steps` decode iterations
+after the batch reaches full admission. Phase time is the GPU envelope of the
+phase's kernels, averaged over iterations; `--busy` on the plotter switches to
+kernel busy-sums.
 
 ## λ / η Stage-1 measurement
 
-Isolated `T_draft` / `T_verify` vs batch size under three resource modes
-(full 1-GPU, full TP=2, and an N-SM green context). OOM points are skipped.
-Each draft uses its native verify window: standalone k=4, eagle3 k=3
-(`num_steps=2`), dflash k=16. Pass `--draft-tokens N` to override all three.
+Isolated `T_draft` / `T_verify` vs batch size under two resource modes, both
+on one GPU and differing only in how the SMs are handed out: `full` (all SMs,
+the reference every ratio is divided by) and `greenctx` (an N-SM green
+context). OOM points are skipped. Verify windows: standalone k=4, eagle3 k=4
+(`num_steps=3`), dflash k=16. Pass `--draft-tokens N` to override all three.
 
 ```bash
 .venv/bin/python benchmark/spec_dec/measure_lambda_eta.py \
   --drafts standalone,eagle3,dflash \
   --bsz 4,8,16,32,64,128 \
-  --modes full_tp1,full_tp2,greenctx \
-  --greenctx-sms 64,80,96,112,120
+  --modes full,greenctx \
+  --greenctx-sms 64,96,120
 .venv/bin/python benchmark/spec_dec/plot_lambda_eta.py \
-  benchmark/spec_dec/results_lambda_eta/lambda_eta.csv
+  benchmark/spec_dec/results/lambda_eta/lambda_eta.csv
 ```
 
 `--disable-overlap-schedule` is required (the harness passes it). Greenctx
 mode sets `SGLANG_SPEC_GREENCTX_SMS` so CUDA-graph capture and replay share
 one restricted-SM stream.
+
+λ, η, and β are ratios of `T_verify`/`T_draft`, so every point must be
+measured at the batch size it claims. Four things get in the way, and all four
+are now handled — three of them silently produced the sub-1 values in
+`results/lambda_eta`:
+
+1. **The client's connection pool.** `httpx.AsyncClient` defaults to
+   `max_connections=100`, so at bsz=128 the last 28 requests never leave the
+   client until the first 100 have decoded to completion: the server admits
+   100, then 28. The offline client now sets the limit from `bsz`. (The online
+   `benchmark_client.py` was never affected — it opens one client per
+   concurrency slot, each capped at one connection.)
+2. **The prefill budget.** A `--chunked-prefill-size` smaller than
+   `bsz x prompt_tokens` splits the fill the same way.
+3. **The KV pool.** Each draft carries a *second* KV pool sized to the same
+   token count, and the cost per token differs by 1.8x between drafts
+   (standalone's Qwen3-0.6B draft is 28 full-attention layers at 0.107 MB per
+   token on top of the target's 0.137; the DFlash drafter's block KV is
+   0.019). One `--mem-fraction-static` cannot serve all three: too low and the
+   pool cannot hold the fill, too high and there is nothing left for CUDA graph
+   capture or DFLASH's sampling prewarm, which allocates `bs x block_size x
+   vocab` logits plus the same again for the verify probability matrix. The
+   default is therefore per draft (`profile_breakdown.DRAFT_MEM_FRACTION`:
+   standalone/eagle3 0.86, dflash 0.78).
+4. **The arrival ramp.** Requests are posted together but arrive over HTTP one
+   at a time, so the first decode iterations run at a partial batch, and
+   averaging those into `T_verify` is exactly what pushes λ and η below 1. The
+   client polls `/server_info` until the server has decoded at `bsz` for a
+   whole decode-log interval and only then opens the phase window.
+
+The last two guards make the residual visible rather than fixing it away:
+
+- the server is launched with `SGLANG_RECORD_STEP_TIME=1`; `bsz_eff` is the
+  batch size the window spent the most decode intervals at, and
+  `window_bs` is the full histogram (`"128:2 112:1"`). `bsz_eff < bsz` writes
+  the row with status `partial` and the plotter drops it; a `window_bs` with a
+  minority at a smaller size is kept (a request finishing early costs a few
+  percent of the mean) but listed on stdout.
+- λ and η_intra are ≥ 1 by construction, so a plotted point below 1 is
+  non-physical (DVFS drift, or a window that mixed batch sizes). The plotter
+  marks those with a red × and lists them on stdout.
 
 Measurement requests go through `/v1/chat/completions` with
 `chat_template_kwargs.enable_thinking=false`. Qwen3 thinking is on by
