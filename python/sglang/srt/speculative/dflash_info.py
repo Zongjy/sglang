@@ -137,7 +137,9 @@ class DFlashVerifyInput(SpecInput):
         bs = len(req_pool_indices)
 
         layout = self.ragged_verify_layout
-        if layout is not None and layout.bs != bs:
+        if layout is not None and (
+            layout.bs != bs or layout.total_verify_tokens != layout.graph_num_tokens
+        ):
             # Graph replay pads the batch to the captured slots; match it.
             layout = layout.padded_to_bucket(padded_bs=bs)
 

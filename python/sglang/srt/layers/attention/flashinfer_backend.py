@@ -291,6 +291,8 @@ def fast_prefill_plan(
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
 
+    supports_ragged_verify_graph: bool = True
+
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
@@ -712,10 +714,10 @@ class FlashInferAttnBackend(AttentionBackend):
             and spec_info.ragged_verify_layout is not None
             and forward_mode.is_target_verify()
         ):
-            raise NotImplementedError(
-                "FlashInfer does not support ragged verify in cuda graph; "
-                "disable SGLANG_RAGGED_VERIFY_MODE for this configuration."
-            )
+            if self.dispatch_reason is not None:
+                raise NotImplementedError(
+                    "FlashInfer ragged verify graphs require full attention (no SWA/cross attention)"
+                )
 
         if in_capture:
             num_tokens = forward_batch.positions.numel()
@@ -740,7 +742,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
                 seq_lens_sum,
                 prefix_lens=None,
-                prefill_wrappers=self.prefill_cuda_graph_metadata[bs],
+                prefill_wrappers=self.prefill_cuda_graph_metadata[
+                    self._verify_graph_key(bs, spec_info)
+                ],
                 use_ragged=False,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=spec_info,
@@ -815,6 +819,9 @@ class FlashInferAttnBackend(AttentionBackend):
             and forward_mode.is_target_verify()
             and spec_info is not None
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            # A ragged query layout changes every step. Keep the general plan
+            # instead of the uniform-stride host plan below.
+            and spec_info.ragged_verify_layout is None
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
             # Host-rebuilt layout only matches full attention (single wrapper);
@@ -1245,6 +1252,13 @@ class FlashInferAttnBackend(AttentionBackend):
             for i in range(self.num_wrappers)
         ]
 
+    @staticmethod
+    def _verify_graph_key(bs, spec_info):
+        layout = getattr(spec_info, "ragged_verify_layout", None)
+        # Several token tiers can have the same number of request slots.
+        # Each needs its own capture-stable wrapper and host plan state.
+        return ("ragged", layout.graph_num_tokens) if layout is not None else bs
+
     def _prepare_cuda_graph_metadata(
         self,
         bs: int,
@@ -1263,7 +1277,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 and getattr(spec_info, "custom_mask", None) is not None
             )
             prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
-            self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
+            self.prefill_cuda_graph_metadata[self._verify_graph_key(bs, spec_info)] = (
+                prefill_wrappers
+            )
             self.forward_metadata = PrefillMetadata(
                 prefill_wrappers, forward_mode.is_dllm_extend(), False
             )
