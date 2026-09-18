@@ -8,7 +8,9 @@ speculative accept length per point.
 
 ## Files
 
-- [`run_benchmark.sh`](run_benchmark.sh) — the sweep runner.
+- [`run_benchmark.sh`](run_benchmark.sh) — the sweep runner. `--drafts`
+  accepts `ar,standalone,eagle3,dflash,dcut,selector`; `dcut` expands over
+  `--ratios`.
 - [`benchmark_client.py`](benchmark_client.py) — the online load generator.
 - [`convert_sharegpt.py`](convert_sharegpt.py) — converts a raw ShareGPT JSON
   export into `dataset/sharegpt.jsonl` (every human turn with >= 32 chars
@@ -24,15 +26,33 @@ speculative accept length per point.
   dflash k=16).
 - [`profile_breakdown.py`](profile_breakdown.py) — offline draft-vs-verify
   phase breakdown: per (draft method, batch size) it restarts the server,
-  fills the engine with exactly `bsz` long decode requests, captures N decode
-  iterations with the stage torch profiler (`/start_profile`), and attributes
-  every GPU kernel in the TP-0 trace to the draft or target phase using the
-  engine's existing `draft`/`draft_extend` record_function spans and
-  `step[TARGET_VERIFY ...]` step spans (DFLASH emits no stage spans, so its
-  two TARGET_VERIFY spans per iteration are classified by draft->verify
-  order). Writes `results_breakdown/breakdown.csv`.
+  fills the engine with exactly `bsz` long decode requests (one per dataset
+  prompt, from `dataset/GSM8K.jsonl` by default), and reads CUDA-event phase
+  timing from `/server_info` (`--phase-source events`, default); with
+  `--phase-source trace` it instead captures N decode iterations with the
+  stage torch profiler (`/start_profile`) and attributes every GPU kernel in
+  the TP-0 trace to the draft or target phase using the engine's existing
+  `draft`/`draft_extend` record_function spans and `step[TARGET_VERIFY ...]`
+  step spans (DFLASH emits no stage spans, so its two TARGET_VERIFY spans per
+  iteration are classified by draft->verify order). Writes
+  `results/breakdown/breakdown.csv`.
 - [`plot_breakdown.py`](plot_breakdown.py) — plots the stacked
   absolute/relative breakdown figure from `breakdown.csv`.
+
+## Results layout
+
+Every experiment and profiler writes under `results/` (gitignored). Scripts
+stay in this directory; the experiment kind is the directory prefix:
+
+| prefix | producer | contents |
+| --- | --- | --- |
+| `sweep_<model>_<ts>/` | `run_benchmark.sh` | online sweep (SPECTRE methods and/or D-Cut) |
+| `breakdown/` | `profile_breakdown.py` | draft/verify phase CSV + traces |
+| `lambda_eta/` | `measure_lambda_eta.py` | λ / η / β CSV + per-point logs |
+| `dcut_cost_tp{N}_ctx{L}.json` | `profile_dcut_cost.py` | selector cost table |
+| `dcut_cost_tp{N}_ctx{L}.profile/` | `profile_dcut_cost.py` | raw measurements, server logs |
+
+Override with `--output-root` / `--output` if needed.
 
 ## Decode-phase breakdown profiling
 
@@ -169,9 +189,9 @@ restarting the server for every (draft, concurrency) point. Load points use
 `qps = concurrency / 2` and `num_requests = 4 * concurrency`, e.g. c=8 ->
 `8:4:32`.
 
-Results land in `results/Qwen_Qwen3-8B_<timestamp>/<draft>/c{C}_qps{Q}_n{N}/`
+Results land in `results/sweep_Qwen_Qwen3-8B_<timestamp>/<draft>/c{C}_qps{Q}_n{N}/`
 (server log, per-request JSONL, per-point summary JSON), plus
-`summary.csv` and `throughput.pdf` / `tpot.pdf` / `ttft.pdf` at the root.
+`summary.csv` and `throughput.pdf` / `tpot.pdf` / `ttft.pdf` at the run root.
 
 Tune the sweep with options or the corresponding environment variables (see
 `run_benchmark.sh --help`):
@@ -179,6 +199,11 @@ Tune the sweep with options or the corresponding environment variables (see
 ```bash
 benchmark/spec_dec/run_benchmark.sh --tp-size 4 --gpus 0,1,2,3 \
   --target-model Qwen/Qwen3-32B --concurrency 8,16,32
+# D-Cut groups in the same runner
+benchmark/spec_dec/run_benchmark.sh --drafts ar,dflash,dcut \
+  --ratios 1,0.75,0.5,0.25
+benchmark/spec_dec/run_benchmark.sh --drafts selector \
+  --sps-table benchmark/spec_dec/results/dcut_cost_tp2_ctx2048.json
 ```
 
 Models are expected in the local Hugging Face cache (`HF_HUB_OFFLINE=1` by
