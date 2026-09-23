@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure DFlash D-Cut decode cadence and write a selector cost JSON.
+"""Measure DFlash D-Cut decode cadence and write an auto cost JSON.
 
 Launch one server per ratio, sweep real batch sizes, and fit
 T_step(B, M_graph) = bias + alpha(B) + theta(M_graph). Times come from
@@ -7,6 +7,8 @@ SGLANG_RECORD_STEP_TIME, not request throughput or attention-only GPU time.
 Adjacent full-batch decode log intervals identify steady samples; intervals
 crossing prefill, idle, batch changes, or request retraction are rejected.
 The profile sidecar retains raw observations, context lengths and launch args.
+With --draft-request-ratio, fit a separate table for that fixed request ratio;
+the JSON schema stays unchanged because drafted request count is a function of B.
 Default table path: ``results/dcut_cost_tp{tp}_ctx{input_len}.json``.
 """
 
@@ -230,7 +232,7 @@ def run(args):
         point.mkdir()
         log_path = point / "server.log"
         command = [
-            str(ROOT / ".venv/bin/sglang"),
+            str(args.sglang_bin),
             "serve",
             "--model-path",
             args.target_model,
@@ -243,9 +245,11 @@ def run(args):
             "--speculative-dflash-block-size",
             str(args.window),
             "--speculative-dflash-dcut-mode",
-            "fixed_ratio",
+            "fixed",
             "--speculative-dflash-dcut-ratio",
             str(ratio),
+            "--speculative-dflash-draft-request-ratio",
+            str(args.draft_request_ratio),
             "--attention-backend",
             args.attention_backend,
             "--speculative-draft-attention-backend",
@@ -335,9 +339,13 @@ def run(args):
                         args.discard_intervals,
                         args.min_intervals,
                     )
-                    total = max(bs, math.ceil(bs * args.window * ratio))
+                    draft_bs = min(bs, math.ceil(bs * args.draft_request_ratio))
+                    total = bs + max(
+                        0, math.ceil(draft_bs * args.window * ratio) - draft_bs
+                    )
                     cell = {
                         "bs": bs,
+                        "draft_bs": draft_bs,
                         "ratio": ratio,
                         "kept_tokens": total,
                         "M": executed_tokens(total, grid),
@@ -389,6 +397,18 @@ def main():
     parser.add_argument("--draft-model", default="z-lab/Qwen3-8B-DFlash-b16")
     parser.add_argument("--batch-sizes", default="4,8,16,32,64,128")
     parser.add_argument("--ratios", default="0.0625,0.125,0.25,0.5,0.75,1")
+    parser.add_argument(
+        "--draft-request-ratio",
+        type=float,
+        default=1.0,
+        help="Fixed fraction of requests to draft, in (0,1]; use a separate table per fraction",
+    )
+    parser.add_argument(
+        "--sglang-bin",
+        type=Path,
+        default=Path(os.environ.get("SGLANG_BIN", str(ROOT / ".venv/bin/sglang"))),
+        help="sglang executable (or SGLANG_BIN); PYTHONPATH always selects this worktree",
+    )
     parser.add_argument("--window", type=int, default=16)
     parser.add_argument(
         "--input-len",
@@ -420,8 +440,22 @@ def main():
     parser.add_argument("--startup-timeout", type=float, default=600)
     parser.add_argument("--request-timeout", type=float, default=1200)
     args = parser.parse_args()
+    if (
+        not math.isfinite(args.draft_request_ratio)
+        or not 0 < args.draft_request_ratio <= 1
+    ):
+        parser.error(
+            "--draft-request-ratio must be in (0,1]; all-AR needs no auto table"
+        )
     if args.output is None:
-        args.output = RESULTS / f"dcut_cost_tp{args.tp_size}_ctx{args.input_len}.json"
+        suffix = (
+            f"_draftreq{args.draft_request_ratio:g}"
+            if args.draft_request_ratio != 1
+            else ""
+        )
+        args.output = (
+            RESULTS / f"dcut_cost_tp{args.tp_size}_ctx{args.input_len}{suffix}.json"
+        )
     if args.fit_from is not None:
         if args.output.exists():
             parser.error("Output exists; choose a new --output path")

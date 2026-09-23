@@ -9,7 +9,7 @@ speculative accept length per point.
 ## Files
 
 - [`run_benchmark.sh`](run_benchmark.sh) — the sweep runner. `--drafts`
-  accepts `ar,standalone,eagle3,dflash,dcut,selector`; `dcut` expands over
+  accepts `ar,standalone,eagle3,dflash,dcut,auto`; `dcut` expands over
   `--ratios`.
 - [`benchmark_client.py`](benchmark_client.py) — the online load generator.
 - [`convert_sharegpt.py`](convert_sharegpt.py) — converts a raw ShareGPT JSON
@@ -49,7 +49,7 @@ stay in this directory; the experiment kind is the directory prefix:
 | `sweep_<model>_<ts>/` | `run_benchmark.sh` | online sweep (SPECTRE methods and/or D-Cut) |
 | `breakdown/` | `profile_breakdown.py` | draft/verify phase CSV + traces |
 | `lambda_eta/` | `measure_lambda_eta.py` | λ / η / β CSV + per-point logs |
-| `dcut_cost_tp{N}_ctx{L}.json` | `profile_dcut_cost.py` | selector cost table |
+| `dcut_cost_tp{N}_ctx{L}.json` | `profile_dcut_cost.py` | auto cost table |
 | `dcut_cost_tp{N}_ctx{L}.profile/` | `profile_dcut_cost.py` | raw measurements, server logs |
 
 Override with `--output-root` / `--output` if needed.
@@ -200,9 +200,8 @@ Tune the sweep with options or the corresponding environment variables (see
 benchmark/spec_dec/run_benchmark.sh --tp-size 4 --gpus 0,1,2,3 \
   --target-model Qwen/Qwen3-32B --concurrency 8,16,32
 # D-Cut groups in the same runner
-benchmark/spec_dec/run_benchmark.sh --drafts ar,dflash,dcut \
-  --ratios 1,0.75,0.5,0.25
-benchmark/spec_dec/run_benchmark.sh --drafts selector \
+benchmark/spec_dec/run_benchmark.sh --drafts ar,dflash,auto \
+  --draft-request-ratio 1,0.5 \
   --sps-table benchmark/spec_dec/results/dcut_cost_tp2_ctx2048.json
 ```
 

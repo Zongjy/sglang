@@ -76,17 +76,27 @@ class Spec(msgspec.Struct):
     speculative_dflash_dcut_mode: A[
         str,
         Arg(
-            help="DFLASH D-Cut verify pruning policy; selector uses the anchor-inclusive expected-output objective.",
-            choices=["off", "fixed_ratio", "selector"],
+            help="DFLASH D-Cut verify-token pruning, orthogonal to "
+            "--speculative-dflash-draft-request-ratio. off keeps the full window; "
+            "fixed keeps --speculative-dflash-dcut-ratio of drafted-request "
+            "tokens (anchors included); auto uses the anchor-inclusive "
+            "expected-output objective.",
+            choices=["off", "fixed", "auto"],
         ),
     ] = "off"
     speculative_dflash_dcut_ratio: A[
         float,
-        "DFLASH D-Cut retained verify-token fraction, including anchors, in (0, 1].",
+        "DFLASH D-Cut retained verify-token fraction of drafted requests, including their anchors, in (0, 1].",
+    ] = 1.0
+    speculative_dflash_draft_request_ratio: A[
+        float,
+        "Draft the first ceil(ratio * batch_size) requests each decode step; "
+        "the rest verify only their anchor. Orthogonal to D-Cut. Range [0, 1]; "
+        "0 skips drafting, 1 preserves full drafting.",
     ] = 1.0
     speculative_dflash_dcut_sps_table_path: A[
         Optional[str],
-        "DFLASH D-Cut selector cost table (SPS or additive JSON); profile for this target/drafter/TP/context.",
+        "DFLASH D-Cut auto cost table (SPS or additive JSON); profile for this target/drafter/TP/context.",
     ] = None
     speculative_dflash_dcut_confidence_head: A[
         Optional[str],

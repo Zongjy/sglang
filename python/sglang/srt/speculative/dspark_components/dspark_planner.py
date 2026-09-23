@@ -936,8 +936,14 @@ def compute_verify_token_budget(
     history_survival_probs: torch.Tensor,
     sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
     cfg: DSparkScheduleConfig,
+    num_anchor_requests: Optional[int] = None,
 ) -> VerifyBudgetDecision:
+    # Some requests may contribute an anchor without any draft candidates.
     num_requests = history_survival_probs.shape[0]
+    if num_anchor_requests is not None:
+        if num_anchor_requests < num_requests:
+            raise ValueError("Anchor count cannot be smaller than drafted request count")
+        num_requests = num_anchor_requests
     max_len = cfg.resolved_max_verify_len()
 
     candidates = history_survival_probs[:, :max_len].flatten()

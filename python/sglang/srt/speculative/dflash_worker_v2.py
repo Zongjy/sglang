@@ -60,6 +60,8 @@ from sglang.srt.speculative.dflash_dcut import (
     DFlashDcutPlanner,
     DSparkHeadConfidence,
     MaxProbConfidence,
+    fixed_draft_request_count,
+    plan_partial_draft_layout,
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -518,6 +520,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._dcut_confidence = None
         self._dcut_eager_sampler = None
         self._dcut_last_confidence = None
+        self._draft_request_ratio = get_spec().speculative_dflash_draft_request_ratio
         if get_spec().speculative_dflash_dcut_mode != "off":
             if self.block_size < 2 or self._is_domino or self.selector is not None:
                 raise ValueError(
@@ -528,6 +531,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._dcut_planner = DFlashDcutPlanner(
                 mode=get_spec().speculative_dflash_dcut_mode,
                 ratio=get_spec().speculative_dflash_dcut_ratio,
+                draft_request_ratio=get_spec().speculative_dflash_draft_request_ratio,
                 window=self.block_size,
                 table_path=get_spec().speculative_dflash_dcut_sps_table_path,
             )
@@ -2524,181 +2528,226 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        if self._full_embed_gpu is not None:
-            # Replicated lookup avoids the mismatched attn-TP all_reduce
-            # inside VocabParallelEmbedding under dp attention.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
-            )
-        else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
-
+        # Keep full-batch target geometry; only the selected prefix enters the
+        # draft model. Prefix selection avoids GPU index selection / host sync.
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
-
-        seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
-        if self.use_compact_draft_cache:
-            # Rebuild the draft-local sliding-window view from committed target state.
-            draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
-            self._fill_compact_seq_lens_cpu_bound(
-                batch_seq_lens_cpu=batch.seq_lens_cpu,
-                nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
-                draft_prefix_lens=draft_prefix_lens,
-                out=seq_lens_cpu,
-            )
-            self._rebuild_compact_draft_cache(
-                req_pool_indices=batch.req_pool_indices,
-                prefix_lens=prefix_lens,
-                draft_prefix_lens=draft_prefix_lens,
-                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
-                bs=bs,
-                block_size=block_size,
-            )
-            draft_seq_lens = draft_prefix_lens
-            draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
-        else:
-            # Non-windowed path uses the shared overallocated mapping directly.
-            # Backend planning only needs a safe upper bound for the committed
-            # prefix lengths, not the full allocator reservation length.
-            draft_seq_lens = prefix_lens
-            if batch.seq_lens_cpu is not None:
-                # Host bound = committed prefix + one verify block.
-                seq_lens_cpu.copy_(batch.seq_lens_cpu)
-                seq_lens_cpu.add_(block_size)
-                draft_seq_lens_sum = int(seq_lens_cpu.sum())
-            elif draft_input.nxt_kv_lens_cpu is not None:
-                # GPU-only backend: reserved is a safe over-estimate.
-                seq_lens_cpu.copy_(draft_input.nxt_kv_lens_cpu)
-                draft_seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
-            else:
-                seq_lens_cpu.copy_(prefix_lens.to("cpu", dtype=torch.int32))
-                draft_seq_lens_sum = int(prefix_lens.sum().item())
-
-        forward_batch = ForwardBatch(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            batch_size=bs,
-            input_ids=block_ids.flatten(),
-            req_pool_indices=batch.req_pool_indices,
-            seq_lens=draft_seq_lens,
-            out_cache_loc=verify_out_cache_loc,
-            seq_lens_sum=draft_seq_lens_sum,
-            seq_lens_cpu=seq_lens_cpu,
-            positions=positions,
-            input_embeds=input_embeds,
-            spec_algorithm=SpeculativeAlgorithm.DFLASH,
-            spec_info=self._draft_block_spec_info,
-            capture_hidden_mode=CaptureHiddenMode.NULL,
-            num_token_non_padded=(
-                torch.tensor(bs * block_size, dtype=torch.int32, device=device)
-                if enable_num_token_non_padded()
+        draft_bs = fixed_draft_request_count(bs=bs, ratio=self._draft_request_ratio)
+        confidence = None
+        if draft_bs:
+            selected_block_ids = block_ids[:draft_bs]
+            selected_prefix_lens = prefix_lens[:draft_bs]
+            selected_cache_loc_2d = verify_out_cache_loc_2d[:draft_bs]
+            selected_seq_lens_cpu = (
+                batch.seq_lens_cpu[:draft_bs]
+                if batch.seq_lens_cpu is not None
                 else None
-            ),
-            global_num_token_non_padded_cpu=bs * block_size,
-        )
-
-        if self.selector is not None:
-            self._selector_sample = None
-            if self._draft_sampler is not None:
-                # Consumed by the in-graph sample; must be staged before the replay.
-                self._draft_sampler.stage_sampling_params(
-                    bs=bs, sampling_info=batch.sampling_info
-                )
-
-        with (
-            torch.inference_mode(),
-            self.draft_tp_context(self.draft_model_runner.tp_group),
-        ):
-            draft_out = self.draft_model_runner.forward(forward_batch)
-        draft_logits_output = draft_out.logits_output
-
-        if (
-            self._is_domino
-            and self._draft_sampler is not None
-            and draft_out.can_run_graph
-        ):
-            draft_next = self._draft_sampler.out[
-                : bs * (int(self.block_size) - 1)
-            ].view(bs, int(self.block_size) - 1)
-        elif self._is_domino:
-            draft_hidden = draft_logits_output.hidden_states
-            if draft_hidden is None:
-                raise RuntimeError("DFLASH draft model returned no hidden states.")
-            draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
-            prefix_gru = self.draft_model.prefix_gru
-            embed_proj = self.draft_model.embed_proj
-            if prefix_gru is None or embed_proj is None:
-                raise RuntimeError("DFLASH Domino projector modules are unavailable.")
-            tp_group = get_tp_group()
-            shard = getattr(lm_head, "shard_indices", None)
-            draft_next = domino_greedy_rollout(
-                draft_hidden=draft_hidden,
-                bonus_tokens=block_ids[:, 0],
-                target_embedding=embed_module,
-                lm_head_weight=lm_head.weight,
-                prefix_gru=prefix_gru,
-                embed_proj=embed_proj,
-                vocab_size=int(self.model_runner.model_config.vocab_size),
-                shift_label=bool(self.draft_model.shift_label),
-                candidate_pool_size=self.domino_candidate_pool_size,
-                tp_group=tp_group,
-                lm_head_org_vocab_start=(
-                    int(shard.org_vocab_start_index) if shard is not None else 0
-                ),
-                lm_head_num_org=(
-                    int(shard.num_org_elements) if shard is not None else None
-                ),
-                lm_head_num_org_padded=(
-                    int(shard.num_org_elements_padded) if shard is not None else None
-                ),
             )
-        elif self._draft_sampler is not None and draft_out.can_run_graph:
-            draft_next = self._draft_sampler.out[
-                : bs * (int(self.block_size) - 1)
-            ].view(bs, int(self.block_size) - 1)
-            if (
-                self.selector is not None
-                and not _is_all_greedy(batch.sampling_info)
-                and self._selector_sampling_enabled
+            selected_nxt_kv_lens_cpu = (
+                draft_input.nxt_kv_lens_cpu[:draft_bs]
+                if draft_input.nxt_kv_lens_cpu is not None
+                else None
+            )
+            if self._full_embed_gpu is not None:
+                # Replicated lookup avoids the mismatched attn-TP all_reduce
+                # inside VocabParallelEmbedding under dp attention.
+                noise_embedding = torch.nn.functional.embedding(
+                    selected_block_ids, self._full_embed_gpu
+                )
+            else:
+                noise_embedding = embed_module(selected_block_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+
+            seq_lens_cpu = self._draft_seq_lens_cpu_buf[:draft_bs]
+            if self.use_compact_draft_cache:
+                # Rebuild the draft-local sliding-window view from committed target state.
+                draft_prefix_lens = self._compute_compact_draft_seq_lens(
+                    selected_prefix_lens
+                )
+                self._fill_compact_seq_lens_cpu_bound(
+                    batch_seq_lens_cpu=selected_seq_lens_cpu,
+                    nxt_kv_lens_cpu=selected_nxt_kv_lens_cpu,
+                    draft_prefix_lens=draft_prefix_lens,
+                    out=seq_lens_cpu,
+                )
+                self._rebuild_compact_draft_cache(
+                    req_pool_indices=batch.req_pool_indices[:draft_bs],
+                    prefix_lens=selected_prefix_lens,
+                    draft_prefix_lens=draft_prefix_lens,
+                    verify_out_cache_loc_2d=selected_cache_loc_2d,
+                    bs=draft_bs,
+                    block_size=block_size,
+                )
+                draft_seq_lens = draft_prefix_lens
+                draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
+            else:
+                # Non-windowed path uses the shared overallocated mapping directly.
+                # Backend planning only needs a safe upper bound for the committed
+                # prefix lengths, not the full allocator reservation length.
+                draft_seq_lens = selected_prefix_lens
+                if selected_seq_lens_cpu is not None:
+                    # Host bound = committed prefix + one verify block.
+                    seq_lens_cpu.copy_(selected_seq_lens_cpu)
+                    seq_lens_cpu.add_(block_size)
+                    draft_seq_lens_sum = int(seq_lens_cpu.sum())
+                elif selected_nxt_kv_lens_cpu is not None:
+                    # GPU-only backend: reserved is a safe over-estimate.
+                    seq_lens_cpu.copy_(selected_nxt_kv_lens_cpu)
+                    draft_seq_lens_sum = int(selected_nxt_kv_lens_cpu.sum())
+                else:
+                    seq_lens_cpu.copy_(
+                        selected_prefix_lens.to("cpu", dtype=torch.int32)
+                    )
+                    draft_seq_lens_sum = int(selected_prefix_lens.sum().item())
+
+            forward_batch = ForwardBatch(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=draft_bs,
+                input_ids=selected_block_ids.flatten(),
+                req_pool_indices=batch.req_pool_indices[:draft_bs],
+                seq_lens=draft_seq_lens,
+                out_cache_loc=selected_cache_loc_2d.reshape(-1),
+                seq_lens_sum=draft_seq_lens_sum,
+                seq_lens_cpu=seq_lens_cpu,
+                positions=positions_2d[:draft_bs].reshape(-1),
+                input_embeds=input_embeds,
+                spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                spec_info=self._draft_block_spec_info,
+                capture_hidden_mode=CaptureHiddenMode.NULL,
+                num_token_non_padded=(
+                    torch.tensor(
+                        draft_bs * block_size, dtype=torch.int32, device=device
+                    )
+                    if enable_num_token_non_padded()
+                    else None
+                ),
+                global_num_token_non_padded_cpu=draft_bs * block_size,
+            )
+
+            if self.selector is not None:
+                self._selector_sample = None
+                if self._draft_sampler is not None:
+                    # Consumed by the in-graph sample; must be staged before the replay.
+                    self._draft_sampler.stage_sampling_params(
+                        bs=draft_bs, sampling_info=batch.sampling_info
+                    )
+
+            with (
+                torch.inference_mode(),
+                self.draft_tp_context(self.draft_model_runner.tp_group),
             ):
-                self._selector_sample = (
-                    self._draft_sampler.candidate_out[:bs],
-                    self._draft_sampler.q_out[:bs],
+                draft_out = self.draft_model_runner.forward(forward_batch)
+            draft_logits_output = draft_out.logits_output
+
+            if (
+                self._is_domino
+                and self._draft_sampler is not None
+                and draft_out.can_run_graph
+            ):
+                draft_next = self._draft_sampler.out[
+                    : draft_bs * (int(self.block_size) - 1)
+                ].view(draft_bs, int(self.block_size) - 1)
+            elif self._is_domino:
+                draft_hidden = draft_logits_output.hidden_states
+                if draft_hidden is None:
+                    raise RuntimeError("DFLASH draft model returned no hidden states.")
+                draft_hidden = draft_hidden.view(draft_bs, int(self.block_size), -1)
+                prefix_gru = self.draft_model.prefix_gru
+                embed_proj = self.draft_model.embed_proj
+                if prefix_gru is None or embed_proj is None:
+                    raise RuntimeError(
+                        "DFLASH Domino projector modules are unavailable."
+                    )
+                tp_group = get_tp_group()
+                shard = getattr(lm_head, "shard_indices", None)
+                draft_next = domino_greedy_rollout(
+                    draft_hidden=draft_hidden,
+                    bonus_tokens=selected_block_ids[:, 0],
+                    target_embedding=embed_module,
+                    lm_head_weight=lm_head.weight,
+                    prefix_gru=prefix_gru,
+                    embed_proj=embed_proj,
+                    vocab_size=int(self.model_runner.model_config.vocab_size),
+                    shift_label=bool(self.draft_model.shift_label),
+                    candidate_pool_size=self.domino_candidate_pool_size,
+                    tp_group=tp_group,
+                    lm_head_org_vocab_start=(
+                        int(shard.org_vocab_start_index) if shard is not None else 0
+                    ),
+                    lm_head_num_org=(
+                        int(shard.num_org_elements) if shard is not None else None
+                    ),
+                    lm_head_num_org_padded=(
+                        int(shard.num_org_elements_padded)
+                        if shard is not None
+                        else None
+                    ),
+                )
+            elif self._draft_sampler is not None and draft_out.can_run_graph:
+                draft_next = self._draft_sampler.out[
+                    : draft_bs * (int(self.block_size) - 1)
+                ].view(draft_bs, int(self.block_size) - 1)
+                if (
+                    self.selector is not None
+                    and not _is_all_greedy(batch.sampling_info)
+                    and self._selector_sampling_enabled
+                ):
+                    self._selector_sample = (
+                        self._draft_sampler.candidate_out[:draft_bs],
+                        self._draft_sampler.q_out[:draft_bs],
+                    )
+            elif self._dcut_planner is not None:
+                with self.draft_tp_context(self.draft_model_runner.tp_group):
+                    draft_next = self._sample_dcut_eager(
+                        hidden_states=draft_logits_output.hidden_states,
+                        lm_head=lm_head,
+                        bs=draft_bs,
+                    )
+            elif self.selector is not None:
+                with self.draft_tp_context(self.draft_model_runner.tp_group):
+                    draft_next = self._propose_selector_block(
+                        draft_logits_output=draft_logits_output,
+                        bs=draft_bs,
+                        lm_head=lm_head,
+                        anchor_token_ids=selected_block_ids[:, 0],
+                        sampling_info=batch.sampling_info,
+                    )
+            else:
+                draft_hidden = draft_logits_output.hidden_states
+                if draft_hidden is None:
+                    raise RuntimeError("DFLASH draft model returned no hidden states.")
+                draft_hidden = draft_hidden.view(draft_bs, int(self.block_size), -1)
+                with self.draft_tp_context(self.draft_model_runner.tp_group):
+                    draft_next = self._greedy_sample_from_vocab_parallel_head(
+                        hidden_states=draft_hidden[:, 1:, :].reshape(
+                            -1, draft_hidden.shape[-1]
+                        ),
+                        lm_head=lm_head,
+                    ).view(draft_bs, int(self.block_size) - 1)
+
+            if self._dcut_planner is not None:
+                confidence = (
+                    self._draft_sampler.confidence_out[:draft_bs]
+                    if self._draft_sampler is not None and draft_out.can_run_graph
+                    else self._dcut_last_confidence
                 )
         elif self._dcut_planner is not None:
-            with self.draft_tp_context(self.draft_model_runner.tp_group):
-                draft_next = self._sample_dcut_eager(
-                    hidden_states=draft_logits_output.hidden_states,
-                    lm_head=lm_head,
-                    bs=bs,
-                )
-        elif self.selector is not None:
-            with self.draft_tp_context(self.draft_model_runner.tp_group):
-                draft_next = self._propose_selector_block(
-                    draft_logits_output=draft_logits_output,
-                    bs=bs,
-                    lm_head=lm_head,
-                    anchor_token_ids=block_ids[:, 0],
-                    sampling_info=batch.sampling_info,
-                )
-        else:
-            draft_hidden = draft_logits_output.hidden_states
-            if draft_hidden is None:
-                raise RuntimeError("DFLASH draft model returned no hidden states.")
-            draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
-            with self.draft_tp_context(self.draft_model_runner.tp_group):
-                draft_next = self._greedy_sample_from_vocab_parallel_head(
-                    hidden_states=draft_hidden[:, 1:, :].reshape(
-                        -1, draft_hidden.shape[-1]
-                    ),
-                    lm_head=lm_head,
-                ).view(bs, int(self.block_size) - 1)
+            # No embedding, draft forward, or draft sampler is run in all-AR mode.
+            confidence = torch.empty(
+                (0, block_size - 1), dtype=torch.float32, device=device
+            )
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        if draft_bs:
+            draft_tokens[:draft_bs, 1:].copy_(draft_next)
+        if draft_bs < bs:
+            # Initialized placeholders are never verified/committed; the layout
+            # hard-caps these rows to one anchor, even for zero confidence ties.
+            draft_tokens[draft_bs:, 1:].zero_()
+            draft_next = draft_tokens[:, 1:].contiguous()
 
         spec_phase_end("draft")
         spec_phase_begin("verify")
@@ -2717,14 +2766,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_cache_loc = verify_out_cache_loc
         verify_input_ids = draft_tokens.reshape(-1)
         if self._dcut_planner is not None:
-            confidence = (
-                self._draft_sampler.confidence_out[:bs]
-                if self._draft_sampler is not None and draft_out.can_run_graph
-                else self._dcut_last_confidence
-            )
             layout = self._dcut_planner.plan(
-                confidence=confidence, model_runner=self.model_runner
+                confidence=confidence, model_runner=self.model_runner, batch_size=bs
             )
+        elif draft_bs < bs:
+            layout = plan_partial_draft_layout(
+                bs=bs,
+                draft_bs=draft_bs,
+                window=block_size,
+                model_runner=self.model_runner,
+                device=device,
+            )
+        if layout is not None:
             window = BuildRaggedVerifyWindow.execute(
                 batch=batch,
                 layout=layout,
