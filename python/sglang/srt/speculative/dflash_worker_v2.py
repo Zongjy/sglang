@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dcut import (
@@ -193,17 +194,71 @@ class _DflashDraftSampler:
             )
 
     def __call__(self, hidden_states, input_ids=None):
-        # draft tokens are block positions 1: (pos 0 is the seeded bonus token)
+        # Greedy fold captured into the draft graph. Temperature samples are
+        # applied after replay so this path does not draw Gumbel noise.
+        self._sample_block(hidden_states, temperatures=None, gumbel_rows=None)
+
+    def sample_gumbel(self, hidden_states, temperatures, gumbel_rows):
+        """Replace draft ids with an exact tempered-softmax sample.
+
+        Confidence written by ``__call__`` stays put: max-prob is a property of
+        the raw logits, not of the sampled id. Eager, so a greedy CUDA graph
+        does not have to carry the noise kernels.
+        """
+        bs = hidden_states.shape[0] // self.block_size
+        gamma = self.block_size - 1
+        self._sample_block(
+            hidden_states,
+            temperatures=temperatures,
+            gumbel_rows=gumbel_rows,
+            write_confidence=False,
+        )
+        return self.out[: bs * gamma].view(bs, gamma)
+
+    def _block_hidden(self, hidden_states):
         bs = hidden_states.shape[0] // self.block_size
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :].reshape(
             -1, hidden_states.shape[-1]
         )
         if hs.dtype != self.weight.dtype:
             hs = hs.to(self.weight.dtype)
+        return bs, hs
+
+    def _sample_block(
+        self, hidden_states, *, temperatures, gumbel_rows, write_confidence=True
+    ):
+        bs, hs = self._block_hidden(hidden_states)
+        gamma = self.block_size - 1
         n = hs.shape[0]
-        logits = torch.matmul(hs, self.weight[: self.num_org].T)
-        if self.confidence is not None:
-            aux = self.confidence.local(hs, logits)
+        gumbel_mask = None
+        temp_tok = None
+        if gumbel_rows is not None:
+            gumbel_mask = gumbel_rows.to(device=hs.device, dtype=torch.bool).repeat_interleave(
+                gamma
+            )
+            temp_tok = (
+                temperatures.to(device=hs.device, dtype=torch.float32)
+                .clamp_min(1e-5)
+                .repeat_interleave(gamma)
+            )
+        want_lse = (
+            write_confidence
+            and self.confidence is not None
+            and self.confidence.aux_width == 2
+        )
+        ids, scores, amax, lse = reduce_draft_lm_head(
+            hs,
+            self.weight[: self.num_org],
+            org_vocab_start=self.org_vocab_start,
+            with_logsumexp=want_lse,
+            temperatures=temp_tok,
+            gumbel_mask=gumbel_mask,
+        )
+        if write_confidence and self.confidence is not None:
+            if self.confidence.aux_width == 2:
+                aux = torch.cat((amax, lse))
+            else:
+                aux = self.confidence.local(hs, hs)
             if self.gathered_aux is not None:
                 gathered = self.gathered_aux[: self.tp_size * aux.numel()]
                 self.tp_group.all_gather_into_tensor(gathered, aux)
@@ -211,17 +266,35 @@ class _DflashDraftSampler:
             self.confidence_out[:bs].copy_(
                 self.confidence.finalize(aux, n).view(bs, -1)
             )
+        self._publish_ids(ids, scores)
+
+    def _publish_ids(self, ids, scores):
+        n = int(ids.shape[0])
+        if n == 0:
+            return
         if self.tp_size == 1:
-            tokens = torch.argmax(logits, dim=-1).to(torch.long)
-            if self.org_vocab_start:
-                tokens += self.org_vocab_start
-            self.out[:n].copy_(tokens)
+            self.out[:n].copy_(ids)
+            return
+        if scores.dtype != self.local_max.dtype:
+            gathered_max = torch.empty(
+                (self.tp_size * n,), dtype=scores.dtype, device=scores.device
+            )
+            gathered_ids = torch.empty(
+                (self.tp_size * n,), dtype=torch.int64, device=scores.device
+            )
+            self.tp_group.all_gather_into_tensor(gathered_max, scores)
+            self.tp_group.all_gather_into_tensor(gathered_ids, ids)
+            best_rank = torch.argmax(gathered_max.view(self.tp_size, n), dim=0)
+            self.out[:n].copy_(
+                gathered_ids.view(self.tp_size, n)[
+                    best_rank, torch.arange(n, device=ids.device)
+                ]
+            )
             return
         local_max = self.local_max[:n]
         local_arg = self.local_arg[:n]
-        torch.max(logits, dim=-1, out=(local_max, local_arg))
-        if self.org_vocab_start:
-            local_arg.add_(self.org_vocab_start)
+        local_max.copy_(scores)
+        local_arg.copy_(ids)
         gathered_max = self.gathered_max[: self.tp_size * n]
         gathered_ids = self.gathered_ids[: self.tp_size * n]
         self.tp_group.all_gather_into_tensor(gathered_max, local_max)
@@ -256,6 +329,117 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
 
 def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
+
+
+def pure_temperature_gumbel_rows(sampling_info, bs: int):
+    """Rows that draw one full-vocabulary temperature sample.
+
+    Returns None when every row is greedy, or when any row needs top-k / top-p /
+    min-p. Those stay on the existing greedy draft path. A True entry means
+    Gumbel-max; a False entry in a mixed batch stays argmax.
+    """
+    if sampling_info is None or sampling_info.is_all_greedy or bs <= 0:
+        return None
+    if sampling_info.need_top_p_sampling or sampling_info.need_min_p_sampling:
+        return None
+    top_ks = sampling_info.top_ks.view(-1)[:bs]
+    partial_top_k = (top_ks > 1) & (top_ks < TOP_K_ALL)
+    if bool(partial_top_k.any().item()):
+        return None
+    gumbel_rows = top_ks >= TOP_K_ALL
+    if not bool(gumbel_rows.any().item()):
+        return None
+    return gumbel_rows
+
+
+# Vocab tiles stay large enough for the GEMM to stay efficient, and small
+# enough that a tile of logits is all that resides in memory.
+_DRAFT_LM_HEAD_CHUNK = 65536
+
+
+def reduce_draft_lm_head(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    org_vocab_start: int = 0,
+    chunk: int = _DRAFT_LM_HEAD_CHUNK,
+    with_logsumexp: bool = False,
+    temperatures: Optional[torch.Tensor] = None,
+    gumbel_mask: Optional[torch.Tensor] = None,
+    gumbel_noise: Optional[torch.Tensor] = None,
+):
+    """Argmax (or Gumbel-max) over ``hidden @ weight.T`` without storing it.
+
+    Each tile is a GEMM whose logits are reduced before the next tile. Greedy
+    rows keep the first maximum, matching ``torch.argmax``. Gumbel rows add
+    standard Gumbel noise to ``logits / temperature`` and take that argmax,
+    which is an exact sample from the tempered softmax. Logsumexp is over the
+    raw logits, for max-prob confidence.
+    """
+    n, _hidden = hidden.shape
+    vocab = int(weight.shape[0])
+    device = hidden.device
+    if n == 0 or vocab == 0:
+        empty_ids = torch.empty((n,), dtype=torch.int64, device=device)
+        empty_score = torch.empty((n,), dtype=weight.dtype, device=device)
+        empty_f = (
+            torch.empty((n,), dtype=torch.float32, device=device)
+            if with_logsumexp
+            else None
+        )
+        return empty_ids, empty_score, empty_f, empty_f
+
+    best_arg = None
+    best_score = None
+    running_amax = None
+    running_lse = None
+    gumbel = gumbel_mask is not None
+    for start in range(0, vocab, int(chunk)):
+        end = min(start + int(chunk), vocab)
+        logits = torch.matmul(hidden, weight[start:end].T)
+        raw_max, raw_arg = torch.max(logits, dim=-1)
+        raw_arg = raw_arg + start
+        if gumbel:
+            width = end - start
+            if gumbel_noise is None:
+                noise = torch.rand((n, width), device=device, dtype=torch.float32)
+            else:
+                noise = gumbel_noise[:, start:end]
+            noise = noise.clamp(min=1e-8, max=1.0 - 1e-8)
+            # -log(-log(U)) is standard Gumbel(0, 1).
+            gumbel_noise_tile = -torch.log(-torch.log(noise))
+            perturbed = logits.float() / temperatures[:, None] + gumbel_noise_tile
+            pert_max, pert_arg = torch.max(perturbed, dim=-1)
+            pert_arg = pert_arg + start
+            step_arg = torch.where(gumbel_mask, pert_arg, raw_arg)
+            step_score = torch.where(gumbel_mask, pert_max, raw_max.float())
+        else:
+            step_arg = raw_arg
+            step_score = raw_max
+        if with_logsumexp:
+            logits_f = logits.float()
+            tile_amax = logits_f.amax(dim=-1)
+            tile_lse = torch.logsumexp(logits_f, dim=-1)
+            running_amax = (
+                tile_amax
+                if running_amax is None
+                else torch.maximum(running_amax, tile_amax)
+            )
+            running_lse = (
+                tile_lse
+                if running_lse is None
+                else torch.logaddexp(running_lse, tile_lse)
+            )
+        if best_arg is None:
+            best_arg = step_arg
+            best_score = step_score
+            continue
+        take = step_score > best_score
+        best_score = torch.where(take, step_score, best_score)
+        best_arg = torch.where(take, step_arg, best_arg)
+    if org_vocab_start:
+        best_arg = best_arg + int(org_vocab_start)
+    return best_arg.to(torch.int64), best_score, running_amax, running_lse
 
 
 def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
@@ -462,6 +646,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
+        self._gumbel_sampler = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
@@ -840,6 +1025,46 @@ class DFlashWorkerV2(BaseSpecWorker):
             result.sampling_headroom_bytes,
         )
         return result
+
+    def _sampler_for_gumbel(self, lm_head, bs: int):
+        """Dense-head sampler that can draw Gumbel-max outside the draft graph."""
+        needed = bs * (self.block_size - 1)
+
+        def _fits(sampler):
+            return (
+                isinstance(sampler, _DflashDraftSampler)
+                and sampler.out.shape[0] >= needed
+            )
+
+        if _fits(self._draft_sampler):
+            return self._draft_sampler
+        if _fits(self._dcut_eager_sampler):
+            return self._dcut_eager_sampler
+        if _fits(self._gumbel_sampler):
+            return self._gumbel_sampler
+        if not is_dense_head_weight(getattr(lm_head, "weight", None)):
+            return None
+        tp_group = get_tp_group()
+        shard = getattr(lm_head, "shard_indices", None)
+        if shard is None:
+            if tp_group.world_size != 1:
+                return None
+            num_org = int(lm_head.weight.shape[0])
+            org_vocab_start = 0
+        else:
+            if int(shard.num_added_elements) != 0:
+                return None
+            num_org = int(shard.num_org_elements)
+            org_vocab_start = int(shard.org_vocab_start_index)
+        self._gumbel_sampler = _DflashDraftSampler(
+            weight=lm_head.weight,
+            block_size=self.block_size,
+            num_org=num_org,
+            org_vocab_start=org_vocab_start,
+            max_bs=max(bs, 1),
+            tp_group=tp_group if tp_group.world_size > 1 else None,
+        )
+        return self._gumbel_sampler
 
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
@@ -2726,6 +2951,34 @@ class DFlashWorkerV2(BaseSpecWorker):
                         ),
                         lm_head=lm_head,
                     ).view(draft_bs, int(self.block_size) - 1)
+
+            gumbel_rows = None
+            if self.selector is None and not self._is_domino:
+                gumbel_rows = pure_temperature_gumbel_rows(
+                    batch.sampling_info, draft_bs
+                )
+            if gumbel_rows is not None:
+                sampler = self._sampler_for_gumbel(lm_head, draft_bs)
+                if sampler is None:
+                    gumbel_rows = None
+                else:
+                    temperatures = (
+                        batch.sampling_info.temperatures.view(-1)[:draft_bs]
+                        .to(dtype=torch.float32)
+                        .clamp_min(1e-5)
+                    )
+                    hidden = draft_logits_output.hidden_states
+                    if hidden is None:
+                        raise RuntimeError(
+                            "DFLASH draft model returned no hidden states."
+                        )
+                    take = draft_bs * int(self.block_size)
+                    with self.draft_tp_context(self.draft_model_runner.tp_group):
+                        draft_next = sampler.sample_gumbel(
+                            hidden[:take],
+                            temperatures,
+                            gumbel_rows,
+                        )
 
             if self._dcut_planner is not None:
                 confidence = (

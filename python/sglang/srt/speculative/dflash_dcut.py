@@ -107,6 +107,21 @@ def fixed_ratio_budget(*, bs: int, window: int, ratio: float) -> int:
     return max(0, math.ceil(bs * window * ratio) - bs)
 
 
+def batch_size_jumped(previous: int, current: int) -> bool:
+    """The lagged verify budget is reused until the batch changes sharply.
+
+    A one-request arrival is normal at a saturated batch. Recomputing there
+    puts a device sync back between draft and verify. A jump of at least four
+    requests, and at least a quarter of the previous batch, is large enough
+    that last step's token budget no longer prices this step.
+    """
+    if previous < 0 or current < 0:
+        raise ValueError("Batch size must be nonnegative")
+    delta = abs(int(current) - int(previous))
+    limit = max(4, math.ceil(0.25 * int(previous)))
+    return delta >= limit
+
+
 def fixed_draft_request_count(*, bs: int, ratio: float) -> int:
     """Deterministically select a prefix of the current batch, without a GPU sync."""
     if not math.isfinite(ratio) or not 0 <= ratio <= 1:
@@ -165,6 +180,12 @@ class DFlashDcutPlanner:
         self._graph_cost_tables = {}
         self.kept_tokens = self.total_tokens = self.graph_tokens = self.steps = 0
         self.drafted_requests = self.total_requests = 0
+        # Previous step's confidence, copied off the critical path, prices the
+        # next stable batch. ``_staged_event`` orders that copy.
+        self._staged_bs = None
+        self._staged_draft_bs = None
+        self._staged_confidence = None
+        self._staged_event = None
 
     def _cost_table_for_graph(self, bs, grid, draft_bs=None):
         """Price candidate budgets at their executed graph size, before argmax.
@@ -199,6 +220,51 @@ class DFlashDcutPlanner:
             )
         return self._graph_cost_tables[key]
 
+    def _budget_from_confidence(self, confidence, *, bs, draft_bs, grid):
+        survival = compute_sort_survival(confidence)
+        if survival.device.type != "cpu":
+            survival = survival.cpu()
+        return compute_verify_token_budget(
+            history_survival_probs=survival,
+            sps_table=self._cost_table_for_graph(bs, grid, draft_bs),
+            cfg=self.cfg,
+            num_anchor_requests=bs,
+        ).budget
+
+    def _budget_from_staged(self, grid):
+        if self._staged_event is not None:
+            self._staged_event.synchronize()
+            self._staged_event = None
+        return self._budget_from_confidence(
+            self._staged_confidence,
+            bs=self._staged_bs,
+            draft_bs=self._staged_draft_bs,
+            grid=grid,
+        )
+
+    def _stage_confidence(self, confidence, *, bs, draft_bs):
+        # Finish any in-flight copy before reusing the pinned buffer.
+        if self._staged_event is not None:
+            self._staged_event.synchronize()
+            self._staged_event = None
+        self._staged_bs = int(bs)
+        self._staged_draft_bs = int(draft_bs)
+        if confidence.device.type == "cuda":
+            if (
+                self._staged_confidence is None
+                or self._staged_confidence.shape != confidence.shape
+            ):
+                self._staged_confidence = torch.empty(
+                    confidence.shape, dtype=torch.float32, pin_memory=True
+                )
+            self._staged_confidence.copy_(confidence.float(), non_blocking=True)
+            self._staged_event = torch.cuda.Event()
+            self._staged_event.record()
+            return
+        self._staged_confidence = (
+            confidence.detach().to(dtype=torch.float32, device="cpu").clone()
+        )
+
     def plan(self, *, confidence, model_runner, batch_size=None):
         # Confidence contains only the selected prefix; AR rows never participate
         # in the top-k, even when all candidate probabilities underflow to zero.
@@ -214,15 +280,16 @@ class DFlashDcutPlanner:
                 bs=draft_bs, window=self.window, ratio=self.ratio
             )
         else:
-            # The auto planner operates on CPU and includes the B anchor
-            # term in expected output. This exact-current-confidence mode has
-            # one D2H synchronization; fixed has none.
-            budget = compute_verify_token_budget(
-                history_survival_probs=compute_sort_survival(confidence).cpu(),
-                sps_table=self._cost_table_for_graph(bs, grid, draft_bs),
-                cfg=self.cfg,
-                num_anchor_requests=bs,
-            ).budget
+            # Token ids are chosen with this step's confidence either way.
+            # Only the budget integer lags, and only while the batch size stays
+            # near last step. A jump synchronizes and prices the current confidence.
+            if self._staged_bs is None or batch_size_jumped(self._staged_bs, bs):
+                budget = self._budget_from_confidence(
+                    confidence, bs=bs, draft_bs=draft_bs, grid=grid
+                )
+            else:
+                budget = self._budget_from_staged(grid)
+            self._stage_confidence(confidence, bs=bs, draft_bs=draft_bs)
         total = bs + budget
         graph_tokens = (
             round_up_grid(total, grid) if grid and total <= grid[-1] else total

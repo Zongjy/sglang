@@ -148,6 +148,150 @@ class TestDflashDraftSamplerVocabParallel(CustomTestCase):
         )
 
 
+class TestDraftLmHeadTiles(CustomTestCase):
+    def test_tiled_greedy_matches_full_matmul(self):
+        from sglang.srt.speculative.dflash_worker_v2 import reduce_draft_lm_head
+
+        device = torch.device("cuda" if _HAS_CUDA else "cpu")
+        g = torch.Generator(device=device).manual_seed(1)
+        n, vocab, hidden, chunk = 5, 200, 32, 48
+        hs = torch.randn(n, hidden, generator=g, device=device)
+        weight = torch.randn(vocab, hidden, generator=g, device=device)
+        ids, _scores, amax, lse = reduce_draft_lm_head(
+            hs, weight, chunk=chunk, with_logsumexp=True, org_vocab_start=7
+        )
+        full = torch.matmul(hs, weight.T)
+        ref_ids = torch.argmax(full, dim=-1).to(torch.int64) + 7
+        torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
+        full_f = full.float()
+        torch.testing.assert_close(amax, full_f.amax(dim=-1), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            lse, torch.logsumexp(full_f, dim=-1), rtol=1e-5, atol=1e-5
+        )
+
+    def test_gumbel_max_matches_tempered_softmax_sample(self):
+        from sglang.srt.speculative.dflash_worker_v2 import reduce_draft_lm_head
+
+        device = torch.device("cuda" if _HAS_CUDA else "cpu")
+        g = torch.Generator(device=device).manual_seed(2)
+        n, vocab, hidden = 4, 96, 16
+        hs = torch.randn(n, hidden, generator=g, device=device)
+        weight = torch.randn(vocab, hidden, generator=g, device=device)
+        temperatures = torch.tensor([0.5, 1.0, 1.7, 0.8], device=device)
+        noise = torch.rand(n, vocab, generator=g, device=device)
+        # Row 1 stays greedy inside an otherwise tempered batch.
+        gumbel_mask = torch.tensor([True, False, True, True], device=device)
+        ids, _scores, _amax, _lse = reduce_draft_lm_head(
+            hs,
+            weight,
+            chunk=30,
+            temperatures=temperatures,
+            gumbel_mask=gumbel_mask,
+            gumbel_noise=noise,
+        )
+        full = torch.matmul(hs, weight.T)
+        clamped = noise.clamp(min=1e-8, max=1.0 - 1e-8)
+        perturbed = full.float() / temperatures[:, None] + (
+            -torch.log(-torch.log(clamped))
+        )
+        greedy_ids = torch.argmax(full, dim=-1)
+        gumbel_ids = torch.argmax(perturbed, dim=-1)
+        ref = torch.where(gumbel_mask, gumbel_ids, greedy_ids).to(torch.int64)
+        torch.testing.assert_close(ids, ref, rtol=0, atol=0)
+
+    def test_sampler_confidence_matches_max_prob(self):
+        from sglang.srt.speculative.dflash_dcut import MaxProbConfidence
+        from sglang.srt.speculative.dflash_worker_v2 import _DflashDraftSampler
+
+        device = torch.device("cuda" if _HAS_CUDA else "cpu")
+        g = torch.Generator(device=device).manual_seed(3)
+        bs, block, hidden, vocab = 2, 4, 16, 64
+        weight = torch.randn(vocab, hidden, generator=g, device=device)
+        flat = torch.randn(bs * block, hidden, generator=g, device=device)
+        sampler = _DflashDraftSampler(
+            weight=weight,
+            block_size=block,
+            num_org=vocab,
+            org_vocab_start=0,
+            max_bs=bs,
+            confidence=MaxProbConfidence(),
+        )
+        sampler(flat)
+        hs = flat.view(bs, block, -1)[:, 1:, :].reshape(-1, hidden)
+        logits = torch.matmul(hs, weight.T).float()
+        prob = torch.exp(logits.amax(dim=-1) - torch.logsumexp(logits, dim=-1))
+        torch.testing.assert_close(
+            sampler.confidence_out[:bs].reshape(-1), prob, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            sampler.out[: hs.shape[0]],
+            torch.argmax(logits, dim=-1).to(torch.int64),
+            rtol=0,
+            atol=0,
+        )
+
+
+class TestDcutBudgetLag(CustomTestCase):
+    def _planner(self):
+        import tempfile
+        from pathlib import Path
+
+        from sglang.srt.speculative.dflash_dcut import DFlashDcutPlanner
+        from sglang.srt.speculative.dspark_components.dspark_sps import (
+            SpsAdditiveCostTable,
+        )
+
+        # Verify tokens start cheap, then get expensive, so only a confident
+        # batch spends budget.
+        table = SpsAdditiveCostTable(
+            bias_seconds=0.02,
+            bs_probes=[1, 32, 128],
+            alpha_seconds=[0.0, 0.002, 0.01],
+            m_probes=[1, 40, 80, 200, 500],
+            theta_seconds=[0.0, 0.0005, 0.002, 0.05, 0.2],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sps.json"
+            path.write_text(table.to_json())
+            return DFlashDcutPlanner(
+                mode="auto", ratio=1.0, window=4, table_path=str(path)
+            )
+
+    def test_stable_batch_reuses_previous_budget(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.speculative.dflash_dcut import batch_size_jumped
+
+        planner = self._planner()
+        runner = SimpleNamespace(decode_cuda_graph_runner=None)
+        high = torch.full((32, 3), 0.99)
+        low = torch.full((32, 3), 0.01)
+        exact_high = planner._budget_from_confidence(
+            high, bs=32, draft_bs=32, grid=None
+        )
+        exact_low = planner._budget_from_confidence(
+            low, bs=32, draft_bs=32, grid=None
+        )
+        self.assertNotEqual(exact_high, exact_low)
+        self.assertFalse(batch_size_jumped(32, 33))
+        self.assertTrue(batch_size_jumped(32, 128))
+
+        first = planner.plan(confidence=high, model_runner=runner, batch_size=32)
+        second = planner.plan(confidence=low, model_runner=runner, batch_size=33)
+        jumped = planner.plan(
+            confidence=torch.full((128, 3), 0.01),
+            model_runner=runner,
+            batch_size=128,
+        )
+        self.assertEqual(first.total_verify_tokens - 32, exact_high)
+        # 33 is not a sharp jump, so the budget is still the one priced at 32.
+        self.assertEqual(second.total_verify_tokens - 33, exact_high)
+        exact_jump = planner._budget_from_confidence(
+            torch.full((128, 3), 0.01), bs=128, draft_bs=128, grid=None
+        )
+        self.assertEqual(jumped.total_verify_tokens - 128, exact_jump)
+
+
 @unittest.skipUnless(_HAS_CUDA, "triton kernel requires CUDA")
 class TestRebuildCompactDraftReqToToken(CustomTestCase):
     def _legacy(self, draft, target, req_idx, start, lens, verify_2d, bs, block):
