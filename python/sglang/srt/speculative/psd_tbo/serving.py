@@ -1,0 +1,153 @@
+"""HTTP/SSE adapter used by the unchanged spec_dec benchmark client."""
+
+import asyncio
+import json
+import queue
+import uuid
+from contextlib import aclosing, asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from .cuda_graph import execution_config
+
+
+class Frontend:
+    def __init__(self, args, tokenizer, commands, events, processes):
+        self.args, self.tokenizer, self.commands, self.events, self.processes = (
+            args,
+            tokenizer,
+            commands,
+            events,
+            processes,
+        )
+        self.ready = False
+        self.error = None
+        self.active = {}
+
+    async def pump(self):
+        while True:
+            try:
+                event = await asyncio.to_thread(self.events.get, True, 0.2)
+            except queue.Empty:
+                if self.error is None and any(
+                    p.exitcode is not None for p in self.processes
+                ):
+                    event = dict(type="fatal", error="a target model worker exited")
+                else:
+                    continue
+            kind = event["type"]
+            if kind == "ready":
+                self.ready = True
+            elif kind == "fatal":
+                self.ready = False
+                self.error = event["error"]
+                for channel in self.active.values():
+                    channel.put_nowait(event)
+            elif kind == "tokens":
+                channel = self.active.get(event["rid"])
+                if channel is not None:
+                    channel.put_nowait(event)
+
+    def app(self):
+        @asynccontextmanager
+        async def lifespan(app):
+            task = asyncio.create_task(self.pump())
+            try:
+                yield
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        app = FastAPI(lifespan=lifespan)
+
+        @app.get("/model_info")
+        @app.get("/get_server_info")
+        async def info():
+            if not self.ready:
+                raise HTTPException(503, self.error or "model workers are starting")
+            return dict(
+                model_path=self.args.model,
+                max_running_requests=self.args.max_running_requests,
+                execution_mode="psd_tbo",
+                dcut=self.args.dcut,
+                execution=execution_config(self.args),
+                ignore_eos=True,
+            )
+
+        @app.post("/generate")
+        async def generate(request: Request):
+            if not self.ready:
+                raise HTTPException(503, self.error or "models not ready")
+            body = await request.json()
+            params = body.get("sampling_params", {})
+            limit = params.get("max_new_tokens")
+            if (
+                not isinstance(body.get("text"), str)
+                or type(limit) is not int
+                or not 1 <= limit <= max(32, self.args.max_tokens)
+            ):
+                raise HTTPException(
+                    400, "text and a supported positive max_new_tokens are required"
+                )
+            if (
+                params.get("temperature", 0) != 0
+                or params.get("ignore_eos") is not True
+            ):
+                raise HTTPException(
+                    400, "this PSD endpoint supports temperature=0, ignore_eos=true"
+                )
+            tokens = await asyncio.to_thread(
+                self.tokenizer.encode, body["text"], add_special_tokens=False
+            )
+            if (
+                not tokens
+                or len(tokens) + limit + self.args.block_size
+                > self.args.context_capacity
+            ):
+                raise HTTPException(400, "request exceeds context capacity")
+            rid = uuid.uuid4().hex
+            channel = asyncio.Queue()
+            self.active[rid] = channel
+            self.commands.put(dict(type="request", rid=rid, tokens=tokens, limit=limit))
+
+            async def outputs():
+                finished = False
+                try:
+                    while True:
+                        event = await channel.get()
+                        if event["type"] == "fatal":
+                            raise RuntimeError(event["error"])
+                        meta = event["meta_info"]
+                        finished = meta["finish_reason"] is not None
+                        text = self.tokenizer.decode(
+                            event["output_ids"], skip_special_tokens=True
+                        )
+                        yield dict(
+                            text=text, output_ids=event["output_ids"], meta_info=meta
+                        )
+                        if finished:
+                            break
+                finally:
+                    self.active.pop(rid, None)
+                    if not finished:
+                        self.commands.put(dict(type="cancel", rid=rid))
+
+            if body.get("stream", False):
+
+                async def stream():
+                    async with aclosing(outputs()) as iterator:
+                        async for item in iterator:
+                            yield "data: " + json.dumps(item) + "\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(stream(), media_type="text/event-stream")
+            result = None
+            async for item in outputs():
+                result = item
+            return JSONResponse(result)
+
+        return app

@@ -1,0 +1,152 @@
+"""Calibrate target verify and remote draft RPC on the actual PSD GPUs.
+
+Runs before HTTP readiness/client warmup. Scratch KV is overwritten before
+online admission. Repeated shadow steps never advance a user's request.
+"""
+
+import json
+import time
+
+import torch
+
+from .dcut import PROFILE_FORMAT, CostModel, measured_row
+
+
+def calibrate(executor, client, args, rank, shared):
+    start = time.monotonic()
+    profile = dict(
+        format=PROFILE_FORMAT,
+        verify=[],
+        draft=[],
+        overlap_draft=[],
+        overlap_committed=min(4, args.block_size),
+        verify_graph_tokens=executor.verify_graph_grid(),
+        timer="target host wall time; draft includes full RPC; verify includes compact verify/commit",
+        overlap="paired V(K)/RPC(K) per verify budget; additional unblocked RPC probes",
+        samples=args.auto_profile_samples,
+    )
+    sizes = sorted(
+        {args.microbatch}
+        | {2**i for i in range(args.microbatch.bit_length()) if 2**i <= args.microbatch}
+    )
+    contexts = sorted(
+        {
+            min(c, args.context_capacity - args.block_size - 1)
+            for c in args.auto_profile_contexts
+        }
+    )
+    if contexts[0] < args.block_size:
+        raise ValueError("context capacity too small for PSD auto profiling")
+    lengths = sorted(
+        {1, args.block_size} | {k for k in [2, 4, 8, 12] if k <= args.block_size}
+    )
+    commit_lengths = sorted(
+        {1, args.block_size} | {k for k in [4, 8] if k <= args.block_size}
+    )
+    # Use a real tokenized prompt, repeated only to set the profiled KV length.
+    seed_tokens = args.profile_tokens
+    for context in contexts:
+        tails, bonuses, candidates = [], [], []
+        chunk_size = max(1, 8192 // context)
+        prompt = (seed_tokens * ((context + len(seed_tokens) - 1) // len(seed_tokens)))[
+            :context
+        ]
+        for first in range(0, args.microbatch, chunk_size):
+            ids = list(range(first, min(args.microbatch, first + chunk_size)))
+            batch = executor.prefill(ids, [prompt] * len(ids))
+            packet = dict(batch["packet"], op="draft")
+            payload = None
+            if rank == 0:
+                response, values = client.submit(packet, batch["tensors"]).result()
+                payload = values["candidates"].cpu().tolist()
+            token_list = shared(payload, rank)
+            features = batch["tensors"]["features"].view(len(ids), context, -1)
+            tails.append(features[:, -args.block_size :].clone())
+            bonuses.append(batch["bonus"].clone())
+            candidates.append(
+                torch.tensor(token_list, device=executor.device, dtype=torch.int64)
+            )
+            del batch, features
+        tail, bonus, proposed = (
+            torch.cat(tails),
+            torch.cat(bonuses),
+            torch.cat(candidates),
+        )
+        for bs in sizes:
+            ids = list(range(bs))
+
+            def step(keep, committed):
+                tensors = dict(
+                    features=tail[:bs, -committed:]
+                    .reshape(-1, tail.shape[-1])
+                    .contiguous(),
+                    bonus=bonus[:bs].contiguous(),
+                )
+                packet = dict(
+                    op="draft",
+                    request_ids=ids,
+                    starts=[context - committed] * bs,
+                    counts=[committed] * bs,
+                )
+                future = client.submit(packet, tensors) if rank == 0 else None
+                result = None
+                if keep is not None:
+                    scratch = dict(
+                        ids=ids,
+                        prefix=[context] * bs,
+                        bonus=bonus[:bs],
+                        output=[[int(t)] for t in bonus[:bs].cpu().tolist()],
+                    )
+                    result = executor.verify(scratch, [keep] * bs, proposed[:bs])
+                timings = None
+                if rank == 0:
+                    response, _ = future.result()
+                    timings = (
+                        result["verify_wall_ms"] if result else 0,
+                        (
+                            response["target_rpc_end_ns"]
+                            - response["target_rpc_start_ns"]
+                        )
+                        / 1e6,
+                    )
+                return shared(timings, rank)
+
+            # Several cuts may replay the same graph. Profile the largest real
+            # prefix in each bucket once; charge all cuts for executed tokens.
+            probes = {}
+            for keep in lengths:
+                positions = CostModel.executed_positions_for_grid(
+                    bs * keep, executor.verify_graph_grid()
+                )
+                probes[positions] = keep
+            for positions, keep in sorted(probes.items()):
+                samples = [
+                    step(keep, profile["overlap_committed"])
+                    for _ in range(args.auto_profile_samples + 1)
+                ][1:]
+                profile["verify"].append(
+                    measured_row(bs, context, positions / bs, [v for v, d in samples])
+                )
+                profile["overlap_draft"].append(
+                    measured_row(bs, context, positions / bs, [d for v, d in samples])
+                )
+            for committed in commit_lengths:
+                samples = [
+                    step(None, committed)[1]
+                    for _ in range(args.auto_profile_samples + 1)
+                ][1:]
+                profile["draft"].append(measured_row(bs, context, committed, samples))
+            if rank == 0:
+                print(
+                    json.dumps(
+                        dict(auto_profile="measured", microbatch=bs, context=context)
+                    ),
+                    flush=True,
+                )
+    if rank == 0:
+        client.submit(dict(op="reset"), {}).result()
+    shared(None, rank)  # All TP ranks see reset complete before online admission.
+    executor.release(range(executor.request_count))
+    profile["duration_s"] = time.monotonic() - start
+    CostModel(profile)
+    return shared(profile if rank == 0 else None, rank)

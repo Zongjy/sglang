@@ -13,6 +13,8 @@ STYLES = {
     "eagle3": dict(color="tab:orange", linestyle="-", marker="s"),
     "dflash": dict(color="tab:green", linestyle="-", marker="^"),
     "dflash_dcut_auto": dict(color="tab:red", linestyle="-", marker="D"),
+    "psd_tbo": dict(color="tab:purple", linestyle="-", marker="^"),
+    "psd_tbo_dcut_auto": dict(color="tab:brown", linestyle="-", marker="D"),
 }
 DCUT_MARKERS = ("o", "s", "D", "v", "P")
 
@@ -39,7 +41,7 @@ def main():
             parsed["label"] = row["label"]; groups[row["label"]].append(parsed)
     for rows in groups.values(): rows.sort(key=lambda x: x["max_concurrency"])
     if not groups: raise SystemExit(f"no complete rows found in {CSV_PATH}")
-    dcut_index = {label: i for i, label in enumerate(sorted(l for l in groups if l not in STYLES and (l.startswith("dflash_dcut_") or l.startswith("dflash_draftreq"))))}
+    dcut_index = {label: i for i, label in enumerate(sorted(l for l in groups if l not in STYLES and (l.startswith("dflash_dcut_") or l.startswith("dflash_draftreq") or l.startswith("psd_tbo_dcut_r"))))}
     for col, ylabel, name, scale in (("output_throughput_tok_s", "Throughput (tok/s)", "throughput.pdf", 1), ("tpot_p99_s", "TPOT p99 (ms)", "tpot.pdf", 1000), ("ttft_p50_s", "TTFT p50 (ms)", "ttft.pdf", 1000)):
         fig, ax = plt.subplots(figsize=(7, 5), dpi=300)
         for label, rows in groups.items():

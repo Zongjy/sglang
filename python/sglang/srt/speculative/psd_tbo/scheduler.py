@@ -1,0 +1,400 @@
+"""Two-lane online admission, completion, and slot reuse for remote DFlash."""
+
+import queue
+import time
+from collections import deque
+
+import torch
+import torch.distributed as dist
+
+from .calibration import calibrate
+from .cuda_graph import execution_config
+from .dcut import CostModel, choose_prefix_lengths
+from .model import TargetExecutor
+from .transport import RemoteDraftClient
+
+
+def shared(value, rank):
+    from sglang.srt.distributed import get_tp_group
+
+    values = [value if rank == 0 else None]
+    dist.broadcast_object_list(values, src=0, group=get_tp_group().cpu_group)
+    return values[0]
+
+
+def select_batch(batch, indices):
+    """Select requests and their variable-length committed feature segments."""
+    if not indices:
+        return None
+    packet = batch["packet"]
+    chunks = torch.split(batch["tensors"]["features"], packet["counts"])
+    bonus = batch["bonus"][indices].contiguous()
+    return dict(
+        ids=[batch["ids"][i] for i in indices],
+        prefix=[batch["prefix"][i] for i in indices],
+        bonus=bonus,
+        output=[batch["output"][i] for i in indices],
+        packet=dict(
+            packet,
+            request_ids=[batch["ids"][i] for i in indices],
+            starts=[packet["starts"][i] for i in indices],
+            counts=[packet["counts"][i] for i in indices],
+        ),
+        tensors={
+            "features": torch.cat([chunks[i] for i in indices]).contiguous(),
+            "bonus": bonus,
+        },
+    )
+
+
+def merge_batches(left, right):
+    if left is None:
+        result = right
+    else:
+        bonus = torch.cat([left["bonus"], right["bonus"]])
+        result = dict(
+            ids=left["ids"] + right["ids"],
+            prefix=left["prefix"] + right["prefix"],
+            bonus=bonus,
+            output=left["output"] + right["output"],
+            packet=dict(
+                left["packet"],
+                request_ids=left["ids"] + right["ids"],
+                starts=left["packet"]["starts"] + right["packet"]["starts"],
+                counts=left["packet"]["counts"] + right["packet"]["counts"],
+            ),
+            tensors={
+                "features": torch.cat(
+                    [left["tensors"]["features"], right["tensors"]["features"]]
+                ),
+                "bonus": bonus,
+            },
+        )
+    return result
+
+
+class TwoMicroBatchScheduler:
+    def __init__(self, executor, client, args, rank, events, profile=None):
+        self.executor, self.client, self.args, self.rank, self.events = (
+            executor,
+            client,
+            args,
+            rank,
+            events,
+        )
+        self.batches = [None, None]
+        self.ready = [None, None]
+        split = (executor.request_count + 1) // 2
+        self.free = [list(range(split)), list(range(split, executor.request_count))]
+        self.members = {}
+        self.waiting = deque()
+        self.cancelled = set()
+        self.pending_lane = None
+        self.future = None
+        self.turn = 0
+        self.cost = CostModel(profile) if profile else None
+        self.pending_had_prefill = False
+        self.pending_choices = []
+        self.release_slots = []
+        self.stopping = False
+
+    def emit(self, value):
+        if self.rank == 0:
+            self.events.put(value)
+
+    def controls(self, messages):
+        for message in messages:
+            kind = message["type"]
+            if kind == "request":
+                self.waiting.append(message)
+            elif kind == "cancel":
+                if any(
+                    r["rid"] == message["rid"] for r in self.members.values()
+                ) or any(r["rid"] == message["rid"] for r in self.waiting):
+                    self.cancelled.add(message["rid"])
+            elif kind == "stop":
+                self.stopping = True
+            else:
+                raise ValueError(f"unknown engine command: {kind}")
+
+    def accept_ready(self, payload):
+        if payload is None:
+            return
+        lane = self.pending_lane
+        response, tokens = payload
+        draft_ms = (
+            response["target_rpc_end_ns"] - response["target_rpc_start_ns"]
+        ) / 1e6
+        choices, self.pending_choices = self.pending_choices, []
+        if (
+            self.cost is not None
+            and self.rank == 0
+            and not choices
+            and not self.pending_had_prefill
+        ):
+            self.cost.observe("draft", *self.draft_geometry(lane), draft_ms)
+        for choice in choices:
+            if self.rank == 0:
+                bs, context = len(choice["keep"]), choice["verify_context"]
+                base_peer = self.cost.predict("draft", *choice["peer_geometry"])
+                reference = self.cost.predict(
+                    "draft", bs, context, self.cost.profile["overlap_committed"]
+                )
+                self.cost.observe(
+                    "overlap_draft",
+                    bs,
+                    context,
+                    choice["verify_graph_tokens"] / bs,
+                    max(0.001, draft_ms - base_peer + reference),
+                )
+        self.ready[lane] = (
+            response,
+            torch.tensor(tokens, device=self.executor.device, dtype=torch.int64),
+        )
+        self.pending_lane = None
+        self.future = None
+
+    def draft_geometry(self, lane):
+        batch = self.batches[lane]
+        size = len(batch["ids"])
+        return size, sum(batch["prefix"]) / size, sum(batch["packet"]["counts"]) / size
+
+    def dispatch(self):
+        if self.pending_lane is not None:
+            return False
+        for lane in (self.turn, 1 - self.turn):
+            batch = self.batches[lane]
+            if batch is None or self.ready[lane] is not None:
+                continue
+            # Admit waiting requests before freezing this lane for its RPC.
+            if self.waiting and self.free[lane]:
+                continue
+            packet = dict(batch["packet"], release_slots=self.release_slots)
+            if self.rank == 0:
+                self.future = self.client.submit(packet, batch["tensors"])
+            self.release_slots = []
+            self.pending_lane = lane
+            self.pending_had_prefill = False
+            return True
+        return False
+
+    def release_finished(self, lane):
+        batch = self.batches[lane]
+        if batch is None:
+            return
+        keep = []
+        for i, slot in enumerate(batch["ids"]):
+            request = self.members[slot]
+            cancelled = request["rid"] in self.cancelled
+            if cancelled or len(batch["output"][i]) >= request["limit"]:
+                self.cancelled.discard(request["rid"])
+                self.executor.release([slot])
+                self.release_slots.append(slot)
+                del self.members[slot]
+                self.free[lane].append(slot)
+            else:
+                keep.append(i)
+        self.batches[lane] = select_batch(batch, keep)
+
+    def emit_tokens(self, lane):
+        batch = self.batches[lane]
+        for i, slot in enumerate(batch["ids"]):
+            request = self.members[slot]
+            if request["rid"] in self.cancelled:
+                continue
+            output = batch["output"][i]
+            if len(output) > request["limit"]:
+                raise RuntimeError("decoder exceeded max_new_tokens")
+            count = request["verify_ct"]
+            meta = dict(
+                completion_tokens=len(output),
+                prompt_tokens=len(request["tokens"]),
+                spec_verify_ct=count,
+                spec_num_correct_drafts=request["correct"],
+                spec_accept_length=(request["correct"] + count) / count
+                if count
+                else None,
+                spec_dcut_keep_ratio=request["kept"] / (count * self.args.block_size)
+                if count
+                else None,
+                finish_reason={"type": "length", "length": request["limit"]}
+                if len(output) == request["limit"]
+                else None,
+            )
+            self.emit(
+                dict(
+                    type="tokens",
+                    rid=request["rid"],
+                    output_ids=list(output),
+                    meta_info=meta,
+                )
+            )
+
+    def prefill(self):
+        self.waiting = deque(r for r in self.waiting if r["rid"] not in self.cancelled)
+        self.cancelled.intersection_update(r["rid"] for r in self.members.values())
+        choices = [
+            lane
+            for lane in range(2)
+            if self.free[lane]
+            and lane != self.pending_lane
+            and self.ready[lane] is None
+        ]
+        if not self.waiting or not choices:
+            return False
+        lane = max(choices, key=lambda x: len(self.free[x]))
+        requests, slots = [], []
+        prefill_tokens = 0
+        while self.free[lane] and self.waiting:
+            if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > 8192:
+                break
+            slot = self.free[lane].pop(0)
+            request = self.waiting.popleft()
+            prefill_tokens += len(request["tokens"])
+            request.update(verify_ct=0, correct=0, kept=0)
+            self.members[slot] = request
+            requests.append(request)
+            slots.append(slot)
+        if self.pending_lane is not None:
+            self.pending_had_prefill = True
+        added = self.executor.prefill(slots, [r["tokens"] for r in requests])
+        # Emit each new request's first token once; existing requests have not advanced.
+        original = self.batches[lane]
+        self.batches[lane] = added
+        self.emit_tokens(lane)
+        self.release_finished(lane)
+        added = self.batches[lane]
+        self.batches[lane] = original
+        if added is not None:
+            self.batches[lane] = merge_batches(original, added)
+        return True
+
+    def verify(self):
+        for lane in (self.turn, 1 - self.turn):
+            if self.ready[lane] is None:
+                continue
+            batch = self.batches[lane]
+            response, candidates = self.ready[lane]
+            batch["output_limits"] = [
+                self.members[slot]["limit"] for slot in batch["ids"]
+            ]
+            decision = None
+            context = sum(batch["prefix"]) / len(batch["ids"])
+            if self.cost is not None:
+                if self.rank == 0:
+                    limits = [
+                        min(self.args.block_size, n - len(output))
+                        for n, output in zip(batch["output_limits"], batch["output"])
+                    ]
+                    peer = (
+                        self.draft_geometry(self.pending_lane)
+                        if self.pending_lane is not None
+                        else None
+                    )
+                    decision = self.cost.select(
+                        response["confidence"],
+                        limits,
+                        context,
+                        peer,
+                        self.args.auto_overlap_margin,
+                    )
+                decision = shared(decision, self.rank)
+                keep = decision["keep"]
+            elif self.args.dcut == "fixed":
+                keep = choose_prefix_lengths(
+                    response["confidence"], self.args.dcut_ratio, self.args.block_size
+                )
+            else:
+                keep = [self.args.block_size] * len(batch["ids"])
+            result = self.executor.verify(batch, keep, candidates)
+            if decision is not None:
+                if self.rank == 0:
+                    self.cost.observe(
+                        "verify",
+                        len(batch["ids"]),
+                        context,
+                        result["verify_graph_tokens"] / len(batch["ids"]),
+                        result["verify_wall_ms"],
+                    )
+            for slot, n, kept in zip(
+                batch["ids"], result["per_request_commits"], result["per_request_keep"]
+            ):
+                request = self.members[slot]
+                request["verify_ct"] += 1
+                request["correct"] += n - 1
+                request["kept"] += kept
+            if decision is not None and self.pending_lane is not None:
+                self.pending_choices.append(decision)
+            self.emit_tokens(lane)
+            self.ready[lane] = None
+            self.release_finished(lane)
+            self.turn = 1 - lane
+            return True
+        return False
+
+
+def engine_main(rank, args, commands, events):
+    torch.set_grad_enabled(False)
+    executor = TargetExecutor(args, rank)
+    client = (
+        RemoteDraftClient(host=args.host, port=args.port, timeout=args.timeout)
+        if rank == 0
+        else None
+    )
+    scheduler = None
+    try:
+        profile = (
+            calibrate(executor, client, args, rank, shared)
+            if args.dcut == "auto"
+            else None
+        )
+        scheduler = TwoMicroBatchScheduler(
+            executor, client, args, rank, events, profile
+        )
+        scheduler.emit(
+            dict(
+                type="ready",
+                execution=execution_config(args),
+                max_running_requests=executor.request_count,
+            )
+        )
+        while not scheduler.stopping:
+            messages, payload = [], None
+            if rank == 0:
+                while True:
+                    try:
+                        messages.append(commands.get_nowait())
+                    except queue.Empty:
+                        break
+                if scheduler.future is not None and scheduler.future.done():
+                    response, tensors = scheduler.future.result()
+                    payload = response, tensors["candidates"].cpu().tolist()
+            messages, payload = shared((messages, payload), rank)
+            scheduler.accept_ready(payload)
+            scheduler.controls(messages)
+            if scheduler.stopping:
+                break
+            progress = scheduler.dispatch()
+            progress = scheduler.prefill() or progress
+            progress = scheduler.dispatch() or progress
+            progress = scheduler.verify() or progress
+            if not progress and rank == 0:
+                time.sleep(0.001)
+        if rank == 0:
+            if scheduler.future is not None:
+                scheduler.future.result()
+            client.submit({"op": "close"}, {}).result()
+    except BaseException as exc:
+        if rank == 0:
+            events.put(dict(type="fatal", error=f"{type(exc).__name__}: {exc}"))
+        raise
+    finally:
+        if client is not None:
+            client.close()
+        from sglang.srt.distributed.parallel_state import (
+            destroy_distributed_environment,
+            destroy_model_parallel,
+        )
+
+        destroy_model_parallel()
+        destroy_distributed_environment()

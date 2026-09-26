@@ -1,0 +1,478 @@
+"""Native SGLang model executors for two-microbatch parallel DFlash.
+
+Only the target process loads the target transformer. The drafter loads its
+own transformer plus the target embedding/head weights, with independent KV
+allocation. Greedy full-attention Qwen3 supports eager and CUDA Graph execution.
+"""
+
+import os
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+
+def greedy_commit(candidate, predicted):
+    """Return committed input count and newly generated outputs (incl. bonus)."""
+    if not candidate or len(predicted) != len(candidate):
+        raise ValueError("verify requires one prediction per candidate input")
+    accepted = 0
+    while accepted + 1 < len(candidate):
+        if candidate[accepted + 1] != predicted[accepted]:
+            break
+        accepted += 1
+    committed = accepted + 1
+    return committed, candidate[1:committed] + [predicted[accepted]]
+
+
+def resolve_checkpoint(path):
+    if Path(path).is_dir():
+        return Path(path)
+    from huggingface_hub import hf_hub_download
+
+    # A model-only cache need not include the repository's README/assets.
+    return Path(hf_hub_download(path, "config.json", local_files_only=True)).parent
+
+
+def load_checkpoint_tensor(path, key):
+    from safetensors import safe_open
+
+    for shard in sorted(resolve_checkpoint(path).glob("*.safetensors")):
+        with safe_open(shard, framework="pt", device="cpu") as reader:
+            if key in reader.keys():
+                return reader.get_tensor(key).to(device="cuda:0", dtype=torch.bfloat16)
+    raise ValueError(f"checkpoint does not contain {key}")
+
+
+class NativeExecutor:
+    def __init__(self, args, *, draft, rank=0):
+        from sglang.srt.distributed.parallel_state_wrapper import ParallelState
+        from sglang.srt.managers.tp_worker import TpModelWorker
+        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+        from sglang.srt.runtime_context import publish
+        from sglang.srt.server_args import ServerArgs
+
+        self.args = args
+        self.graph_enabled = not getattr(
+            args,
+            "disable_draft_cuda_graph" if draft else "disable_target_cuda_graph",
+            False,
+        )
+        self.last_graph = False
+        self.last_graph_tokens = 0
+        # Remote PSD always uses compact causal verification, including fixed cuts.
+        os.environ["SGLANG_RAGGED_VERIFY_MODE"] = "compact"
+        self.window = args.block_size
+        self.device = torch.device("cuda", rank)
+        torch.cuda.set_device(self.device)
+        self.request_count = (
+            getattr(args, "max_running_requests", None) or 2 * args.microbatch
+        )
+        self.capacity = args.context_capacity
+        tp = 1 if draft else args.target_tp
+        pool_tokens = self.request_count * self.capacity + 64
+        server = ServerArgs(
+            model_path=str(resolve_checkpoint(args.model)),
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path=str(resolve_checkpoint(args.draft_model)),
+            speculative_dflash_block_size=self.window,
+            tp_size=tp,
+            dtype="bfloat16",
+            context_length=self.capacity,
+            max_running_requests=self.request_count,
+            max_total_tokens=pool_tokens,
+            mem_fraction_static=args.mem_fraction_static,
+            disable_overlap_schedule=True,
+            disable_cuda_graph=not self.graph_enabled,
+            disable_prefill_cuda_graph=True,
+            cuda_graph_max_bs_decode=args.microbatch,
+            disable_radix_cache=True,
+            skip_tokenizer_init=True,
+            attention_backend="flashinfer",
+            speculative_draft_attention_backend="flashinfer",
+            random_seed=1,
+            page_size=1,
+        )
+        publish(server, role="scheduler")
+        ps = ParallelState.trivial(
+            tp_rank=rank, tp_size=tp, attn_tp_rank=rank, attn_tp_size=tp, gpu_id=rank
+        )
+        if draft:
+            # A colocated SGLang draft reuses its target's groups. This process
+            # has no target, so bootstrap an independent TP1 world first.
+            from sglang.srt.configs.model_config import ModelConfig
+            from sglang.srt.distributed.bootstrap import init_torch_distributed
+
+            init_torch_distributed(
+                server_args=server,
+                model_config=ModelConfig.from_server_args(server),
+                device="cuda",
+                ps=ps,
+                dist_port=args.local_port,
+                is_draft_worker=False,
+                local_omp_cpuid=None,
+            )
+        self.worker = TpModelWorker(
+            server_args=server,
+            gpu_id=rank,
+            ps=ps,
+            nccl_port=args.local_port,
+            is_draft_worker=draft,
+            context_length=self.capacity,
+            draft_attention_backend="flashinfer" if draft else None,
+        )
+        self.runner = self.worker.model_runner
+        if not draft and self.runner.model_config.hf_config.model_type != "qwen3":
+            raise ValueError("psd_tbo supports dense Qwen3 only")
+        config = MemoryPoolConfig(
+            max_total_num_tokens=pool_tokens, max_running_requests=self.request_count
+        )
+        self.worker.alloc_memory_pool(memory_pool_config=config)
+        self.worker.init_attention_backends()
+        # Draft capture waits until the target head and its capture hook exist.
+        if not draft:
+            self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
+        self.rows = self.runner.req_to_token_pool.alloc_rows(self.request_count)
+        if self.rows is None:
+            raise RuntimeError("unable to allocate request rows")
+        # The runtime caps its KV pool by mem_fraction_static. Reserve only
+        # request-index rows; grow physical KV on demand, never C * max_context.
+        self.mapping = torch.empty(
+            (self.request_count, self.capacity), device=self.device, dtype=torch.int64
+        )
+        self.allocation_lengths = [0] * self.request_count
+
+    def release(self, ids):
+        chunks = [
+            self.mapping[i, : self.allocation_lengths[i]]
+            for i in ids
+            if self.allocation_lengths[i]
+        ]
+        if chunks:
+            self.runner.token_to_kv_pool_allocator.free(torch.cat(chunks))
+        for i in ids:
+            self.allocation_lengths[i] = 0
+
+    def ensure_capacity(self, ids, required):
+        growth = [
+            max(
+                0,
+                min(self.capacity, ((n + 63) // 64) * 64) - self.allocation_lengths[i],
+            )
+            for i, n in zip(ids, required)
+        ]
+        if not sum(growth):
+            return
+        allocator = self.runner.token_to_kv_pool_allocator
+        allocation = allocator.alloc(sum(growth))
+        if allocation is None:
+            raise RuntimeError(
+                f"PSD KV pool exhausted: need {sum(growth)} additional tokens, available {allocator.available_size()}"
+            )
+        offset = 0
+        table = self.runner.req_to_token_pool.req_to_token
+        for i, count in zip(ids, growth):
+            if count:
+                start = self.allocation_lengths[i]
+                locations = allocation[offset : offset + count]
+                self.mapping[i, start : start + count] = locations
+                table[self.rows[i], start : start + count] = locations.to(table.dtype)
+                self.allocation_lengths[i] += count
+                offset += count
+
+    def geometry(self, ids, starts, counts):
+        if len(ids) != len(starts) or len(ids) != len(counts):
+            raise ValueError("batch geometry mismatch")
+        if any(i < 0 or i >= self.request_count for i in ids):
+            raise ValueError("request ID outside reserved cohort")
+        if any(s < 0 or n < 1 or s + n > self.capacity for s, n in zip(starts, counts)):
+            raise ValueError("request exceeds reserved context capacity")
+        self.ensure_capacity(ids, [s + n for s, n in zip(starts, counts)])
+        positions = torch.cat(
+            [torch.arange(s, s + n, device=self.device) for s, n in zip(starts, counts)]
+        )
+        locations = torch.cat(
+            [self.mapping[i, s : s + n] for i, s, n in zip(ids, starts, counts)]
+        )
+        rows = torch.tensor(
+            [self.rows[i] for i in ids], device=self.device, dtype=torch.int64
+        )
+        return rows, positions, locations
+
+    def forward(
+        self, *, ids, starts, counts, tokens, prefill=False, draft=False, embeds=None
+    ):
+        from sglang.srt.model_executor.forward_batch_info import (
+            CaptureHiddenMode,
+            ForwardBatch,
+            ForwardMode,
+        )
+        from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+        from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        rows, positions, locations = self.geometry(ids, starts, counts)
+        seq = [s + n for s, n in zip(starts, counts)] if prefill else starts
+        # DFlash's uniform FlashInfer graph planner consumes final KV lengths
+        # on the host, while generate_attn_arg_prefill adds the window to the
+        # device-side prefix. Supplying only prefix to the host can omit the
+        # last split-KV partition. Match native dflash_worker_v2's contract.
+        host_seq = [s + n for s, n in zip(starts, counts)] if draft else seq
+        mode = ForwardMode.EXTEND if prefill else ForwardMode.TARGET_VERIFY
+        capture = CaptureHiddenMode.NULL if draft else CaptureHiddenMode.FULL
+        layout = None
+        if not prefill and not draft:
+            layout = RaggedVerifyLayout.from_verify_lens(
+                verify_lens_cpu=counts,
+                device=self.device,
+                grid=self.verify_graph_grid() or [sum(counts)],
+            )
+        if layout is not None and layout.graph_num_tokens > sum(counts):
+            padding = layout.graph_num_tokens - sum(counts)
+            # KV slot zero is the allocator's dummy slot, never a live request.
+            tokens = F.pad(tokens, (0, padding))
+            positions = F.pad(positions, (0, padding))
+            locations = F.pad(locations, (0, padding))
+        spec = (
+            None
+            if prefill
+            else DFlashVerifyInput(
+                draft_token=tokens,
+                positions=positions,
+                draft_token_num=self.window,
+                ragged_verify_layout=layout,
+                capture_hidden_mode=capture,
+            )
+        )
+        batch = ForwardBatch(
+            forward_mode=mode,
+            batch_size=len(ids),
+            input_ids=tokens,
+            req_pool_indices=rows,
+            seq_lens=torch.tensor(seq, device=self.device, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor(host_seq, dtype=torch.int32),
+            out_cache_loc=locations,
+            seq_lens_sum=sum(host_seq),
+            positions=positions,
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            spec_info=spec,
+            capture_hidden_mode=capture,
+            input_embeds=embeds,
+            global_num_token_non_padded_cpu=len(tokens),
+        )
+        if prefill:
+            batch.extend_num_tokens = sum(counts)
+            batch.extend_seq_lens = torch.tensor(
+                counts, device=self.device, dtype=torch.int32
+            )
+            batch.extend_prefix_lens = torch.tensor(
+                starts, device=self.device, dtype=torch.int32
+            )
+            batch.extend_seq_lens_cpu = list(counts)
+            batch.extend_prefix_lens_cpu = list(starts)
+            batch.extend_logprob_start_lens_cpu = [0] * len(ids)
+            batch.extend_start_loc = torch.tensor(
+                [sum(counts[:i]) for i in range(len(ids))],
+                device=self.device,
+                dtype=torch.int32,
+            )
+        result = self.runner.forward(batch)
+        self.last_graph = result.can_run_graph
+        self.last_graph_tokens = len(tokens)
+        if self.graph_enabled and not prefill and not result.can_run_graph:
+            raise RuntimeError(
+                "PSD decode CUDA Graph was enabled but this batch did not replay"
+            )
+        out = result.logits_output
+        if layout is not None:
+            # The native runner returns graph-size buffers. Never commit padding.
+            out.next_token_logits = out.next_token_logits[: sum(counts)]
+            out.hidden_states = out.hidden_states[: sum(counts)]
+        return out
+
+    def verify_graph_grid(self):
+        graph = getattr(self.runner, "decode_cuda_graph_runner", None)
+        return list(getattr(graph, "capture_num_tokens", None) or [])
+
+
+class RemoteDraftExecutor(NativeExecutor):
+    def __init__(self, args):
+        super().__init__(args, draft=True)
+        from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+
+        self.model = self.runner.model
+        cfg = parse_dflash_draft_config(
+            draft_hf_config=self.runner.model_config.hf_config
+        )
+        if cfg.is_domino or self.model.candidate_selector is not None:
+            raise ValueError("psd_tbo requires vanilla DFlash")
+        self.mask = cfg.mask_token_id
+        self.model.set_block_size(self.window)
+        self.embedding = load_checkpoint_tensor(args.model, "model.embed_tokens.weight")
+        self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
+        mask_path = resolve_checkpoint(args.draft_model) / "mask_embedding.pt"
+        if mask_path.exists():
+            saved = torch.load(mask_path, map_location=self.device, weights_only=True)
+            if saved["mask_token_id"] != self.mask or saved.get("per_position"):
+                raise ValueError("unsupported trained mask embedding")
+            self.embedding[self.mask].copy_(saved["embedding"])
+        from .cuda_graph import ContextKVGraphs, DraftHead
+
+        self.draft_head = DraftHead(self.head, self.window, args.microbatch)
+        if self.graph_enabled:
+            self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
+        self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
+        self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+
+    def materialize_context(self, features, positions, locations):
+        hidden = self.model.project_target_hidden(features)
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            context = self.model.prepare_context_hidden_for_kv(layer, hidden)
+            k, v = attn.kv_proj_only(context)
+            k = attn.apply_k_rope(positions, attn.apply_k_norm(k))
+            self.runner.token_to_kv_pool.set_kv_buffer(
+                attn.attn,
+                locations,
+                k.view(-1, attn.num_kv_heads, attn.head_dim),
+                v.view(-1, attn.num_kv_heads, attn.head_dim),
+                attn.attn.k_scale,
+                attn.attn.v_scale,
+            )
+
+    def __call__(self, message, values):
+        if message["op"] == "reset":
+            self.release(range(self.request_count))
+            return {}, {}
+        if message["op"] != "draft":
+            raise ValueError("unknown remote operation")
+        ids, starts, counts = (
+            message["request_ids"],
+            message["starts"],
+            message["counts"],
+        )
+        self.release([i for i, s in zip(ids, starts) if s == 0])
+        self.release(set(message.get("release_slots", [])))
+        prefix = [s + n for s, n in zip(starts, counts)]
+        features, bonus = values["features"], values["bonus"]
+        expected_width = self.model.fc.in_features
+        if (
+            tuple(features.shape) != (sum(counts), expected_width)
+            or features.dtype != torch.bfloat16
+        ):
+            raise ValueError("target features have incorrect shape or dtype")
+        if tuple(bonus.shape) != (len(ids),) or bonus.dtype != torch.int64:
+            raise ValueError("bonus tokens have incorrect shape or dtype")
+        if any(p + self.window > self.capacity for p in prefix):
+            raise ValueError("draft would exceed context capacity")
+        _, positions, locations = self.geometry(ids, starts, counts)
+        if self.context_graphs is None:
+            self.materialize_context(features, positions, locations)
+        else:
+            self.context_graphs.run(features, positions, locations)
+        tokens = torch.full(
+            (len(ids), self.window), self.mask, dtype=torch.int64, device=self.device
+        )
+        tokens[:, 0] = bonus
+        out = self.forward(
+            ids=ids,
+            starts=list(prefix),
+            counts=[self.window] * len(ids),
+            tokens=tokens.flatten(),
+            draft=True,
+            embeds=F.embedding(tokens.flatten(), self.embedding),
+        )
+        if self.last_graph:
+            proposed, scores = (
+                self.draft_head.proposed[: len(ids)],
+                self.draft_head.confidence[: len(ids)],
+            )
+        else:
+            proposed, scores = self.draft_head.compute(out.hidden_states)
+        tokens[:, 1:] = proposed
+        return dict(confidence=scores.cpu().tolist()), {"candidates": tokens}
+
+
+class TargetExecutor(NativeExecutor):
+    def __init__(self, args, rank):
+        super().__init__(args, draft=False, rank=rank)
+
+    def prefill(self, ids, prompts):
+        self.release(ids)
+        counts = [len(p) for p in prompts]
+        tokens = torch.tensor(
+            [t for p in prompts for t in p], device=self.device, dtype=torch.int64
+        )
+        out = self.forward(
+            ids=ids, starts=[0] * len(ids), counts=counts, tokens=tokens, prefill=True
+        )
+        bonus = out.next_token_logits.argmax(-1)
+        if bonus.numel() != len(ids) or out.hidden_states is None:
+            raise RuntimeError(
+                "target prefill did not return full context features and bonus tokens"
+            )
+        packet = dict(op="draft", request_ids=ids, starts=[0] * len(ids), counts=counts)
+        return dict(
+            ids=ids,
+            prefix=counts,
+            bonus=bonus,
+            output=[[t] for t in bonus.cpu().tolist()],
+            packet=packet,
+            tensors={"features": out.hidden_states.contiguous(), "bonus": bonus},
+        )
+
+    def verify(self, lane, keep, candidates):
+        if len(keep) != len(lane["ids"]) or any(
+            not 1 <= k <= self.window for k in keep
+        ):
+            raise ValueError("invalid remote keep lengths")
+        if tuple(candidates.shape) != (len(keep), self.window):
+            raise ValueError("invalid remote candidate shape")
+        if not torch.equal(candidates[:, 0], lane["bonus"]):
+            raise RuntimeError("draft anchor differs from committed bonus")
+        if "output_limits" in lane:
+            remaining = [
+                limit - len(output)
+                for limit, output in zip(lane["output_limits"], lane["output"])
+            ]
+            if any(n <= 0 for n in remaining):
+                raise RuntimeError("finished request reached verifier")
+            keep = [min(k, n) for k, n in zip(keep, remaining)]
+        tokens = torch.cat([candidates[i, :n] for i, n in enumerate(keep)])
+        start_ns = time.monotonic_ns()
+        out = self.forward(
+            ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens
+        )
+        predictions = out.next_token_logits.argmax(-1).cpu().tolist()
+        candidate_list = candidates.cpu().tolist()
+        commits, next_bonus, features = [], [], []
+        offset = 0
+        for i, count in enumerate(keep):
+            n, generated = greedy_commit(
+                candidate_list[i][:count], predictions[offset : offset + count]
+            )
+            commits.append(n)
+            next_bonus.append(generated[-1])
+            lane["output"][i].extend(generated)
+            features.append(out.hidden_states[offset : offset + n])
+            offset += count
+        if offset != len(predictions):
+            raise RuntimeError("compact verify produced unexpected logits row count")
+        bonus = torch.tensor(next_bonus, device=self.device, dtype=torch.int64)
+        features = torch.cat(features).contiguous()
+        torch.cuda.current_stream(self.device).synchronize()
+        old_prefix = lane["prefix"]
+        lane["prefix"] = [p + n for p, n in zip(old_prefix, commits)]
+        lane["bonus"] = bonus
+        lane["packet"] = dict(
+            op="draft", request_ids=lane["ids"], starts=old_prefix, counts=commits
+        )
+        lane["tensors"] = {"features": features, "bonus": bonus}
+        result = dict(
+            verify_wall_ms=(time.monotonic_ns() - start_ns) / 1e6,
+            verify_graph_tokens=self.last_graph_tokens,
+            per_request_commits=commits,
+            per_request_keep=keep,
+        )
+        return result
