@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline decode-phase breakdown profiling: draft vs target (verify) GPU time.
 
-Unlike run_benchmark.sh (SPECTRE-style online load), this script measures the
+Unlike run_benchmark.py (SPECTRE-style online load), this script measures the
 per-decode-iteration breakdown needed for the paper-style figure: for each
 (draft method, batch size) point it
 
@@ -71,8 +71,7 @@ STEP_SPAN_RE = re.compile(r"^step\[(\w+) bs=(\d+)")
 #   standalone k=4 (num_steps=3), eagle3 k=4 (num_steps=3), dflash k=16 (block).
 # standalone and eagle3 are matched at k=4 on purpose: MAT grows with k, so a
 # k=3 eagle3 against a k=4 standalone is not a method comparison.
-# NOTE: run_benchmark.sh (the online sweep) still runs eagle3 k=3; that sweep
-# was completed with the old window, so the two are deliberately not in sync.
+# run_benchmark.py runs the online sweep at the same three windows.
 DRAFT_CONFIGS = {
     "standalone": {
         "algorithm": "STANDALONE",
@@ -229,7 +228,7 @@ def parse_args() -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------
-# Server management (same lifecycle discipline as run_benchmark.sh)
+# Server management (same lifecycle discipline as run_benchmark.py)
 # ---------------------------------------------------------------------------
 
 

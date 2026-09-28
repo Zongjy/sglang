@@ -1,0 +1,367 @@
+"""Run every (dataset, method, concurrency) point and collect them into one CSV.
+
+    python run_benchmark.py --methods dflash-cut_fixed,psd_tbo --datasets math500 --concurrency 4,8
+
+The work is split three ways: `sweep` says what to measure, `launch` runs one
+point, and this file walks the points, records failures and summarizes them.
+
+One invocation covers one GPU layout, because the engines want different ones:
+the sglang server spreads its target over `--gpus`, while the psd engines put a
+drafter beside a smaller target. A full comparison is therefore two invocations
+sharing `--output-root`; the collector reads the whole root either way.
+"""
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from urllib.request import urlopen
+
+import msgspec
+
+import launch
+import sweep
+
+BENCH = Path(__file__).resolve().parent
+
+
+class Run(msgspec.Struct, frozen=True, kw_only=True):
+    """One invocation: where results go, how engines start, which files feed clients."""
+
+    root: Path
+    launcher: launch.LaunchSettings
+    datasets: dict[str, Path]
+
+
+def float_tuple(text):
+    return tuple(float(value) for value in text.split(",") if value)
+
+
+def int_tuple(text):
+    return tuple(int(value) for value in text.split(",") if value)
+
+
+def split(text):
+    return tuple(value.strip() for value in text.split(",") if value.strip())
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+
+    what = parser.add_argument_group("what to measure")
+    what.add_argument(
+        "--methods",
+        default="ar,standalone,eagle3,dflash,dflash-cut_fixed,dflash-cut_auto",
+    )
+    what.add_argument("--datasets", default="sharegpt,math500")
+    what.add_argument(
+        "--concurrency",
+        type=lambda text: [int(value) for value in text.split(",")],
+        default="4,8,16,32,64,128",
+    )
+    what.add_argument("--ratios", type=float_tuple, default=(1.0, 0.75, 0.5, 0.25))
+    what.add_argument("--draft-request-ratios", type=float_tuple, default=(1.0,))
+    what.add_argument(
+        "--cost-table", type=Path, default=BENCH / "results/dcut_cost_tp2_ctx2048.json"
+    )
+    what.add_argument("--confidence-head", type=Path)
+    what.add_argument("--standalone-draft-tokens", type=int, default=4)
+    what.add_argument("--eagle3-draft-tokens", type=int, default=4)
+    what.add_argument("--dflash-draft-tokens", type=int, default=16)
+    what.add_argument(
+        "--dflash-model", default=os.getenv("DFLASH_DRAFT_MODEL", "z-lab/Qwen3-8B-DFlash-b16")
+    )
+
+    where = parser.add_argument_group("where the engines run")
+    where.add_argument("--target-model", "--model", default=os.getenv("TARGET_MODEL", "Qwen/Qwen3-8B"))
+    where.add_argument("--gpus", default=os.getenv("GPUS", "0,1"))
+    where.add_argument("--draft-gpus", default=os.getenv("DRAFT_GPUS"))
+    where.add_argument("--draft-host", default=os.getenv("DRAFT_HOST", "local"))
+    where.add_argument("--draft-repo")
+    where.add_argument("--draft-python")
+    where.add_argument("--target-address")
+    where.add_argument("--http-port", type=int, default=31000)
+    where.add_argument("--transport-port", type=int, default=32580)
+    where.add_argument("--local-port", type=int, default=32600)
+    where.add_argument("--draft-local-port", type=int)
+
+    limits = parser.add_argument_group("limits")
+    limits.add_argument("--max-tokens", type=int, default=int(os.getenv("MAX_TOKENS", "1024")))
+    limits.add_argument(
+        "--prompt-max-tokens", type=int, default=int(os.getenv("PROMPT_MAX_TOKENS", "2048"))
+    )
+    limits.add_argument("--mem-fraction-static", type=float)
+    limits.add_argument("--startup-timeout", type=int, default=600)
+    limits.add_argument("--case-timeout", type=int, default=3600)
+    limits.add_argument("--request-timeout-s", type=float, default=1800)
+    limits.add_argument("--cooldown-s", type=float, default=10)
+    limits.add_argument("--auto-profile-contexts", type=int_tuple, default=(128, 512, 2048))
+    limits.add_argument("--auto-profile-samples", type=int, default=3)
+    limits.add_argument("--auto-overlap-margin", type=float, default=1.0)
+    limits.add_argument("--sbo-verify-cap", type=int, default=0)
+    limits.add_argument("--acceptance-profile", type=Path)
+    limits.add_argument("--disable-target-cuda-graph", action="store_true")
+    limits.add_argument("--disable-draft-cuda-graph", action="store_true")
+
+    quality = parser.add_argument_group("quality probe")
+    quality.add_argument("--quality-only", action="store_true")
+    quality.add_argument("--quality-datasets")
+    quality.add_argument("--quality-prompts", type=int, default=16)
+    quality.add_argument("--quality-steps", type=int, default=8)
+    quality.add_argument("--quality-cut", type=int, default=3)
+
+    control = parser.add_argument_group("run control")
+    control.add_argument("--dataset-dir", type=Path, default=BENCH / "dataset")
+    control.add_argument("--output-root", type=Path, default=os.getenv("OUTPUT_ROOT"))
+    control.add_argument("--hf-hub-offline", default=os.getenv("HF_HUB_OFFLINE", "1"))
+    control.add_argument("--resume", action="store_true", help="skip points already measured")
+    control.add_argument("--no-plot", action="store_true")
+    control.add_argument("--dry-run", action="store_true")
+
+    args = parser.parse_args(argv)
+    args.methods = split(args.methods)
+    args.datasets = split(args.datasets)
+    return args
+
+
+def method_options(args):
+    return sweep.MethodOptions(
+        ratios=args.ratios,
+        draft_request_ratios=args.draft_request_ratios,
+        standalone_draft_tokens=args.standalone_draft_tokens,
+        eagle3_draft_tokens=args.eagle3_draft_tokens,
+        dflash_draft_tokens=args.dflash_draft_tokens,
+        dflash_model=args.dflash_model,
+        cost_table=args.cost_table,
+        confidence_head=args.confidence_head,
+    )
+
+
+def launcher_for(args, options):
+    return launch.LaunchSettings(
+        target_model=args.target_model,
+        draft_model=options.dflash_model,
+        draft_tokens=options.dflash_draft_tokens,
+        max_tokens=args.max_tokens,
+        prompt_max_tokens=args.prompt_max_tokens,
+        gpus=args.gpus,
+        draft_gpus=args.draft_gpus,
+        http_port=args.http_port,
+        transport_port=args.transport_port,
+        local_port=args.local_port,
+        draft_local_port=args.draft_local_port,
+        mem_fraction_static=args.mem_fraction_static,
+        startup_timeout=args.startup_timeout,
+        case_timeout=args.case_timeout,
+        request_timeout_s=args.request_timeout_s,
+        cooldown_s=args.cooldown_s,
+        auto_profile_contexts=args.auto_profile_contexts,
+        auto_profile_samples=args.auto_profile_samples,
+        auto_overlap_margin=args.auto_overlap_margin,
+        sbo_verify_cap=args.sbo_verify_cap,
+        acceptance_profile=args.acceptance_profile,
+        quality_only=args.quality_only,
+        quality_datasets=args.quality_datasets,
+        quality_prompts=args.quality_prompts,
+        quality_steps=args.quality_steps,
+        quality_cut=args.quality_cut,
+        draft_host=args.draft_host,
+        draft_repo=args.draft_repo,
+        draft_python=args.draft_python,
+        target_address=args.target_address,
+        disable_target_cuda_graph=args.disable_target_cuda_graph,
+        disable_draft_cuda_graph=args.disable_draft_cuda_graph,
+        hf_hub_offline=args.hf_hub_offline,
+    )
+
+
+def build_run(args):
+    """Resolve the datasets, then freeze everything the point loop needs."""
+    options = method_options(args)
+    needed = max(sweep.request_count(c) for c in args.concurrency)
+    root = args.output_root or sweep.default_root(args.target_model)
+    datasets = {
+        name: prepare_dataset(args, root, name, needed, dry_run=args.dry_run)
+        for name in args.datasets
+    }
+    return Run(root=root, launcher=launcher_for(args, options), datasets=datasets)
+
+
+def prepare_dataset(args, root, name, needed, *, dry_run):
+    """Point the client at a file holding at least `needed` prompts."""
+    if name not in sweep.DATASETS:
+        raise SystemExit(f"unknown dataset {name!r}; known: {', '.join(sweep.DATASETS)}")
+    source = args.dataset_dir / sweep.DATASETS[name]
+    if not source.is_file():
+        raise SystemExit(f"missing dataset file: {source}")
+    return sweep.prepare(
+        name,
+        source,
+        root / "datasets" / source.name,
+        needed,
+        dry_run=dry_run,
+    )
+
+
+def run_point(run, dataset, method, concurrency, directory):
+    """One measurement: engines up, client driven to completion, artifacts written."""
+    directory.mkdir(parents=True, exist_ok=True)
+    settings = run.launcher
+    with launch.start(
+        method, settings, concurrency=concurrency, directory=directory
+    ) as engines:
+        if settings.quality_only:
+            # The target probes itself while starting and writes where it was told.
+            if not (directory / "quality_profile.json").is_file():
+                raise RuntimeError("quality probe did not write its result")
+            return
+        client = launch.client_command(
+            method,
+            settings,
+            dataset=run.datasets[dataset],
+            concurrency=concurrency,
+            directory=directory,
+            ignore_eos=sweep.IGNORE_EOS,
+        )
+        with (directory / "command.sh").open("a") as handle:
+            handle.write(launch.format_command(client) + "\n")
+        launch.run_client(
+            client, engines, timeout=settings.case_timeout, directory=directory
+        )
+        if method.execution_mode == "psd_sbo":
+            capture_diagnostics(engines.url, directory)
+
+
+def capture_diagnostics(url, directory):
+    """PSD-SBO records why it cut where it did; keep that beside the results."""
+    with urlopen(f"{url}/diagnostics", timeout=30) as response:
+        payload = json.load(response)
+    (directory / "engine_diagnostics.json").write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def print_plan(run, points):
+    """The exact processes a run would start, in the order it would start them."""
+    for dataset, method, concurrency in points:
+        directory = sweep.point_dir(run.root, dataset, method, concurrency)
+        print(f"[{method.name}] C={concurrency}, output={directory}", flush=True)
+        commands = [
+            *launch.commands(method, run.launcher, concurrency, directory=directory),
+            launch.client_command(
+                method,
+                run.launcher,
+                dataset=run.datasets[dataset],
+                concurrency=concurrency,
+                directory=directory,
+                ignore_eos=sweep.IGNORE_EOS,
+            ),
+        ]
+        for command in commands:
+            print(f"{command.role}: {launch.format_command(command)}", flush=True)
+
+
+def run_points(run, points, *, resume):
+    """Measure each point, isolating failures so one bad point cannot stop the rest."""
+    failures = []
+    for dataset, method, concurrency in points:
+        directory = sweep.point_dir(run.root, dataset, method, concurrency)
+        if resume and sweep.done(directory, method):
+            print(f"skip: {directory}", flush=True)
+            continue
+        print(f"[{method.name}] C={concurrency}, output={directory}", flush=True)
+        try:
+            run_point(run, dataset, method, concurrency, directory)
+        except Exception as error:  # noqa: BLE001 - reported, then the sweep goes on
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "FAILED").write_text(f"{error}\n")
+            failures.append(f"{directory}: {error}")
+            print(f"FAILED: {error}", file=sys.stderr, flush=True)
+        finally:
+            tag_gpu_count(directory, method, run.launcher)
+    return failures
+
+
+def tag_gpu_count(directory, method, settings):
+    """Record how many GPUs the point held, so throughput can be normalized."""
+    path = sweep.summary_path(directory, method)
+    if not path.is_file():
+        return
+    rows = json.loads(path.read_text())
+    for row in rows:
+        row["num_gpus"] = launch.gpu_count(method, settings)
+    path.write_text(json.dumps(rows, indent=2) + "\n")
+
+
+def collect(root, datasets):
+    """Fold every point's summary under `root` into one row per load point."""
+    rows = []
+    for path in sorted(root.glob("*/*/*/*_summary.json")):
+        dataset, label = path.relative_to(root).parts[:2]
+        if dataset not in datasets:
+            continue
+        for row in json.loads(path.read_text()):
+            rows.append({"dataset": dataset, "label": label, **row})
+    return rows
+
+
+def write_csv(path, rows):
+    if not rows:
+        raise SystemExit(f"no summaries found under {path.parent}")
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"wrote {len(rows)} rows to {path}", flush=True)
+
+
+def plot(csv_path):
+    subprocess.run(
+        [sys.executable, str(BENCH / "plot_performance.py"), str(csv_path)],
+        check=False,
+    )
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    methods = sweep.methods(args.methods, method_options(args))
+    points = list(sweep.points(methods, args.datasets, args.concurrency))
+    run = build_run(args)
+
+    if args.dry_run:
+        print_plan(run, points)
+        print(
+            f"{len(run.datasets)} datasets x {len(methods)} methods x "
+            f"{len(args.concurrency)} concurrency points",
+            flush=True,
+        )
+        return 0
+
+    for method in methods:
+        launch.validate(method.engine, run.launcher)
+    print(
+        f"{len(points)} points into {run.root}, "
+        f"{launch.gpu_count(methods[0], run.launcher)} GPUs per point",
+        flush=True,
+    )
+    failures = run_points(run, points, resume=args.resume)
+    rows = collect(run.root, set(args.datasets))
+    if rows:
+        write_csv(run.root / "summary.csv", rows)
+        if not args.no_plot:
+            plot(run.root / "summary.csv")
+    if failures:
+        print(f"{len(failures)} point(s) failed:", file=sys.stderr)
+        for failure in failures:
+            print(f"  - {failure}", file=sys.stderr)
+        return 1
+    if not rows:
+        raise SystemExit(f"no summaries found under {run.root}")
+    print(f"All benchmark points complete: {run.root}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -130,6 +130,14 @@ class NativeExecutor:
         )
         self.worker.alloc_memory_pool(memory_pool_config=config)
         self.worker.init_attention_backends()
+        if getattr(args, "execution_mode", "psd_tbo") == "psd_sbo":
+            from .cuda_graph import enlarge_prefill_plan_workspace
+
+            # Graph capture may use a separate decode backend instance.
+            backends = [self.runner.attn_backend, self.runner.decode_attn_backend]
+            backends.extend(self.runner.decode_attn_backend_group or [])
+            for backend in {id(b): b for b in backends if b is not None}.values():
+                enlarge_prefill_plan_workspace(backend, args.microbatch)
         # Draft capture waits until the target head and its capture hook exist.
         if not draft:
             self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
@@ -469,8 +477,11 @@ class TargetExecutor(NativeExecutor):
             op="draft", request_ids=lane["ids"], starts=old_prefix, counts=commits
         )
         lane["tensors"] = {"features": features, "bonus": bonus}
+        end_ns = time.monotonic_ns()
         result = dict(
-            verify_wall_ms=(time.monotonic_ns() - start_ns) / 1e6,
+            verify_wall_ms=(end_ns - start_ns) / 1e6,
+            verify_start_ns=start_ns,
+            verify_end_ns=end_ns,
             verify_graph_tokens=self.last_graph_tokens,
             per_request_commits=commits,
             per_request_keep=keep,

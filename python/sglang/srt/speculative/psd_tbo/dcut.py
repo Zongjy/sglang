@@ -137,13 +137,38 @@ class CostModel:
             )
         )
 
-    def select(self, confidence, limits, context, peer, margin=1.0):
+    def select(
+        self,
+        confidence,
+        limits,
+        context,
+        peer,
+        margin=1.0,
+        *,
+        survival=None,
+        objective="verify",
+        overhead_ms=0.0,
+    ):
         """Maximize expected MAT/V subject to V >= margin * remote D.
 
         Each budget selects the globally highest prefix-survival probabilities.
         Limits cap verification BEFORE scoring, including final request rounds.
+        SBO uses 'period': maximize MAT/(max(V,D)+overhead) without imposing
+        V>=D. D is the independent RPC at the current feature count. Target
+        receive waits are already hidden under V; only residual cycle overhead
+        belongs outside max(V,D). The default 'verify' preserves TBO's objective.
         """
         bs = len(confidence)
+        if (
+            objective not in ("verify", "period")
+            or not math.isfinite(overhead_ms)
+            or overhead_ms < 0
+        ):
+            raise ValueError("invalid auto objective or overhead")
+        if objective == "period" and peer is None:
+            raise ValueError("pipeline period requires a draft geometry")
+        if survival is not None and len(survival) != bs:
+            raise ValueError("invalid survival rows")
         if not bs or len(limits) != bs or any(n < 1 for n in limits):
             raise ValueError("invalid request lengths for auto")
         window = len(confidence[0]) + 1
@@ -151,13 +176,21 @@ class CostModel:
         for i, row in enumerate(confidence):
             if len(row) != window - 1:
                 raise ValueError("inconsistent confidence shape")
-            survival = 1.0
+            cumulative = 1.0
+            if survival is not None and len(survival[i]) != len(row):
+                raise ValueError("invalid survival shape")
             for depth, p in enumerate(row, 1):
                 if not math.isfinite(p) or not 0 <= p <= 1:
                     raise ValueError("invalid draft confidence")
-                survival *= p
+                if survival is None:
+                    cumulative *= p
+                else:
+                    value = survival[i][depth - 1]
+                    if not math.isfinite(value) or not 0 <= value <= cumulative:
+                        raise ValueError("survival must be nonincreasing probabilities")
+                    cumulative = value
                 if depth < limits[i]:
-                    ranked.append((-survival, depth, i))
+                    ranked.append((-cumulative, depth, i))
         ranked.sort()  # Depth makes ties prefix-closed.
         verify_curve = (
             [(k, self.predict("verify", bs, context, k)) for k in range(1, window + 1)]
@@ -168,24 +201,21 @@ class CostModel:
         reference_draft = self.predict(
             "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
         )
-        # A target GPU can delay NCCL completion while running verify. Price
-        # that contention at EACH candidate budget; a full-window RPC timer
-        # is not an independent draft cost for all smaller candidates.
+
+        def draft_cost(length):
+            if objective == "period" or peer is None:
+                return base_draft
+            # Preserve TBO's measured contention model. SBO charges independent
+            # D and measures residual cycle overhead separately.
+            return max(
+                base_draft,
+                base_draft
+                + self.predict("overlap_draft", bs, context, length)
+                - reference_draft,
+            )
+
         draft_curve = (
-            [
-                (
-                    k,
-                    max(
-                        base_draft,
-                        base_draft
-                        + self.predict("overlap_draft", bs, context, k)
-                        - reference_draft,
-                    )
-                    if peer is not None
-                    else 0.0,
-                )
-                for k in range(1, window + 1)
-            ]
+            [(k, draft_cost(k)) for k in range(1, window + 1)]
             if not self.profile.get("verify_graph_tokens")
             else []
         )
@@ -199,16 +229,7 @@ class CostModel:
             for positions in grid[first : last + 1]:
                 length = positions / bs
                 verify_ms = self.predict("verify", bs, context, length)
-                draft_ms = (
-                    max(
-                        base_draft,
-                        base_draft
-                        + self.predict("overlap_draft", bs, context, length)
-                        - reference_draft,
-                    )
-                    if peer is not None
-                    else 0.0
-                )
+                draft_ms = draft_cost(length)
                 graph_costs[positions] = (verify_ms, draft_ms)
         gains = [float(bs)]
         for negative, _, _ in ranked:
@@ -224,7 +245,7 @@ class CostModel:
                 estimated_verify_ms=verify_ms,
                 estimated_draft_ms=draft_ms,
                 objective_mat_per_ms=gain / bs / verify_ms,
-                estimated_period_ms=max(verify_ms, draft_ms),
+                estimated_period_ms=max(verify_ms, draft_ms) + overhead_ms,
                 feasible=verify_ms >= margin * draft_ms,
             )
 
@@ -246,7 +267,7 @@ class CostModel:
             lo = 0
             for executed, (verify_ms, draft_ms) in graph_costs.items():
                 hi = min(len(ranked), executed - bs)
-                period = max(verify_ms, draft_ms)
+                period = max(verify_ms, draft_ms) + overhead_ms
                 if verify_ms >= margin * draft_ms:
                     c = candidate(
                         earliest_tie(lo, hi, verify_ms), executed, verify_ms, draft_ms
@@ -288,23 +309,25 @@ class CostModel:
                     best = c
                 if (
                     fallback is None
-                    or c["expected_mat"] / max(verify_ms, draft_ms)
+                    or c["expected_mat"] / c["estimated_period_ms"]
                     > fallback["expected_mat"] / fallback["estimated_period_ms"]
                 ):
                     fallback = c
-        selected = best or fallback
+        if objective == "period":
+            selected, reason = fallback, "max_mat_per_period"
+        else:
+            selected = best or fallback
+            reason = (
+                "no_peer"
+                if peer is None
+                else "feasible" if best is not None else "no_feasible_budget"
+            )
         keep = [1] * bs
         for _, _, request in ranked[: selected["verify_positions"] - bs]:
             keep[request] += 1
         selected["keep"] = keep
         selected.update(
-            reason=(
-                "no_peer"
-                if peer is None
-                else "feasible"
-                if best is not None
-                else "no_feasible_budget"
-            ),
+            reason=reason,
             overlap_margin=margin,
             selected_ratio=selected["verify_positions"] / (bs * window),
             draft_outside_profile=peer is not None
@@ -313,12 +336,18 @@ class CostModel:
                 "verify", bs, context, selected["verify_graph_tokens"] / bs
             ),
             candidate_count=len(ranked) + 1,
+            objective=objective,
+            estimated_overhead_ms=overhead_ms,
+            objective_mat_per_period_ms=selected["expected_mat"]
+            / selected["estimated_period_ms"],
         )
         selected.update(
             estimated_unblocked_draft_ms=base_draft,
             peer_geometry=peer,
             verify_context=context,
         )
+        if objective == "period":
+            selected["draft_time_basis"] = "unblocked_rpc"
         return selected
 
 

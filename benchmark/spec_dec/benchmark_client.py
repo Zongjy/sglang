@@ -3,7 +3,8 @@
 
 Requests arrive according to a Poisson process and are admitted through a
 client-side FIFO concurrency cap. Prompts come from converted ShareGPT JSONL,
-are truncated by tokenizer length, and use greedy fixed-length decoding.
+are truncated by tokenizer length, and use greedy decoding: fixed-length by
+default, or stopping at EOS with `--no-ignore-eos`.
 """
 from __future__ import annotations
 
@@ -143,13 +144,20 @@ class MetricState:
             return None
         return (self.last_token_s - self.first_token_s) / (self.completion_tokens - 1)
 
-    def error(self, expected_tokens: int) -> str | None:
+    def error(self, expected_tokens: int, ignore_eos: bool = True) -> str | None:
         if not self.finished:
             return "stream ended without finish_reason"
-        if self.completion_tokens != expected_tokens:
-            return f"completion_tokens={self.completion_tokens}, expected={expected_tokens}"
         reason = self.finish_reason.get("type") if isinstance(self.finish_reason, dict) else self.finish_reason
-        if reason != "length":
+        if ignore_eos:
+            if self.completion_tokens != expected_tokens:
+                return f"completion_tokens={self.completion_tokens}, expected={expected_tokens}"
+            if reason != "length":
+                return f"unexpected finish_reason type {reason!r}"
+            return None
+        # An EOS-stopped request is complete at any length up to the cap.
+        if self.completion_tokens is None or self.completion_tokens > expected_tokens:
+            return f"completion_tokens={self.completion_tokens}, expected at most {expected_tokens}"
+        if reason not in ("length", "stop"):
             return f"unexpected finish_reason type {reason!r}"
         return None
 
@@ -223,7 +231,7 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     dispatch = started - benchmark_started
     error = None
     try:
-        payload = {"text": prompt, "sampling_params": {"temperature": config.temperature, "max_new_tokens": config.max_tokens, "ignore_eos": True}, "stream": True}
+        payload = {"text": prompt, "sampling_params": {"temperature": config.temperature, "max_new_tokens": config.max_tokens, "ignore_eos": config.ignore_eos}, "stream": True}
         async with client.stream("POST", "/generate", json=payload) as response:
             response.raise_for_status()
             async for raw in iter_sse_data(response):
@@ -234,7 +242,7 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     except Exception as exc:  # noqa: BLE001
         error = repr(exc)
     close = time.perf_counter() - started
-    error = error or metrics.error(config.max_tokens)
+    error = error or metrics.error(config.max_tokens, config.ignore_eos)
     completion_offset = dispatch + metrics.last_token_s if error is None and metrics.last_token_s is not None else None
     return RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error)
 
@@ -331,6 +339,12 @@ def main():
     parser.add_argument("--tokenizer-revision", default="main")
     parser.add_argument("--load-points", default=DEFAULT_LOAD_POINTS)
     parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument(
+        "--ignore-eos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep decoding to max_new_tokens instead of stopping at EOS",
+    )
     parser.add_argument("--prompt-max-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=1)

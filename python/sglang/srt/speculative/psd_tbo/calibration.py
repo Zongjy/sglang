@@ -12,6 +12,12 @@ import torch
 from .dcut import PROFILE_FORMAT, CostModel, measured_row
 
 
+def fitting_sizes(sizes, context, window, capacity):
+    """Mirror NativeExecutor's 64-token growth and reserve the verify suffix."""
+    tokens_per_request = ((context + window + 63) // 64) * 64
+    return [bs for bs in sizes if bs * tokens_per_request <= capacity]
+
+
 def calibrate(executor, client, args, rank, shared):
     start = time.monotonic()
     profile = dict(
@@ -24,6 +30,7 @@ def calibrate(executor, client, args, rank, shared):
         timer="target host wall time; draft includes full RPC; verify includes compact verify/commit",
         overlap="paired V(K)/RPC(K) per verify budget; additional unblocked RPC probes",
         samples=args.auto_profile_samples,
+        skipped_shapes=[],
     )
     sizes = sorted(
         {args.microbatch}
@@ -46,13 +53,38 @@ def calibrate(executor, client, args, rank, shared):
     # Use a real tokenized prompt, repeated only to set the profiled KV length.
     seed_tokens = args.profile_tokens
     for context in contexts:
+        # A full SBO batch on TP1 may not fit a long synthetic context, even
+        # when the real mixed-length workload fits. Probe only resident shapes;
+        # retain all requested online concurrency and prompt/output limits.
+        if rank == 0:
+            client.submit(dict(op="reset"), {}).result()
+        shared(None, rank)
+        executor.release(range(executor.request_count))
+        capacity = executor.runner.token_to_kv_pool_allocator.available_size()
+        active_sizes = fitting_sizes(sizes, context, args.block_size, capacity)
+        for bs in sizes:
+            if bs not in active_sizes:
+                skipped = dict(
+                    batch_size=bs,
+                    context=context,
+                    reason="target_kv_capacity",
+                    capacity_tokens=capacity,
+                )
+                profile["skipped_shapes"].append(skipped)
+                if rank == 0:
+                    print(
+                        json.dumps(dict(auto_profile="skipped", **skipped)), flush=True
+                    )
+        if not active_sizes:
+            continue
+        context_batch = max(active_sizes)
         tails, bonuses, candidates = [], [], []
         chunk_size = max(1, 8192 // context)
         prompt = (seed_tokens * ((context + len(seed_tokens) - 1) // len(seed_tokens)))[
             :context
         ]
-        for first in range(0, args.microbatch, chunk_size):
-            ids = list(range(first, min(args.microbatch, first + chunk_size)))
+        for first in range(0, context_batch, chunk_size):
+            ids = list(range(first, min(context_batch, first + chunk_size)))
             batch = executor.prefill(ids, [prompt] * len(ids))
             packet = dict(batch["packet"], op="draft")
             payload = None
@@ -72,7 +104,7 @@ def calibrate(executor, client, args, rank, shared):
             torch.cat(bonuses),
             torch.cat(candidates),
         )
-        for bs in sizes:
+        for bs in active_sizes:
             ids = list(range(bs))
 
             def step(keep, committed):

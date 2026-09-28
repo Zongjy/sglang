@@ -1,0 +1,613 @@
+"""How one point's engines are started, watched and stopped.
+
+`commands()` is the pure part: the exact processes a point needs, which is also
+what `--dry-run` prints and what `command.sh` records. `start()` runs that plan
+and yields the HTTP base URL. Single-host and two-host runs differ only in
+`_endpoint`; every other step is shared.
+"""
+
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+import msgspec
+
+import sweep
+
+BENCH = Path(__file__).resolve().parent
+REPO = BENCH.parents[1]
+
+# Relative to a checkout root, so the remote draft host finds its own copy.
+WATCHDOG = "benchmark/spec_dec/psd_tbo_process.py"
+
+# The draft host runs its own checkout with its own interpreter; these are the
+# paths it is installed at.
+REMOTE_REPO = "/home/liyi/sglang-remote-psd"
+REMOTE_PYTHON = "/home/liyi/sglang/.venv/bin/python"
+REMOTE_HOST = "12.12.12.17"
+REMOTE_IFACE = "ibp65s0f0"
+
+# The two sweeps this replaces used different fractions, because a tp=2 target and
+# a tp=1 target beside a drafter are not the same footprint. Override per run.
+MEM_FRACTION = {"sglang": 0.7, "psd": 0.85}
+
+
+class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
+    """Everything a launch needs that is not decided per method."""
+
+    target_model: str
+    draft_model: str
+    draft_tokens: int
+    max_tokens: int
+    prompt_max_tokens: int
+    gpus: str
+    draft_gpus: str | None = None
+    python_bin: str = sys.executable
+    sglang_bin: str = str(REPO / ".venv/bin/sglang")
+    http_port: int = 31000
+    transport_port: int = 32580
+    local_port: int = 32600
+    draft_local_port: int | None = None
+    mem_fraction_static: float | None = None
+    startup_timeout: int = 600
+    case_timeout: int = 3600
+    request_timeout_s: float = 1800
+    cooldown_s: float = 10
+    auto_profile_contexts: tuple[int, ...] = (128, 512, 2048)
+    auto_profile_samples: int = 3
+    auto_overlap_margin: float = 1.0
+    sbo_verify_cap: int = 0
+    acceptance_profile: Path | None = None
+    quality_only: bool = False
+    quality_datasets: str | None = None
+    quality_prompts: int = 16
+    quality_steps: int = 8
+    quality_cut: int = 3
+    draft_host: str = "local"
+    draft_repo: str | None = None
+    draft_python: str | None = None
+    target_address: str | None = None
+    disable_target_cuda_graph: bool = False
+    disable_draft_cuda_graph: bool = False
+    hf_hub_offline: str = "1"
+
+
+class Command(msgspec.Struct, frozen=True, kw_only=True):
+    role: str
+    argv: tuple[str, ...]
+    env: tuple[tuple[str, str], ...]
+    cwd: str | None = None
+    remote: bool = False
+
+
+class Engines(msgspec.Struct, frozen=True, kw_only=True):
+    """A point's engines while they are up: where to send work, and whether they live."""
+
+    url: str
+    plan: tuple[Command, ...]
+    processes: tuple[subprocess.Popen, ...]
+
+    def check(self):
+        for command, process in zip(self.plan, self.processes):
+            if process.poll() is not None:
+                raise RuntimeError(f"{command.role} exited during the benchmark")
+
+
+def remote_draft(settings):
+    return settings.draft_host not in ("local", "localhost", "127.0.0.1")
+
+
+def base_url(settings):
+    return f"http://127.0.0.1:{settings.http_port}"
+
+
+def _devices(text):
+    return [device.strip() for device in text.split(",")]
+
+
+def target_tp(settings):
+    return len(_devices(settings.gpus))
+
+
+def draft_devices(settings):
+    return _devices(settings.draft_gpus or ("0" if remote_draft(settings) else "1"))
+
+
+def gpu_count(method, settings):
+    """GPUs this point occupies; throughput is normalized by all of them."""
+    total = target_tp(settings)
+    return total if method.engine == "sglang" else total + len(draft_devices(settings))
+
+
+def _endpoint(role, settings):
+    """Where one role runs. Every single-host / two-host difference lands here."""
+    remote = remote_draft(settings)
+    if role == "target":
+        return dict(
+            repo=str(REPO),
+            python=settings.python_bin,
+            address=settings.target_address or ("127.0.0.1" if not remote else REMOTE_HOST),
+            local_port=settings.local_port,
+            devices=settings.gpus,
+            iface="lo" if not remote else REMOTE_IFACE,
+        )
+    return dict(
+        repo=settings.draft_repo or (REMOTE_REPO if remote else str(REPO)),
+        python=settings.draft_python or (REMOTE_PYTHON if remote else settings.python_bin),
+        address=settings.target_address or ("127.0.0.1" if not remote else REMOTE_HOST),
+        local_port=(
+            settings.draft_local_port
+            if settings.draft_local_port is not None
+            else settings.local_port + int(not remote)
+        ),
+        devices=settings.draft_gpus or ("0" if remote else "1"),
+        iface="lo" if not remote else REMOTE_IFACE,
+    )
+
+
+def _mem_fraction(engine, settings):
+    if settings.mem_fraction_static is not None:
+        return settings.mem_fraction_static
+    return MEM_FRACTION[engine]
+
+
+def _context_capacity(settings):
+    """Prompt budget plus the longest generation, with room for the draft window."""
+    probe = 0
+    if settings.quality_only:
+        probe = 2 * settings.draft_tokens * settings.quality_steps
+    return (
+        settings.prompt_max_tokens
+        + max(32, settings.max_tokens, probe)
+        + settings.draft_tokens
+        + 256
+    )
+
+
+def _server_command(method, settings, concurrency):
+    inherited = os.environ.get("PYTHONPATH")
+    argv = [
+        settings.sglang_bin,
+        "serve",
+        "--model-path",
+        settings.target_model,
+        "--tensor-parallel-size",
+        str(target_tp(settings)),
+        "--mem-fraction-static",
+        str(_mem_fraction("sglang", settings)),
+        "--max-running-requests",
+        str(concurrency),
+        "--disable-prefill-cuda-graph",
+        "--cuda-graph-max-bs-decode",
+        str(concurrency),
+        "--disable-radix-cache",
+        "--skip-server-warmup",
+        "--random-seed",
+        "1",
+        "--trust-remote-code",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(settings.http_port),
+        *method.args,
+    ]
+    env = (
+        ("CUDA_VISIBLE_DEVICES", settings.gpus),
+        *method.env,
+        ("PYTHONPATH", f"{REPO}/python" + (f":{inherited}" if inherited else "")),
+        ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
+        ("HF_HUB_OFFLINE", settings.hf_hub_offline),
+        # sglang's own shutdown path; without it a killed server can leave the
+        # GPUs allocated for the next point.
+        ("SGLANG_FORCE_SHUTDOWN", "1"),
+    )
+    return Command(role="server", argv=tuple(argv), env=env, cwd=str(REPO))
+
+
+def _worker_env(endpoint, settings):
+    env = dict(
+        CUDA_VISIBLE_DEVICES=endpoint["devices"],
+        PYTHONPATH=endpoint["repo"] + "/python",
+        PYTHONUNBUFFERED="1",
+        NCCL_SOCKET_IFNAME=os.getenv("NCCL_SOCKET_IFNAME", endpoint["iface"]),
+        NCCL_DEBUG=os.getenv("NCCL_DEBUG", "WARN"),
+        HF_HUB_OFFLINE=os.getenv("HF_HUB_OFFLINE", settings.hf_hub_offline),
+    )
+    if remote_draft(settings):
+        env.update(
+            NCCL_NET=os.getenv("NCCL_NET", "IB"),
+            NCCL_IB_HCA=os.getenv("NCCL_IB_HCA", "mlx5_0"),
+        )
+    return env
+
+
+def _quality_args(settings, directory):
+    return [
+        "--quality-datasets",
+        str(settings.quality_datasets),
+        "--quality-prompts",
+        str(settings.quality_prompts),
+        "--quality-steps",
+        str(settings.quality_steps),
+        "--quality-cut",
+        str(settings.quality_cut),
+        "--quality-prompt-max-tokens",
+        str(settings.prompt_max_tokens),
+        "--quality-output",
+        str(directory / "quality_profile.json"),
+    ]
+
+
+def _worker_argv(role, endpoint, method, settings, concurrency, directory):
+    argv = [
+        endpoint["python"],
+        "-m",
+        "sglang.srt.speculative.psd_tbo",
+        "--role",
+        role,
+        "--execution-mode",
+        method.execution_mode,
+        "--model",
+        settings.target_model,
+        "--draft-model",
+        settings.draft_model,
+        "--host",
+        endpoint["address"],
+        "--port",
+        str(settings.transport_port),
+        "--local-port",
+        str(endpoint["local_port"]),
+        "--http-port",
+        str(settings.http_port),
+        "--target-tp",
+        str(target_tp(settings)),
+        "--max-running-requests",
+        str(concurrency),
+        "--block-size",
+        str(settings.draft_tokens),
+        "--max-tokens",
+        str(settings.max_tokens),
+        "--context-capacity",
+        str(_context_capacity(settings)),
+        "--mem-fraction-static",
+        str(_mem_fraction("psd", settings)),
+        "--timeout",
+        str(settings.startup_timeout),
+        *method.args,
+        "--auto-profile-contexts",
+        ",".join(map(str, settings.auto_profile_contexts)),
+        "--auto-profile-samples",
+        str(settings.auto_profile_samples),
+        "--auto-overlap-margin",
+        str(settings.auto_overlap_margin),
+    ]
+    if method.execution_mode == "psd_sbo":
+        argv += ["--sbo-verify-cap", str(settings.sbo_verify_cap)]
+        if role == "target" and settings.acceptance_profile:
+            argv += ["--acceptance-profile", str(settings.acceptance_profile)]
+        if role == "target" and settings.quality_only:
+            argv += _quality_args(settings, directory)
+    disabled = {
+        "target": settings.disable_target_cuda_graph,
+        "draft": settings.disable_draft_cuda_graph,
+    }[role]
+    if disabled:
+        argv.append(f"--disable-{role}-cuda-graph")
+    return argv
+
+
+def worker_command(role, method, settings, concurrency, *, directory):
+    """One PSD engine process on its own, without the stdin-EOF wrapper."""
+    endpoint = _endpoint(role, settings)
+    return Command(
+        role=role,
+        argv=tuple(_worker_argv(role, endpoint, method, settings, concurrency, directory)),
+        env=tuple(_worker_env(endpoint, settings).items()),
+        cwd=endpoint["repo"],
+    )
+
+
+def _worker_command(role, method, settings, concurrency, directory):
+    """The wrapper that reaps this engine's group, here or over ssh."""
+    inner = worker_command(role, method, settings, concurrency, directory=directory)
+    endpoint = _endpoint(role, settings)
+    spec = dict(
+        command=list(inner.argv),
+        env=dict(inner.env),
+        cwd=inner.cwd,
+        timeout=settings.case_timeout,
+    )
+    # The wrapper must be the copy in the checkout it runs in, not this one.
+    watchdog = f"{endpoint['repo']}/{WATCHDOG}"
+    wrapper = [inner.argv[0], watchdog, json.dumps(spec)]
+    remote = role == "draft" and remote_draft(settings)
+    if not remote:
+        return Command(role=role, argv=tuple(wrapper), env=inner.env)
+    return Command(
+        role=role,
+        argv=(
+            "ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
+            settings.draft_host,
+            shlex.join(wrapper),
+        ),
+        env=inner.env,
+        remote=True,
+    )
+
+
+def commands(method, settings, concurrency, *, directory):
+    """The processes one point needs, draft first so the target can reach it."""
+    validate(method.engine, settings)
+    if method.engine == "sglang":
+        return [_server_command(method, settings, concurrency)]
+    return [
+        _worker_command(role, method, settings, concurrency, directory)
+        for role in ("draft", "target")
+    ]
+
+
+def validate(engine, settings):
+    """Reject a layout that would only fail later, once per point, as an OOM or a hang."""
+    ports = [settings.http_port, settings.transport_port, settings.local_port]
+    ports.append(_endpoint("draft", settings)["local_port"])
+    bad = [port for port in ports if not 1024 <= port <= 65535]
+    if bad:
+        raise ValueError(f"port(s) out of range: {bad}")
+    if engine == "sglang" or remote_draft(settings):
+        return
+    shared = set(_devices(settings.gpus)) & set(draft_devices(settings))
+    if shared:
+        raise ValueError(
+            f"draft device(s) {','.join(sorted(shared))} overlap --gpus {settings.gpus}; "
+            "the psd engines want disjoint devices, e.g. --gpus 0 --draft-gpus 1"
+        )
+
+
+def format_command(command):
+    """A shell line that reproduces this process; recorded in command.sh."""
+    env = command.env if not command.remote else ()
+    return shlex.join([*(f"{k}={v}" for k, v in env), *command.argv])
+
+
+def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=True):
+    argv = (
+        settings.python_bin,
+        str(BENCH / "benchmark_client.py"),
+        "--url",
+        base_url(settings),
+        "--label",
+        method.name,
+        "--dataset",
+        str(dataset),
+        "--ignore-eos" if ignore_eos else "--no-ignore-eos",
+        "--tokenizer",
+        settings.target_model,
+        "--load-points",
+        sweep.load_point(concurrency),
+        "--max-tokens",
+        str(settings.max_tokens),
+        "--prompt-max-tokens",
+        str(settings.prompt_max_tokens),
+        "--temperature",
+        "0",
+        "--seed",
+        "1",
+        "--request-timeout-s",
+        str(settings.request_timeout_s),
+        "--cooldown-s",
+        str(settings.cooldown_s),
+        "--output-dir",
+        str(directory),
+    )
+    env = (
+        ("HF_HUB_OFFLINE", settings.hf_hub_offline),
+        ("TRANSFORMERS_OFFLINE", settings.hf_hub_offline),
+    )
+    return Command(role="client", argv=argv, env=env, cwd=str(REPO))
+
+
+def run_client(command, engines, *, timeout, directory):
+    """Drive the load generator to completion, failing fast if an engine dies."""
+    deadline = time.monotonic() + timeout
+    with (directory / "client.log").open("w") as log:
+        process = subprocess.Popen(
+            list(command.argv),
+            cwd=command.cwd,
+            env={**os.environ, **dict(command.env)},
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            while process.poll() is None:
+                engines.check()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("benchmark point exceeded case-timeout")
+                time.sleep(0.2)
+            if process.returncode:
+                raise RuntimeError("benchmark client failed; inspect client.log")
+        finally:
+            _stop_client(process)
+
+
+def _stop_client(process):
+    if process.poll() is not None:
+        return
+    _signal_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _signal_group(process, signal.SIGKILL)
+        process.wait()
+
+
+def _reserve_ports(settings):
+    """Refuse occupied ports before either model starts."""
+    address = settings.target_address or "127.0.0.1"
+    hosts = [
+        ("127.0.0.1", settings.http_port),
+        (address, settings.transport_port),
+        (address, settings.transport_port + 1),
+        ("0.0.0.0", settings.local_port),
+    ]
+    if not remote_draft(settings):
+        hosts.append(("0.0.0.0", _endpoint("draft", settings)["local_port"]))
+    for host, port in hosts:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+
+
+def _answers(url):
+    try:
+        with urlopen(url, timeout=2) as response:
+            return json.load(response)
+    except (URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+
+
+def _identify(method, settings, concurrency, info):
+    """Fail unless the server answering is the one we just launched."""
+    if method.engine == "psd":
+        if (
+            info.get("execution_mode") != method.execution_mode
+            or info.get("max_running_requests") != concurrency
+        ):
+            raise RuntimeError("another server is answering on the benchmark port")
+        return
+    detailed = _answers(f"{base_url(settings)}/get_server_info") or {}
+    if detailed.get("max_running_requests") != concurrency:
+        raise RuntimeError(
+            f"server identity mismatch: expected max_running_requests={concurrency}, "
+            f"got {detailed.get('max_running_requests')}"
+        )
+
+
+def _wait_ready(plan, processes, method, settings, concurrency, directory):
+    deadline = time.monotonic() + settings.startup_timeout
+    logs = ", ".join(str(directory / f"{command.role}.log") for command in plan)
+    while True:
+        if any(process.poll() is not None for process in processes):
+            raise RuntimeError(f"engine exited before serving; inspect {logs}")
+        info = _answers(f"{base_url(settings)}/model_info")
+        if info is not None:
+            _identify(method, settings, concurrency, info)
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"startup timed out after {settings.startup_timeout}s")
+        time.sleep(0.5)
+
+
+def _spawn(command, directory):
+    log = (directory / f"{command.role}.log").open("w")
+    process = subprocess.Popen(
+        list(command.argv),
+        cwd=command.cwd,
+        env={**os.environ, **dict(command.env)},
+        stdin=subprocess.PIPE,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    return process, log
+
+
+def _signal_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _stop(engine, processes, logs):
+    if engine == "sglang":
+        _stop_server(processes)
+    else:
+        _stop_workers(processes)
+    for log in logs:
+        log.close()
+
+
+def _stop_server(processes):
+    """sglang shuts down cleanly on SIGINT; insist only if it will not."""
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        _signal_group(process, signal.SIGINT)
+        try:
+            process.wait(timeout=30)
+            continue
+        except subprocess.TimeoutExpired:
+            pass
+        _signal_group(process, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _signal_group(process, signal.SIGKILL)
+            process.wait()
+
+
+def _stop_workers(processes):
+    """Closing stdin tells each wrapper to reap its own group, here or over ssh."""
+    for process in processes:
+        if process.stdin is not None and not process.stdin.closed:
+            try:
+                process.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+    for process in processes:
+        try:
+            process.wait(timeout=20)
+            continue
+        except subprocess.TimeoutExpired:
+            pass
+        _signal_group(process, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _signal_group(process, signal.SIGKILL)
+            process.wait()
+
+
+@contextmanager
+def start(method, settings, *, concurrency, directory):
+    """Yield the base URL with the engines up; guarantee they are gone after."""
+    plan = commands(method, settings, concurrency, directory=directory)
+    if method.engine == "psd":
+        _reserve_ports(settings)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "command.sh").open("w") as handle:
+        for command in plan:
+            handle.write(format_command(command) + "\n")
+    processes, logs = [], []
+    try:
+        for command in plan:
+            process, log = _spawn(command, directory)
+            processes.append(process)
+            logs.append(log)
+        _wait_ready(plan, processes, method, settings, concurrency, directory)
+        yield Engines(
+            url=base_url(settings),
+            plan=tuple(plan),
+            processes=tuple(processes),
+        )
+    finally:
+        _stop(method.engine, processes, logs)

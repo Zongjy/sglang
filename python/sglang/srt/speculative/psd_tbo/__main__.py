@@ -1,4 +1,4 @@
-"""Start one side of psd_tbo. The benchmark script starts both hosts."""
+"""Start either cross-host parallel speculative decoding mode."""
 
 import argparse
 import os
@@ -7,6 +7,9 @@ import os
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=["target", "draft"], required=True)
+    parser.add_argument(
+        "--execution-mode", choices=["psd_tbo", "psd_sbo"], default="psd_tbo"
+    )
     parser.add_argument("--host", required=True, help="target's RDMA address")
     parser.add_argument("--port", type=int, default=32580)
     parser.add_argument("--local-port", type=int, default=32600)
@@ -16,7 +19,7 @@ def parse_args():
     parser.add_argument("--draft-model", default="z-lab/Qwen3-8B-DFlash-b16")
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--max-running-requests", type=int, required=True)
-    parser.add_argument("--dcut", choices=["off", "fixed", "auto"], default="off")
+    parser.add_argument("--dcut", choices=["off", "fixed", "auto"])
     parser.add_argument("--dcut-ratio", type=float, default=1.0)
     parser.add_argument("--context-capacity", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, default=1024)
@@ -30,13 +33,45 @@ def parse_args():
     )
     parser.add_argument("--auto-profile-samples", type=int, default=3)
     parser.add_argument("--auto-overlap-margin", type=float, default=1.0)
+    parser.add_argument(
+        "--sbo-verify-cap",
+        type=int,
+        default=0,
+        help="maximum verify inputs per request; 0 reserves half the window for overlap",
+    )
+    parser.add_argument(
+        "--acceptance-profile",
+        help="quality JSON used to initialize online acceptance calibration",
+    )
+    parser.add_argument("--quality-datasets", type=lambda s: s.split(","))
+    parser.add_argument("--quality-prompts", type=int, default=16)
+    parser.add_argument("--quality-steps", type=int, default=8)
+    parser.add_argument("--quality-cut", type=int, default=3)
+    parser.add_argument("--quality-prompt-max-tokens", type=int, default=256)
+    parser.add_argument("--quality-output")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
+    args.dcut = args.dcut or ("auto" if args.execution_mode == "psd_sbo" else "off")
+    if args.execution_mode == "psd_sbo" and args.dcut != "auto":
+        parser.error("PSD-SBO supports Cut-auto only; off and fixed have been removed")
     if args.max_running_requests < 1 or args.block_size < 2:
         parser.error("require positive concurrency and block-size >= 2")
     if not 0 < args.dcut_ratio <= 1:
         parser.error("dcut-ratio must be in (0, 1]")
-    args.microbatch = (args.max_running_requests + 1) // 2
+    if not 0 <= args.sbo_verify_cap <= args.block_size:
+        parser.error("SBO verify cap must be in [0, block_size]")
+    if args.quality_datasets and (
+        args.execution_mode != "psd_sbo"
+        or min(args.quality_prompts, args.quality_steps, args.quality_prompt_max_tokens)
+        < 1
+        or not 1 <= args.quality_cut <= args.block_size // 2
+    ):
+        parser.error("invalid SBO quality probe configuration")
+    args.microbatch = (
+        args.max_running_requests
+        if args.execution_mode == "psd_sbo"
+        else (args.max_running_requests + 1) // 2
+    )
     return args
 
 
@@ -76,6 +111,16 @@ def main():
     context = mp.get_context("spawn")
     commands, events = context.Queue(), context.Queue()
     tokenizer = AutoTokenizer.from_pretrained(str(resolve_checkpoint(args.model)))
+    if args.quality_datasets:
+        from .quality import load_prompts
+
+        args.quality_prompts = load_prompts(
+            args.quality_datasets,
+            tokenizer,
+            args.quality_prompts,
+            args.quality_prompt_max_tokens,
+            0,
+        )
     args.profile_tokens = tokenizer.encode(
         "Explain how parallel speculative decoding works.", add_special_tokens=False
     )

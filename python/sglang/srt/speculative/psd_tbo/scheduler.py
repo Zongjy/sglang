@@ -22,6 +22,24 @@ def shared(value, rank):
     return values[0]
 
 
+def stop_at_eos(members, batch, starts, eos_token_ids):
+    """Truncate EOS-stopping requests at their first committed EOS token.
+
+    `starts[i]` is the index this step's committed tokens begin at. The slot is
+    released in the same step, so the truncated KV tail is never read again.
+    """
+    for i, start in enumerate(starts):
+        request = members[batch["ids"][i]]
+        if request["stopped"] or request["ignore_eos"]:
+            continue
+        output = batch["output"][i]
+        for index in range(start, len(output)):
+            if output[index] in eos_token_ids:
+                batch["output"][i] = output[: index + 1]
+                request["stopped"] = True
+                break
+
+
 def select_batch(batch, indices):
     """Select requests and their variable-length committed feature segments."""
     if not indices:
@@ -93,6 +111,9 @@ class TwoMicroBatchScheduler:
         self.future = None
         self.turn = 0
         self.cost = CostModel(profile) if profile else None
+        # The sampler's own stop set, so a PSD request ends where the sglang
+        # engine's would; only requests that did not ask for ignore_eos use it.
+        self.eos_token_ids = frozenset(executor.runner.model_config.hf_eos_token_id)
         self.pending_had_prefill = False
         self.pending_choices = []
         self.release_slots = []
@@ -186,7 +207,11 @@ class TwoMicroBatchScheduler:
         for i, slot in enumerate(batch["ids"]):
             request = self.members[slot]
             cancelled = request["rid"] in self.cancelled
-            if cancelled or len(batch["output"][i]) >= request["limit"]:
+            if (
+                cancelled
+                or request["stopped"]
+                or len(batch["output"][i]) >= request["limit"]
+            ):
                 self.cancelled.discard(request["rid"])
                 self.executor.release([slot])
                 self.release_slots.append(slot)
@@ -217,9 +242,13 @@ class TwoMicroBatchScheduler:
                 spec_dcut_keep_ratio=request["kept"] / (count * self.args.block_size)
                 if count
                 else None,
-                finish_reason={"type": "length", "length": request["limit"]}
-                if len(output) == request["limit"]
-                else None,
+                finish_reason=(
+                    {"type": "length", "length": request["limit"]}
+                    if len(output) == request["limit"]
+                    else {"type": "stop", "length": len(output)}
+                    if request["stopped"]
+                    else None
+                ),
             )
             self.emit(
                 dict(
@@ -251,7 +280,7 @@ class TwoMicroBatchScheduler:
             slot = self.free[lane].pop(0)
             request = self.waiting.popleft()
             prefill_tokens += len(request["tokens"])
-            request.update(verify_ct=0, correct=0, kept=0)
+            request.update(verify_ct=0, correct=0, kept=0, stopped=False)
             self.members[slot] = request
             requests.append(request)
             slots.append(slot)
@@ -261,6 +290,7 @@ class TwoMicroBatchScheduler:
         # Emit each new request's first token once; existing requests have not advanced.
         original = self.batches[lane]
         self.batches[lane] = added
+        stop_at_eos(self.members, added, [0] * len(added["ids"]), self.eos_token_ids)
         self.emit_tokens(lane)
         self.release_finished(lane)
         added = self.batches[lane]
@@ -316,13 +346,18 @@ class TwoMicroBatchScheduler:
                         result["verify_graph_tokens"] / len(batch["ids"]),
                         result["verify_wall_ms"],
                     )
-            for slot, n, kept in zip(
-                batch["ids"], result["per_request_commits"], result["per_request_keep"]
-            ):
+            commits = result["per_request_commits"]
+            for slot, n, kept in zip(batch["ids"], commits, result["per_request_keep"]):
                 request = self.members[slot]
                 request["verify_ct"] += 1
                 request["correct"] += n - 1
                 request["kept"] += kept
+            stop_at_eos(
+                self.members,
+                batch,
+                [len(output) - n for output, n in zip(batch["output"], commits)],
+                self.eos_token_ids,
+            )
             if decision is not None and self.pending_lane is not None:
                 self.pending_choices.append(decision)
             self.emit_tokens(lane)
@@ -343,14 +378,39 @@ def engine_main(rank, args, commands, events):
     )
     scheduler = None
     try:
+        if getattr(args, "acceptance_profile", None):
+            import json
+            from pathlib import Path
+
+            quality = json.loads(Path(args.acceptance_profile).read_text())
+            if quality.get("format") not in (
+                "psd_sbo_quality_v1",
+                "psd_one_batch_quality_v1",
+            ):
+                raise ValueError("expected a SBO quality calibration profile")
+            if any(
+                quality.get(key) != getattr(args, key)
+                for key in ("model", "draft_model", "block_size")
+            ):
+                raise ValueError("acceptance calibration model or block size differs")
+            args.acceptance_records = quality["acceptance_calibration"]
+        if getattr(args, "quality_datasets", None):
+            from .quality import probe
+
+            args.quality_profile = probe(executor, client, args, rank, shared)
+            args.acceptance_records = args.quality_profile["acceptance_calibration"]
         profile = (
             calibrate(executor, client, args, rank, shared)
             if args.dcut == "auto"
             else None
         )
-        scheduler = TwoMicroBatchScheduler(
-            executor, client, args, rank, events, profile
-        )
+        if args.execution_mode == "psd_sbo":
+            from .sbo import SingleBatchOverlapScheduler
+
+            scheduler_class = SingleBatchOverlapScheduler
+        else:
+            scheduler_class = TwoMicroBatchScheduler
+        scheduler = scheduler_class(executor, client, args, rank, events, profile)
         scheduler.emit(
             dict(
                 type="ready",
@@ -370,20 +430,33 @@ def engine_main(rank, args, commands, events):
                     response, tensors = scheduler.future.result()
                     payload = response, tensors["candidates"].cpu().tolist()
             messages, payload = shared((messages, payload), rank)
-            scheduler.accept_ready(payload)
-            scheduler.controls(messages)
-            if scheduler.stopping:
-                break
-            progress = scheduler.dispatch()
-            progress = scheduler.prefill() or progress
-            progress = scheduler.dispatch() or progress
-            progress = scheduler.verify() or progress
+            if args.execution_mode == "psd_sbo":
+                scheduler.controls(messages)
+                if scheduler.stopping:
+                    break
+                progress = scheduler.prefill()
+                progress = scheduler.dispatch() or progress
+                progress = scheduler.verify() or progress
+                progress = scheduler.accept_ready(payload) or progress
+            else:
+                scheduler.accept_ready(payload)
+                scheduler.controls(messages)
+                if scheduler.stopping:
+                    break
+                progress = scheduler.dispatch()
+                progress = scheduler.prefill() or progress
+                progress = scheduler.dispatch() or progress
+                progress = scheduler.verify() or progress
             if not progress and rank == 0:
                 time.sleep(0.001)
         if rank == 0:
             if scheduler.future is not None:
                 scheduler.future.result()
             client.submit({"op": "close"}, {}).result()
+            if args.execution_mode == "psd_sbo":
+                import json
+
+                print(json.dumps(dict(psd_sbo=scheduler.stats)), flush=True)
     except BaseException as exc:
         if rank == 0:
             events.put(dict(type="fatal", error=f"{type(exc).__name__}: {exc}"))

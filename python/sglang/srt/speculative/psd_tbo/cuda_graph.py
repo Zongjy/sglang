@@ -4,6 +4,22 @@ import torch
 import torch.nn.functional as F
 
 
+def enlarge_prefill_plan_workspace(backend, batch_size):
+    """Give FlashInfer graph wrappers room for a full-batch DFlash plan.
+
+    At 128 requests the draft graph planner nearly fills its 384 MiB float
+    workspace with the temporary value tensor, leaving too little for the
+    softmax tensor. Wrappers created during capture share this backend buffer.
+    """
+    if batch_size <= 64:
+        return
+    size = 512 * 1024 * 1024
+    if backend.workspace_buffer.numel() < size:
+        backend.workspace_buffer = torch.empty(
+            size, dtype=torch.uint8, device=backend.workspace_buffer.device
+        )
+
+
 def execution_config(args):
     return dict(
         target_verify="eager"

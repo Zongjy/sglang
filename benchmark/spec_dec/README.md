@@ -1,29 +1,30 @@
 # SGLang speculative decoding benchmark
 
 SPECTRE-style online benchmark for speculative decoding. Every config (draft
-method) and load point (concurrency) starts a fresh `sglang serve`, drives
-ShareGPT traffic with open-loop Poisson arrivals behind a client-side
-concurrency cap, and reports throughput, TTFT/TPOT percentiles, and
-speculative accept length per point.
+method) and load point (concurrency) starts a fresh engine — a `sglang serve`,
+or the two PSD workers — drives ShareGPT traffic with open-loop Poisson
+arrivals behind a client-side concurrency cap, and reports throughput,
+TTFT/TPOT percentiles, and speculative accept length per point.
 
 ## Files
 
-- [`run_benchmark.sh`](run_benchmark.sh) — the sweep runner. `--drafts`
-  accepts `ar,standalone,eagle3,dflash,dcut,auto`; `dcut` expands over
-  `--ratios`.
+- [`run_benchmark.py`](run_benchmark.py) — the sweep driver: walks every
+  (dataset, method, concurrency) point, records failed points, and collects
+  `summary.csv` plus the plots at the end. `--methods` accepts
+  `ar,standalone,eagle3,dflash,dflash-cut_fixed,dflash-cut_auto,psd_tbo,psd_tbo-cut_fixed,psd_tbo-cut_auto,psd_sbo`;
+  the `-cut_fixed` families expand over `--ratios`.
+- [`sweep.py`](sweep.py) — what to measure: dataset preparation, the method
+  table, and the point directory layout.
+- [`launch.py`](launch.py) — how one point's engines are started, watched and
+  stopped, on one host or two. `--dry-run` prints the exact plan it would run.
 - [`benchmark_client.py`](benchmark_client.py) — the online load generator.
 - [`convert_sharegpt.py`](convert_sharegpt.py) — converts a raw ShareGPT JSON
   export into `dataset/sharegpt.jsonl` (every human turn with >= 32 chars
   becomes `{"question_id": "<id>_<human-turn ordinal>", "category":
-  "conversation", "turns": [text]}`, the same schema as `HumanEval.jsonl`
+  "conversation", "turns": [text]}`, the same schema as `math500.jsonl`
   etc.).
-- [`summarize_spectre.py`](summarize_spectre.py) — collects the per-point
-  summaries into `summary.csv`.
 - [`plot_performance.py`](plot_performance.py) — plots throughput, TPOT p99,
   and TTFT p50 vs concurrency from `summary.csv`.
-- [`launch_sglang_server.sh`](launch_sglang_server.sh) — manual server helper
-  (same defaults as the sweep: TP 2; standalone k=4, eagle3 k=3,
-  dflash k=16).
 - [`profile_breakdown.py`](profile_breakdown.py) — offline draft-vs-verify
   phase breakdown: per (draft method, batch size) it restarts the server,
   fills the engine with exactly `bsz` long decode requests (one per dataset
@@ -46,7 +47,7 @@ stay in this directory; the experiment kind is the directory prefix:
 
 | prefix | producer | contents |
 | --- | --- | --- |
-| `sweep_<model>_<ts>/` | `run_benchmark.sh` | online sweep (SPECTRE methods and/or D-Cut) |
+| `<model>_<ts>/` | `run_benchmark.py` | online sweep (SPECTRE methods and/or D-Cut) |
 | `breakdown/` | `profile_breakdown.py` | draft/verify phase CSV + traces |
 | `lambda_eta/` | `measure_lambda_eta.py` | λ / η / β CSV + per-point logs |
 | `dcut_cost_tp{N}_ctx{L}.json` | `profile_dcut_cost.py` | auto cost table |
@@ -72,8 +73,8 @@ eagle3 k=4 / num_steps=3, dflash k=16, decode CUDA graph on / prefill graph
 off) plus `--disable-overlap-schedule`, which is required for clean phase
 attribution. Standalone and eagle3 are matched at k=4 on purpose — MAT grows
 with k, so a k=4 standalone against a k=3 eagle3 is not a method comparison.
-`run_benchmark.sh` still runs the online sweep at eagle3 k=3, so the two are
-deliberately not in sync.
+`run_benchmark.py` matches this at eagle3 k=4 (`--eagle3-draft-tokens`), so the
+online sweep and this profiler compare the same window.
 
 The fill is one dataset prompt per slot (reachable via `--dataset-path`,
 default `dataset/GSM8K.jsonl`), truncated to `--prompt-max-chars 768`
@@ -170,50 +171,70 @@ The benchmark uses the converted conversation JSONL, already checked in at
 ## Run the sweep
 
 ```bash
-benchmark/spec_dec/run_benchmark.sh
+# sglang families: target TP 2 across GPUs 0,1
+.venv/bin/python benchmark/spec_dec/run_benchmark.py \
+  --methods ar,standalone,eagle3,dflash,dflash-cut_fixed,dflash-cut_auto
+
+# PSD families: target on GPU 0, drafter on GPU 1, into the same root
+.venv/bin/python benchmark/spec_dec/run_benchmark.py \
+  --methods psd_tbo,psd_tbo-cut_auto,psd_sbo --gpus 0 --draft-gpus 1
 ```
 
-Default run config: target `Qwen/Qwen3-8B` at `tp_size=2` (GPUs 0,1),
-2048-token input truncation, 1024 fixed output tokens with `ignore_eos=true`,
-greedy sampling, prefill CUDA graph disabled, decode CUDA graph enabled
-(`--cuda-graph-max-bs-decode <concurrency>`), `mem-fraction-static=0.7`, and
-per-method draft length: standalone k=4, eagle3 k=3 (`num_steps=2`),
-DFlash k=16. It sweeps
+[`run_benchmark_2gpu.sh`](run_benchmark_2gpu.sh) is those two invocations with
+the split already made, written out in full so the flags can be edited in place.
 
-{ dataset: sharegpt } x
-{ draft: STANDALONE (`Qwen/Qwen3-0.6B`), EAGLE3
-  (`AngelSlim/Qwen3-8B_eagle3`), DFlash (`z-lab/Qwen3-8B-DFlash-b16`) } x
+One invocation covers one GPU layout, because the engines want different ones.
+The `sglang` server spreads its target over `--gpus`, so `--gpus 0,1` is TP 2;
+the PSD engines put a drafter on `--draft-gpus` beside a target of
+`len(--gpus)` ranks, so the two sets must be disjoint. A full comparison is
+therefore two invocations sharing `--output-root` — the collector reads the
+whole root either way. `--dry-run` prints every process without starting one.
+
+Default run config: target `Qwen/Qwen3-8B` at TP 2 (GPUs 0,1), 2048-token input
+truncation, greedy sampling, prefill CUDA graph disabled, decode CUDA graph
+enabled (`--cuda-graph-max-bs-decode <concurrency>`), and a per-engine
+`mem-fraction-static` (sglang 0.7, PSD 0.85 — a TP 2 target and a TP 1 target
+beside a drafter are not the same footprint). Generation is fixed-length:
+`sweep.IGNORE_EOS` is True, so every request emits exactly `--max-tokens 1024`
+tokens and all methods run the same number of decode steps, as in SPECTRE
+(arXiv:2605.08151 E.1). Draft lengths: standalone k=4, eagle3 k=4
+(`num_steps=3`), DFlash k=16. It sweeps
+
+{ dataset: sharegpt, math500 } x
+{ method: AR, STANDALONE (`Qwen/Qwen3-0.6B`), EAGLE3
+  (`AngelSlim/Qwen3-8B_eagle3`), DFlash (`z-lab/Qwen3-8B-DFlash-b16`),
+  DFlash+D-Cut (`fixed` over `--ratios`, or `auto`), PSD-TBO, PSD-SBO } x
 { concurrency: 4, 8, 16, 32, 64, 128 }
 
-restarting the server for every (draft, concurrency) point. Load points use
-`qps = concurrency / 2` and `num_requests = 4 * concurrency`, e.g. c=8 ->
-`8:4:32`.
+restarting the engines for every (dataset, method, concurrency) point. Load
+points follow the same paper: `qps = concurrency / 4` and
+`num_requests = 4 * concurrency`, e.g. c=16 -> `16:4:64`.
 
-Results land in `results/sweep_Qwen_Qwen3-8B_<timestamp>/<draft>/c{C}_qps{Q}_n{N}/`
-(server log, per-request JSONL, per-point summary JSON), plus
+Results land in
+`results/<model>_<timestamp>/<dataset>/<method>/c{C}_qps{Q}_n{N}/` (`command.sh`,
+engine logs, `client.log`, per-request JSONL, per-point summary JSON), plus
 `summary.csv` and `throughput.pdf` / `tpot.pdf` / `ttft.pdf` at the run root.
 
 Tune the sweep with options or the corresponding environment variables (see
-`run_benchmark.sh --help`):
+`run_benchmark.py --help`; `TARGET_MODEL`, `DFLASH_DRAFT_MODEL`, `GPUS`,
+`DRAFT_GPUS`, `DRAFT_HOST`, `OUTPUT_ROOT`, `MAX_TOKENS`,
+`PROMPT_MAX_TOKENS` and `HF_HUB_OFFLINE` are read from the environment):
 
 ```bash
-benchmark/spec_dec/run_benchmark.sh --tp-size 4 --gpus 0,1,2,3 \
-  --target-model Qwen/Qwen3-32B --concurrency 8,16,32
-# D-Cut groups in the same runner
-benchmark/spec_dec/run_benchmark.sh --drafts ar,dflash,auto \
-  --draft-request-ratio 1,0.5 \
-  --sps-table benchmark/spec_dec/results/dcut_cost_tp2_ctx2048.json
+# a larger target over four GPUs
+.venv/bin/python benchmark/spec_dec/run_benchmark.py \
+  --gpus 0,1,2,3 --target-model Qwen/Qwen3-32B --concurrency 8,16,32
+# D-Cut groups, with and without a selective draft-request ratio
+.venv/bin/python benchmark/spec_dec/run_benchmark.py \
+  --methods dflash,dflash-cut_auto,dflash-cut_fixed --draft-request-ratios 1,0.5 \
+  --cost-table benchmark/spec_dec/results/dcut_cost_tp2_ctx2048.json
+# two-host run: the drafter is reached over SSH, everything else stays local
+.venv/bin/python benchmark/spec_dec/run_benchmark.py \
+  --methods psd_tbo --gpus 0 --draft-host 12.12.12.17
 ```
 
 Models are expected in the local Hugging Face cache (`HF_HUB_OFFLINE=1` by
 default); set `HF_HUB_OFFLINE=0` to allow downloads. Failed points are marked
-with a `FAILED` file and listed at the end without aborting the sweep.
+with a `FAILED` file and listed at the end without aborting the sweep;
+`--resume` skips points that already have a summary or a `FAILED` marker.
 
-To start a server manually:
-
-```bash
-./launch_sglang_server.sh --model-path Qwen/Qwen3-8B --port 30000
-./launch_sglang_server.sh --model-path Qwen/Qwen3-8B --port 30001 \
-  --enable-spec-decode --draft-model-path AngelSlim/Qwen3-8B_eagle3 \
-  --speculative-algorithm EAGLE3
-```

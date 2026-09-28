@@ -24,6 +24,7 @@ class Frontend:
         self.ready = False
         self.error = None
         self.active = {}
+        self.pending_metrics = {}
 
     async def pump(self):
         while True:
@@ -44,6 +45,13 @@ class Frontend:
                 self.error = event["error"]
                 for channel in self.active.values():
                     channel.put_nowait(event)
+                for future in self.pending_metrics.values():
+                    if not future.done():
+                        future.set_exception(RuntimeError(self.error))
+            elif kind == "metrics":
+                future = self.pending_metrics.get(event["nonce"])
+                if future is not None and not future.done():
+                    future.set_result(event["values"])
             elif kind == "tokens":
                 channel = self.active.get(event["rid"])
                 if channel is not None:
@@ -72,11 +80,24 @@ class Frontend:
             return dict(
                 model_path=self.args.model,
                 max_running_requests=self.args.max_running_requests,
-                execution_mode="psd_tbo",
+                execution_mode=self.args.execution_mode,
                 dcut=self.args.dcut,
                 execution=execution_config(self.args),
-                ignore_eos=True,
+                ignore_eos="optional",
             )
+
+        @app.get("/diagnostics")
+        async def diagnostics():
+            if self.args.execution_mode != "psd_sbo" or not self.ready:
+                raise HTTPException(404, "single-batch metrics unavailable")
+            nonce = uuid.uuid4().hex
+            future = asyncio.get_running_loop().create_future()
+            self.pending_metrics[nonce] = future
+            self.commands.put(dict(type="stats", nonce=nonce))
+            try:
+                return await asyncio.wait_for(future, timeout=30)
+            finally:
+                self.pending_metrics.pop(nonce, None)
 
         @app.post("/generate")
         async def generate(request: Request):
@@ -93,12 +114,11 @@ class Frontend:
                 raise HTTPException(
                     400, "text and a supported positive max_new_tokens are required"
                 )
-            if (
-                params.get("temperature", 0) != 0
-                or params.get("ignore_eos") is not True
-            ):
+            ignore_eos = params.get("ignore_eos", True)
+            if params.get("temperature", 0) != 0 or not isinstance(ignore_eos, bool):
                 raise HTTPException(
-                    400, "this PSD endpoint supports temperature=0, ignore_eos=true"
+                    400,
+                    "this PSD endpoint supports temperature=0 and a boolean ignore_eos",
                 )
             tokens = await asyncio.to_thread(
                 self.tokenizer.encode, body["text"], add_special_tokens=False
@@ -112,7 +132,15 @@ class Frontend:
             rid = uuid.uuid4().hex
             channel = asyncio.Queue()
             self.active[rid] = channel
-            self.commands.put(dict(type="request", rid=rid, tokens=tokens, limit=limit))
+            self.commands.put(
+                dict(
+                    type="request",
+                    rid=rid,
+                    tokens=tokens,
+                    limit=limit,
+                    ignore_eos=ignore_eos,
+                )
+            )
 
             async def outputs():
                 finished = False
