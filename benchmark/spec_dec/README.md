@@ -24,7 +24,8 @@ TTFT/TPOT percentiles, and speculative accept length per point.
   "conversation", "turns": [text]}`, the same schema as `math500.jsonl`
   etc.).
 - [`plot_performance.py`](plot_performance.py) — plots throughput, TPOT p99,
-  and TTFT p50 vs concurrency from `summary.csv`.
+  and TTFT p50 vs concurrency, plus the throughput/GPU frontier vs per-request
+  TPS, from `summary.csv`.
 - [`profile_breakdown.py`](profile_breakdown.py) — offline draft-vs-verify
   phase breakdown: per (draft method, batch size) it restarts the server,
   fills the engine with exactly `bsz` long decode requests (one per dataset
@@ -213,7 +214,8 @@ points follow the same paper: `qps = concurrency / 4` and
 Results land in
 `results/<model>_<timestamp>/<dataset>/<method>/c{C}_qps{Q}_n{N}/` (`command.sh`,
 engine logs, `client.log`, per-request JSONL, per-point summary JSON), plus
-`summary.csv` and `throughput.pdf` / `tpot.pdf` / `ttft.pdf` at the run root.
+`summary.csv` and `throughput.pdf` / `throughput_per_gpu.pdf` / `tpot.pdf` /
+`ttft.pdf` at the run root.
 
 Tune the sweep with options or the corresponding environment variables (see
 `run_benchmark.py --help`; `TARGET_MODEL`, `DFLASH_DRAFT_MODEL`, `GPUS`,

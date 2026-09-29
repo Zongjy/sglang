@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Plot throughput/GPU versus per-request TPS, plus TPOT and TTFT curves.
+"""Plot the throughput/GPU frontier, plus throughput, TPOT p99 and TTFT p50 vs concurrency.
 
 TPS = 1 / mean_tpot_s (decode speed, excluding TTFT and client queueing).
 Throughput/GPU counts every participating GPU, including a remote PSD drafter.
+Total throughput (throughput.pdf) is output token/s for the whole run, unnormalized.
 Each method's curve connects measured batch/concurrency points without fitting.
 Colors and markers identify methods; all batch sizes use the same method marker.
 DFlash/PSD TBO auto variants share the base style, with dashed lines and hollow markers.
@@ -24,7 +25,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 STYLES = {
-    "AR": dict(color="gray", linestyle="--", marker="x"),
+    "AR": dict(color="gray", linestyle="-", marker="x"),
     "Standalone": dict(color="tab:blue", linestyle="-", marker="o"),
     "EAGLE3": dict(color="tab:orange", linestyle="-", marker="s"),
     "DFlash": dict(color="tab:green", linestyle="-", marker="^"),
@@ -67,6 +68,11 @@ def canonical_label(label):
                 return "DFlash+PSD-SBO+Cut-fixed"
             return new + ratio
     return label
+
+
+def parse_excludes(items):
+    """Canonicalize --exclude values; accepts repeats and comma-separated lists."""
+    return {canonical_label(label.strip()) for item in items for label in item.split(",") if label.strip()}
 
 
 def style_for(label, dcut_index):
@@ -147,6 +153,9 @@ def load_groups(args):
                 if float(row.get("completed") or 0) != positive_number(row["num_requests"]):
                     continue
                 label, dataset = canonical_label(row["label"]), row.get("dataset") or ""
+                if label in args.exclude:
+                    args.excluded.add(label)
+                    continue
                 parsed = dict(row)
                 parsed["label"] = label
                 parsed["max_concurrency"] = positive_int(row["max_concurrency"])
@@ -155,7 +164,8 @@ def load_groups(args):
                 parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
                 parsed["tps_tok_s_per_request"] = 1 / parsed["mean_tpot_s"]
                 parsed["num_gpus"] = gpu_count(args, dataset, row["label"], parsed)
-                parsed["throughput_tok_s_per_gpu"] = positive_number(row["output_throughput_tok_s"]) / parsed["num_gpus"]
+                parsed["throughput_tok_s"] = positive_number(row["output_throughput_tok_s"])
+                parsed["throughput_tok_s_per_gpu"] = parsed["throughput_tok_s"] / parsed["num_gpus"]
                 for key in ("tpot_p99_s", "ttft_p50_s"):
                     parsed[key] = positive_number(row[key]) if row.get(key) else None
                 parsed["dataset"] = dataset
@@ -183,7 +193,16 @@ def save_figure(fig, output_dir, name):
     plt.close(fig)
 
 
-def plot_frontier(args, datasets, labels, dcut_index):
+def style_concurrency_axis(ax, groups):
+    """One log2 tick per measured load point, shared by the concurrency plots."""
+    ticks = sorted({r["max_concurrency"] for rows in groups.values() for r in rows})
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(ticks, [str(x) for x in ticks])
+    ax.minorticks_off()
+    ax.set_xlabel("Concurrency")
+
+
+def plot_throughput_per_gpu(args, datasets, labels, dcut_index):
     batches = sorted({r["batch_size"] for groups in datasets.values() for rows in groups.values() for r in rows})
     fig, axes = plt.subplots(1, len(datasets), figsize=(7.5 * len(datasets), 6.5), squeeze=False)
     for ax, (dataset, groups) in zip(axes[0], datasets.items()):
@@ -216,14 +235,33 @@ def plot_frontier(args, datasets, labels, dcut_index):
         batch_note += "; PSD TBO: two microbatches, each up to B/2"
     fig.text(.5, .04, batch_note, ha="center", fontsize=8)
     fig.text(.5, .012, "TPS = 1 / mean TPOT; throughput normalized by all target + draft GPUs", ha="center", fontsize=8)
-    save_figure(fig, args.output_dir, "throughput")
-    fields = ["dataset", "label", "batch_size", "batch_size_source", "max_concurrency", "num_gpus", "mean_tpot_s", "tps_tok_s_per_request", "throughput_tok_s_per_gpu"]
+    save_figure(fig, args.output_dir, "throughput_per_gpu")
+    fields = ["dataset", "label", "batch_size", "batch_size_source", "max_concurrency", "num_gpus", "mean_tpot_s", "tps_tok_s_per_request", "throughput_tok_s", "throughput_tok_s_per_gpu"]
     with (args.output_dir / "throughput_points.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for groups in datasets.values():
             for rows in groups.values():
                 writer.writerows(rows)
+
+
+def plot_throughput(args, datasets, labels, dcut_index):
+    """Total output throughput per load point, without GPU normalization."""
+    fig, axes = plt.subplots(1, len(datasets), figsize=(7 * len(datasets), 5), squeeze=False)
+    for ax, (dataset, groups) in zip(axes[0], datasets.items()):
+        for label in labels:
+            rows = sorted(groups.get(label, []), key=lambda r: r["max_concurrency"])
+            if rows:
+                ax.plot([r["max_concurrency"] for r in rows], [r["throughput_tok_s"] for r in rows], label=DISPLAY_NAMES.get(label, label), **curve_style(label, dcut_index))
+        style_concurrency_axis(ax, groups)
+        ax.set_ylabel("Throughput (token/s)")
+        ax.set_title(dataset_title(dataset, args.csv_path))
+        ax.set_ylim(bottom=0)
+        ax.grid(True, alpha=.3)
+        if ax.lines:
+            ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="0.5", framealpha=1, fontsize=8, handlelength=2.8)
+    fig.tight_layout()
+    save_figure(fig, args.output_dir, "throughput")
 
 
 def plot_latency(args, datasets, labels, dcut_index):
@@ -234,11 +272,7 @@ def plot_latency(args, datasets, labels, dcut_index):
                 rows = sorted((r for r in groups.get(label, []) if r[column] is not None), key=lambda r: r["max_concurrency"])
                 if rows:
                     ax.plot([r["max_concurrency"] for r in rows], [r[column] * 1000 for r in rows], label=DISPLAY_NAMES.get(label, label), **curve_style(label, dcut_index))
-            ticks = sorted({r["max_concurrency"] for rows in groups.values() for r in rows})
-            ax.set_xscale("log", base=2)
-            ax.set_xticks(ticks, [str(x) for x in ticks])
-            ax.minorticks_off()
-            ax.set_xlabel("Concurrency")
+            style_concurrency_axis(ax, groups)
             ax.set_ylabel(ylabel)
             ax.set_title(dataset_title(dataset, args.csv_path))
             ax.grid(True, alpha=.3)
@@ -256,10 +290,12 @@ def main(argv=None):
     parser.add_argument("--draft-gpus", type=positive_int, default=1, help="additional PSD GPUs for the fallback (default: 1)")
     parser.add_argument("--gpu-count", action="append", default=[], metavar="LABEL=N", help="override total GPU count for a method; repeatable")
     parser.add_argument("--annotate-batches", action="store_true", help="also write B values beside individual points")
+    parser.add_argument("--exclude", action="append", default=[], metavar="LABEL", help="drop a method from every figure and from throughput_points.csv; repeatable, comma-separated, accepts legacy names")
     args = parser.parse_args(argv)
     args.csv_path = args.csv_path.resolve()
     args.output_dir = (args.output_dir or args.csv_path.parent).resolve()
     args.gpu_counts, args.fallbacks = {}, set()
+    args.exclude, args.excluded = parse_excludes(args.exclude), set()
     for override in args.gpu_count:
         try:
             label, value = override.rsplit("=", 1)
@@ -269,6 +305,8 @@ def main(argv=None):
         except ValueError:
             parser.error(f"invalid --gpu-count {override!r}; expected LABEL=positive_integer")
     datasets = load_groups(args)
+    for label in sorted(args.exclude - args.excluded):
+        print(f"{args.csv_path.name}: --exclude {label} matched no rows", file=sys.stderr)
     present = {label for groups in datasets.values() for label in groups}
     labels = [label for label in STYLES if label in present] + sorted(present - STYLES.keys())
     dcut_index = {label: i for i, label in enumerate(label for label in labels if label not in STYLES and ("+Cut-fixed-r" in label or "+Draft-requests-r" in label))}
@@ -276,7 +314,8 @@ def main(argv=None):
         style_for(label, dcut_index)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with plt.rc_context({"pdf.fonttype": 42, "ps.fonttype": 42, "font.size": 10}):
-        plot_frontier(args, datasets, labels, dcut_index)
+        plot_throughput(args, datasets, labels, dcut_index)
+        plot_throughput_per_gpu(args, datasets, labels, dcut_index)
         plot_latency(args, datasets, labels, dcut_index)
 
 
