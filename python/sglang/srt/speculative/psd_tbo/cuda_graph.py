@@ -1,7 +1,61 @@
 """PSD graph helpers. Transport and host-side scheduling stay outside capture."""
 
+import os
+
 import torch
 import torch.nn.functional as F
+
+
+def batch_buckets(count):
+    """Power-of-two batch sizes up to `count`, plus `count` itself."""
+    return sorted(
+        {count} | {2**i for i in range(count.bit_length()) if 2**i <= count}
+    )
+
+
+def capture_cuda_buckets(device, grid, make_state):
+    """Warm each bucket twice, then capture. Lazy captures stay offline."""
+    states = {}
+    pool = torch.cuda.graph_pool_handle()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        for size in reversed(grid):
+            state = make_state(size)
+            for _ in range(2):
+                state.run_model()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool, stream=stream):
+                state.result = state.run_model()
+            state.graph = graph
+            states[size] = state
+    torch.cuda.current_stream(device).wait_stream(stream)
+    return states
+
+
+def bucket_state(states, grid, count, make_state):
+    size = next(bucket for bucket in grid if bucket >= count)
+    if size not in states:
+        states[size] = make_state(size)
+    return states[size]
+
+
+def run_bucket(state):
+    if state.graph is None:
+        return state.run_model()
+    state.graph.replay()
+    return state.result
+
+
+def chunked_greedy(hidden, weight, chunk=128):
+    """Greedy token and softmax confidence, in fixed vocabulary chunks."""
+    proposed, confidence = [], []
+    for part in hidden.split(chunk):
+        logits = F.linear(part, weight).float()
+        maximum, token = logits.max(-1)
+        proposed.append(token)
+        confidence.append((maximum - torch.logsumexp(logits, -1)).exp())
+    return torch.cat(proposed), torch.cat(confidence)
 
 
 def enlarge_prefill_plan_workspace(backend, batch_size):
@@ -22,14 +76,68 @@ def enlarge_prefill_plan_workspace(backend, batch_size):
 
 def execution_config(args):
     return dict(
+        executor="legacy" if os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") == "1" else "gpu_commit",
         target_verify="eager"
         if getattr(args, "disable_target_cuda_graph", False)
         else "cuda_graph",
         draft="eager"
         if getattr(args, "disable_draft_cuda_graph", False)
         else "cuda_graph",
+        draft_attention=(
+            "causal_ar" if getattr(args, "draft_algorithm", "dflash") != "dflash" else
+            "causal_anchors_bidirectional_masks"
+            if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre"
+            else "native_dflash"
+        ),
         prefill="eager",
     )
+
+
+def install_target_graph_runner(runner, *, capture_features):
+    """Use the native graph runner with smaller causal verify token buckets.
+
+    The factory is local to this ModelRunner, including independent TP ranks;
+    no process-global SGLang graph implementation is patched.
+    """
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+    from sglang.srt.environ import envs
+
+    class PSDVerifyCudaGraphRunner(DecodeCudaGraphRunner):
+        def _build_ragged_verify_token_buckets(self):
+            original = super()._build_ragged_verify_token_buckets()
+            if (
+                envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get()
+                or self.attention_graph_variants is not None
+            ):
+                return original
+            maximum = original[-1]
+            small = {1, 2, 4, 8, 12}
+            half = {max(1, self.captured_req_width // 2) * bs for bs in self.capture_bs}
+            return sorted(set(original) | {n for n in small | half if n <= maximum})
+
+        def _capture_one_stream(self, stream_idx=None):
+            super()._capture_one_stream(stream_idx)
+            if not self.ragged_verify_mode:
+                return
+            original = {bs * self.captured_req_width for bs in self.capture_bs}
+            for count in sorted(set(self.capture_num_tokens) - original, reverse=True):
+                self.capture_one_shape(
+                    max(1, (count + self.captured_req_width - 1) // self.captured_req_width),
+                    self.model_runner.model.forward,
+                    stream_idx,
+                    num_tokens=count,
+                )
+
+        def get_spec_info(self, num_tokens):
+            info = super().get_spec_info(num_tokens)
+            if info is not None and not capture_features:
+                info.capture_hidden_mode = CaptureHiddenMode.NULL
+            return info
+
+    runner._decode_cuda_graph_runner_cls = lambda: PSDVerifyCudaGraphRunner
 
 
 class DraftHead:
@@ -52,16 +160,8 @@ class DraftHead:
         hidden = hidden.view(batch, self.window, -1)[:, 1:].reshape(
             -1, self.weight.shape[1]
         )
-        proposed, confidence = [], []
-        for part in hidden.split(128):
-            logits = F.linear(part, self.weight)
-            logits = logits.float()
-            maximum, index = logits.max(dim=-1)
-            proposed.append(index)
-            confidence.append((maximum - torch.logsumexp(logits, dim=-1)).exp())
-        return torch.cat(proposed).view(batch, -1), torch.cat(confidence).view(
-            batch, -1
-        )
+        proposed, confidence = chunked_greedy(hidden, self.weight)
+        return proposed.view(batch, -1), confidence.view(batch, -1)
 
     def capture_hook(self, runner, out, forward_batch, num_tokens):
         batch = num_tokens // self.window
@@ -81,7 +181,7 @@ class ContextKVGraphs:
     def __init__(self, executor):
         self.executor = executor
         maximum = executor.args.microbatch * executor.window
-        self.grid = sorted({maximum} | {2**i for i in range(maximum.bit_length())})
+        self.grid = batch_buckets(maximum)
         self.features = torch.zeros(
             (maximum, executor.model.fc.in_features),
             device=executor.device,

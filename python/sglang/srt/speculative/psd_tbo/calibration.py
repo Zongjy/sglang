@@ -19,6 +19,32 @@ def fitting_sizes(sizes, context, window, capacity):
 
 
 def calibrate(executor, client, args, rank, shared):
+    sbo_spectre = args.execution_mode == "sbo_spectre"
+    ar_draft = getattr(args, "draft_algorithm", "dflash") != "dflash"
+    draft_width = args.block_size + (args.block_size if sbo_spectre else 0)
+
+    def submit(packet, tensors, spine=None):
+        if sbo_spectre:
+            from .sbo_spectre_draft import sbo_spectre_packet
+
+            bs = len(packet["request_ids"])
+            anchors = torch.zeros(
+                (bs, args.block_size),
+                dtype=torch.int64,
+                device=executor.device,
+            )
+            phase = "refresh" if spine is None else "overlap"
+            if spine is None:
+                anchors[:, 0] = tensors["bonus"]
+                count = 1
+            else:
+                count = spine.shape[1]
+                anchors[:, :count] = spine
+            packet, tensors = sbo_spectre_packet(
+                packet, tensors, anchors, [count] * bs, phase
+            )
+        return client.submit(packet, tensors)
+
     start = time.monotonic()
     profile = dict(
         format=PROFILE_FORMAT,
@@ -38,7 +64,7 @@ def calibrate(executor, client, args, rank, shared):
     )
     contexts = sorted(
         {
-            min(c, args.context_capacity - args.block_size - 1)
+            min(c, args.context_capacity - draft_width - 1)
             for c in args.auto_profile_contexts
         }
     )
@@ -47,13 +73,17 @@ def calibrate(executor, client, args, rank, shared):
     lengths = sorted(
         {1, args.block_size} | {k for k in [2, 4, 8, 12] if k <= args.block_size}
     )
+    if sbo_spectre:
+        profile["draft_semantics"] = "ar_rollforward" if ar_draft else "featureless_anchor_rollforward"
+        profile["draft_algorithm"] = getattr(args, "draft_algorithm", "dflash")
+        profile["draft_query_width"] = draft_width
     commit_lengths = sorted(
         {1, args.block_size} | {k for k in [4, 8] if k <= args.block_size}
     )
     # Use a real tokenized prompt, repeated only to set the profiled KV length.
     seed_tokens = args.profile_tokens
     for context in contexts:
-        # A full SBO batch on TP1 may not fit a long synthetic context, even
+        # A full SBO-suffix batch on TP1 may not fit a long synthetic context, even
         # when the real mixed-length workload fits. Probe only resident shapes;
         # retain all requested online concurrency and prompt/output limits.
         if rank == 0:
@@ -61,7 +91,7 @@ def calibrate(executor, client, args, rank, shared):
         shared(None, rank)
         executor.release(range(executor.request_count))
         capacity = executor.runner.token_to_kv_pool_allocator.available_size()
-        active_sizes = fitting_sizes(sizes, context, args.block_size, capacity)
+        active_sizes = fitting_sizes(sizes, context, draft_width, capacity)
         for bs in sizes:
             if bs not in active_sizes:
                 skipped = dict(
@@ -89,10 +119,10 @@ def calibrate(executor, client, args, rank, shared):
             packet = dict(batch["packet"], op="draft")
             payload = None
             if rank == 0:
-                response, values = client.submit(packet, batch["tensors"]).result()
+                response, values = submit(packet, batch["tensors"]).result()
                 payload = values["candidates"].cpu().tolist()
             token_list = shared(payload, rank)
-            features = batch["tensors"]["features"].view(len(ids), context, -1)
+            features = batch["tensors"]["features"].view(len(ids), context, batch["tensors"]["features"].shape[-1])
             tails.append(features[:, -args.block_size :].clone())
             bonuses.append(batch["bonus"].clone())
             candidates.append(
@@ -107,20 +137,33 @@ def calibrate(executor, client, args, rank, shared):
         for bs in active_sizes:
             ids = list(range(bs))
 
-            def step(keep, committed):
+            def step(keep, committed, *, refresh=False):
                 tensors = dict(
                     features=tail[:bs, -committed:]
-                    .reshape(-1, tail.shape[-1])
+                    .reshape(bs * committed, tail.shape[-1])
                     .contiguous(),
                     bonus=bonus[:bs].contiguous(),
                 )
+                if ar_draft:
+                    tensors["tokens"] = torch.tensor(prompt[-committed:] * bs, device=executor.device, dtype=torch.int64)
                 packet = dict(
                     op="draft",
                     request_ids=ids,
                     starts=[context - committed] * bs,
                     counts=[committed] * bs,
                 )
-                future = client.submit(packet, tensors) if rank == 0 else None
+                spine = (
+                    proposed[
+                        :bs,
+                        : min(
+                            keep or args.block_size,
+                            args.block_size,
+                        ),
+                    ]
+                    if sbo_spectre and not refresh
+                    else None
+                )
+                future = submit(packet, tensors, spine) if rank == 0 else None
                 result = None
                 if keep is not None:
                     scratch = dict(
@@ -164,7 +207,7 @@ def calibrate(executor, client, args, rank, shared):
                 )
             for committed in commit_lengths:
                 samples = [
-                    step(None, committed)[1]
+                    step(None, committed, refresh=ar_draft)[1]
                     for _ in range(args.auto_profile_samples + 1)
                 ][1:]
                 profile["draft"].append(measured_row(bs, context, committed, samples))

@@ -5,6 +5,7 @@ own transformer plus the target embedding/head weights, with independent KV
 allocation. Greedy full-attention Qwen3 supports eager and CUDA Graph execution.
 """
 
+import json
 import os
 import time
 from pathlib import Path
@@ -24,6 +25,19 @@ def greedy_commit(candidate, predicted):
         accepted += 1
     committed = accepted + 1
     return committed, candidate[1:committed] + [predicted[accepted]]
+
+
+def draft_algorithm(owner):
+    return getattr(getattr(owner, "args", None), "draft_algorithm", "dflash")
+
+
+def draft_tensors(features, bonus, tokens, algorithm):
+    tensors = {"features": features, "bonus": bonus}
+    if algorithm != "dflash":
+        tensors["tokens"] = tokens
+        if algorithm == "standalone":
+            tensors["features"] = features.new_empty((tokens.shape[0], 0))
+    return tensors
 
 
 def resolve_checkpoint(path):
@@ -49,7 +63,6 @@ class NativeExecutor:
     def __init__(self, args, *, draft, rank=0):
         from sglang.srt.distributed.parallel_state_wrapper import ParallelState
         from sglang.srt.managers.tp_worker import TpModelWorker
-        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
         from sglang.srt.runtime_context import publish
         from sglang.srt.server_args import ServerArgs
 
@@ -70,18 +83,25 @@ class NativeExecutor:
             getattr(args, "max_running_requests", None) or 2 * args.microbatch
         )
         self.capacity = args.context_capacity
+        draft_algorithm = getattr(args, "draft_algorithm", "dflash")
+        ar_draft = draft_algorithm != "dflash"
+        optimized = os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
+        self.capture_target_features = not (optimized and draft_algorithm == "standalone")
         tp = 1 if draft else args.target_tp
-        pool_tokens = self.request_count * self.capacity + 64
         server = ServerArgs(
             model_path=str(resolve_checkpoint(args.model)),
-            speculative_algorithm="DFLASH",
-            speculative_draft_model_path=str(resolve_checkpoint(args.draft_model)),
+            speculative_algorithm=(draft_algorithm.upper() if draft else None)
+            if ar_draft else "DFLASH",
+            speculative_draft_model_path=str(resolve_checkpoint(args.draft_model))
+            if draft or not ar_draft else None,
+            speculative_num_steps=self.window - 1 if ar_draft and draft else None,
+            speculative_num_draft_tokens=self.window if ar_draft and draft else None,
+            speculative_eagle_topk=1 if ar_draft and draft else None,
             speculative_dflash_block_size=self.window,
             tp_size=tp,
             dtype="bfloat16",
             context_length=self.capacity,
             max_running_requests=self.request_count,
-            max_total_tokens=pool_tokens,
             mem_fraction_static=args.mem_fraction_static,
             disable_overlap_schedule=True,
             disable_cuda_graph=not self.graph_enabled,
@@ -125,12 +145,65 @@ class NativeExecutor:
         self.runner = self.worker.model_runner
         if not draft and self.runner.model_config.hf_config.model_type != "qwen3":
             raise ValueError("psd_tbo supports dense Qwen3 only")
-        config = MemoryPoolConfig(
-            max_total_num_tokens=pool_tokens, max_running_requests=self.request_count
+        if not draft:
+            # Native SD budgets reserve both models on the target's device.
+            # This target has no colocated drafter. Keep its feature-capture
+            # configuration, but remove the remote draft's KV reservation.
+            self.runner.spec_aux_config.eagle_draft_num_layers = None
+            self.runner.spec_aux_config.dflash_draft_num_layers = None
+        if draft:
+            # A native colocated draft inherits a target-resolved KV budget and
+            # therefore trusts MemoryPoolConfig without profiling memory again.
+            # This independent draft has its own GPU: resolve the budget using
+            # its actual model and mem_fraction_static before allocating KV.
+            self.runner.init_kv_cache_configurator()
+            config = self.runner.kv_cache_configurator._resolve_memory_pool_config(
+                self.runner.pre_model_load_memory
+            )
+            self.worker.alloc_memory_pool(memory_pool_config=config)
+        else:
+            # Same automatic profiling path used by a native target server.
+            self.worker.alloc_memory_pool()
+        if self.runner.max_running_requests < self.request_count:
+            raise RuntimeError(
+                "local KV budget cannot hold the requested concurrency"
+            )
+        print(
+            json.dumps(dict(
+                kv_pool="independent_draft" if draft else "independent_target",
+                draft_algorithm=draft_algorithm,
+                token_budget_source="native_memory_profile",
+                max_total_tokens=None,
+                allocated_tokens=self.runner.max_total_num_tokens,
+                max_running_requests=self.runner.max_running_requests,
+                context_capacity=self.capacity,
+                mem_fraction_static=args.mem_fraction_static,
+            )),
+            flush=True,
         )
-        self.worker.alloc_memory_pool(memory_pool_config=config)
+        if ar_draft and not draft:
+            # Only the causal, ragged verify geometry uses the DFlash carrier.
+            # No DFlash model/config/checkpoint is loaded for an AR drafter.
+            # Allocate a target-only pool first; the remote drafter owns its KV.
+            from sglang.srt.runtime_context import get_context
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            get_context().override(
+                "sbo_spectre.ar_causal_verify", speculative_algorithm="DFLASH",
+                speculative_num_draft_tokens=self.window,
+                speculative_num_steps=self.window - 1,
+            )
+            self.runner.spec_algorithm = SpeculativeAlgorithm.DFLASH
+            if draft_algorithm == "eagle3":
+                cfg = json.loads((resolve_checkpoint(args.draft_model) / "config.json").read_text())
+                eagle_cfg = cfg.get("eagle_config") or {}
+                if not eagle_cfg.get("use_aux_hidden_state", True):
+                    raise ValueError("remote SBO-spectre requires EAGLE3 auxiliary features")
+                aux = self.runner.spec_aux_config
+                aux.eagle_use_aux_hidden_state = True
+                aux.eagle_aux_hidden_state_layer_ids = eagle_cfg.get("eagle_aux_hidden_state_layer_ids")
         self.worker.init_attention_backends()
-        if getattr(args, "execution_mode", "psd_tbo") == "psd_sbo":
+        if getattr(args, "execution_mode", "psd_tbo") in ("sbo_suffix", "sbo_spectre"):
             from .cuda_graph import enlarge_prefill_plan_workspace
 
             # Graph capture may use a separate decode backend instance.
@@ -140,16 +213,29 @@ class NativeExecutor:
                 enlarge_prefill_plan_workspace(backend, args.microbatch)
         # Draft capture waits until the target head and its capture hook exist.
         if not draft:
+            if optimized:
+                from .cuda_graph import install_target_graph_runner
+
+                install_target_graph_runner(
+                    self.runner, capture_features=self.capture_target_features
+                )
             self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
         self.rows = self.runner.req_to_token_pool.alloc_rows(self.request_count)
         if self.rows is None:
             raise RuntimeError("unable to allocate request rows")
-        # The runtime caps its KV pool by mem_fraction_static. Reserve only
-        # request-index rows; grow physical KV on demand, never C * max_context.
+        # Request-index rows are separate from the preallocated KV backing.
+        # Assign KV slots from that pool only as each request grows.
         self.mapping = torch.empty(
             (self.request_count, self.capacity), device=self.device, dtype=torch.int64
         )
         self.allocation_lengths = [0] * self.request_count
+        self.geometry_workspace = None
+        if os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1":
+            from .execution import GeometryWorkspace
+
+            self.geometry_workspace = GeometryWorkspace(
+                self.device, self.rows, self.mapping
+            )
 
     def release(self, ids):
         chunks = [
@@ -197,6 +283,9 @@ class NativeExecutor:
         if any(s < 0 or n < 1 or s + n > self.capacity for s, n in zip(starts, counts)):
             raise ValueError("request exceeds reserved context capacity")
         self.ensure_capacity(ids, [s + n for s, n in zip(starts, counts)])
+        workspace = getattr(self, "geometry_workspace", None)
+        if workspace is not None:
+            return workspace.prepare(ids, starts, counts)
         positions = torch.cat(
             [torch.arange(s, s + n, device=self.device) for s, n in zip(starts, counts)]
         )
@@ -228,7 +317,11 @@ class NativeExecutor:
         # last split-KV partition. Match native dflash_worker_v2's contract.
         host_seq = [s + n for s, n in zip(starts, counts)] if draft else seq
         mode = ForwardMode.EXTEND if prefill else ForwardMode.TARGET_VERIFY
-        capture = CaptureHiddenMode.NULL if draft else CaptureHiddenMode.FULL
+        capture = (
+            CaptureHiddenMode.NULL
+            if draft or not getattr(self, "capture_target_features", True)
+            else CaptureHiddenMode.FULL
+        )
         layout = None
         if not prefill and not draft:
             layout = RaggedVerifyLayout.from_verify_lens(
@@ -296,7 +389,8 @@ class NativeExecutor:
         if layout is not None:
             # The native runner returns graph-size buffers. Never commit padding.
             out.next_token_logits = out.next_token_logits[: sum(counts)]
-            out.hidden_states = out.hidden_states[: sum(counts)]
+            if out.hidden_states is not None:
+                out.hidden_states = out.hidden_states[: sum(counts)]
         return out
 
     def verify_graph_grid(self):
@@ -327,6 +421,16 @@ class RemoteDraftExecutor(NativeExecutor):
             self.embedding[self.mask].copy_(saved["embedding"])
         from .cuda_graph import ContextKVGraphs, DraftHead
 
+        self.sbo_spectre_draft = None
+        if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre":
+            from .sbo_spectre_draft import SboSpectreDraftRunner
+
+            # The ordinary draft graphs have a single bidirectional anchor.
+            # SBO-spectre captures its causal multi-anchor attention separately.
+            self.worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+            self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+            self.sbo_spectre_draft = SboSpectreDraftRunner(self)
+            return
         self.draft_head = DraftHead(self.head, self.window, args.microbatch)
         if self.graph_enabled:
             self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
@@ -353,7 +457,9 @@ class RemoteDraftExecutor(NativeExecutor):
         if message["op"] == "reset":
             self.release(range(self.request_count))
             return {}, {}
-        if message["op"] != "draft":
+        sbo_spectre = getattr(self, "sbo_spectre_draft", None)
+        expected_op = "sbo_spectre_draft" if sbo_spectre is not None else "draft"
+        if message["op"] != expected_op:
             raise ValueError("unknown remote operation")
         ids, starts, counts = (
             message["request_ids"],
@@ -379,6 +485,15 @@ class RemoteDraftExecutor(NativeExecutor):
             self.materialize_context(features, positions, locations)
         else:
             self.context_graphs.run(features, positions, locations)
+        if sbo_spectre is not None:
+            return sbo_spectre(
+                ids,
+                prefix,
+                values["anchors"],
+                message["anchor_lens"],
+                bonus,
+                message["phase"],
+            )
         tokens = torch.full(
             (len(ids), self.window), self.mask, dtype=torch.int64, device=self.device
         )
@@ -405,6 +520,13 @@ class RemoteDraftExecutor(NativeExecutor):
 class TargetExecutor(NativeExecutor):
     def __init__(self, args, rank):
         super().__init__(args, draft=False, rank=rank)
+        self.execution_optimized = os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
+        if self.execution_optimized:
+            from .execution import VerifyWorkspace
+
+            self.verify_workspace = VerifyWorkspace(
+                self.device, self.request_count, self.window
+            )
 
     def prefill(self, ids, prompts):
         self.release(ids)
@@ -416,28 +538,32 @@ class TargetExecutor(NativeExecutor):
             ids=ids, starts=[0] * len(ids), counts=counts, tokens=tokens, prefill=True
         )
         bonus = out.next_token_logits.argmax(-1)
-        if bonus.numel() != len(ids) or out.hidden_states is None:
+        if bonus.numel() != len(ids) or (
+            getattr(self, "capture_target_features", True) and out.hidden_states is None
+        ):
             raise RuntimeError(
                 "target prefill did not return full context features and bonus tokens"
             )
         packet = dict(op="draft", request_ids=ids, starts=[0] * len(ids), counts=counts)
+        features = (
+            out.hidden_states.contiguous() if out.hidden_states is not None else
+            tokens.new_empty((sum(counts), 0), dtype=torch.bfloat16)
+        )
         return dict(
             ids=ids,
             prefix=counts,
             bonus=bonus,
             output=[[t] for t in bonus.cpu().tolist()],
             packet=packet,
-            tensors={"features": out.hidden_states.contiguous(), "bonus": bonus},
+            tensors=draft_tensors(features, bonus, tokens, draft_algorithm(self)),
         )
 
-    def verify(self, lane, keep, candidates):
-        if len(keep) != len(lane["ids"]) or any(
-            not 1 <= k <= self.window for k in keep
-        ):
+    def _clip_keep(self, lane, keep, candidates, *, check_anchor=False):
+        if len(keep) != len(lane["ids"]) or any(not 1 <= k <= self.window for k in keep):
             raise ValueError("invalid remote keep lengths")
         if tuple(candidates.shape) != (len(keep), self.window):
             raise ValueError("invalid remote candidate shape")
-        if not torch.equal(candidates[:, 0], lane["bonus"]):
+        if check_anchor and not torch.equal(candidates[:, 0], lane["bonus"]):
             raise RuntimeError("draft anchor differs from committed bonus")
         if "output_limits" in lane:
             remaining = [
@@ -447,6 +573,51 @@ class TargetExecutor(NativeExecutor):
             if any(n <= 0 for n in remaining):
                 raise RuntimeError("finished request reached verifier")
             keep = [min(k, n) for k, n in zip(keep, remaining)]
+        return keep
+
+    def _store_verify(self, lane, commits, bonus, features, input_tokens=None):
+        old_prefix = lane["prefix"]
+        lane["prefix"] = [p + n for p, n in zip(old_prefix, commits)]
+        lane["bonus"] = bonus
+        lane["packet"] = dict(
+            op="draft", request_ids=lane["ids"], starts=old_prefix, counts=commits
+        )
+        lane["tensors"] = draft_tensors(
+            features, bonus, input_tokens, draft_algorithm(self)
+        )
+
+    def _verify_result(self, start_ns, commits, keep):
+        end_ns = time.monotonic_ns()
+        return dict(
+            verify_wall_ms=(end_ns - start_ns) / 1e6,
+            verify_start_ns=start_ns,
+            verify_end_ns=end_ns,
+            verify_graph_tokens=self.last_graph_tokens,
+            per_request_commits=commits,
+            per_request_keep=keep,
+        )
+
+    def verify(self, lane, keep, candidates):
+        if not getattr(self, "execution_optimized", False):
+            return self._verify_legacy(lane, keep, candidates)
+        keep = self._clip_keep(lane, keep, candidates)
+        start_ns = time.monotonic_ns()
+        tokens = self.verify_workspace.prepare(candidates, keep)
+        out = self.forward(
+            ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens
+        )
+        ar_draft = draft_algorithm(self) != "dflash"
+        commits, generated, bonus, features, inputs = self.verify_workspace.finish(
+            candidates, out.next_token_logits.argmax(-1), lane["bonus"],
+            out.hidden_states, keep, return_input_tokens=ar_draft,
+        )
+        for output, addition in zip(lane["output"], generated):
+            output.extend(addition)
+        self._store_verify(lane, commits, bonus, features, inputs if ar_draft else None)
+        return self._verify_result(start_ns, commits, keep)
+
+    def _verify_legacy(self, lane, keep, candidates):
+        keep = self._clip_keep(lane, keep, candidates, check_anchor=True)
         tokens = torch.cat([candidates[i, :n] for i, n in enumerate(keep)])
         start_ns = time.monotonic_ns()
         out = self.forward(
@@ -470,20 +641,11 @@ class TargetExecutor(NativeExecutor):
         bonus = torch.tensor(next_bonus, device=self.device, dtype=torch.int64)
         features = torch.cat(features).contiguous()
         torch.cuda.current_stream(self.device).synchronize()
-        old_prefix = lane["prefix"]
-        lane["prefix"] = [p + n for p, n in zip(old_prefix, commits)]
-        lane["bonus"] = bonus
-        lane["packet"] = dict(
-            op="draft", request_ids=lane["ids"], starts=old_prefix, counts=commits
+        algorithm = draft_algorithm(self)
+        input_tokens = (
+            torch.cat([candidates[i, :n] for i, n in enumerate(commits)]).contiguous()
+            if algorithm != "dflash"
+            else None
         )
-        lane["tensors"] = {"features": features, "bonus": bonus}
-        end_ns = time.monotonic_ns()
-        result = dict(
-            verify_wall_ms=(end_ns - start_ns) / 1e6,
-            verify_start_ns=start_ns,
-            verify_end_ns=end_ns,
-            verify_graph_tokens=self.last_graph_tokens,
-            per_request_commits=commits,
-            per_request_keep=keep,
-        )
-        return result
+        self._store_verify(lane, commits, bonus, features, input_tokens)
+        return self._verify_result(start_ns, commits, keep)

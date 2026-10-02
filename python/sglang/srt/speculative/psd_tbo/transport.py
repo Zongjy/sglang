@@ -55,6 +55,7 @@ class TensorChannel:
         ]
 
     def send(self, tensors):
+        work = []
         for tensor in tensors.values():
             if tensor.device != self.device:
                 raise ValueError(
@@ -63,11 +64,13 @@ class TensorChannel:
             value = tensor.contiguous()
             value.record_stream(self.stream)
             if value.numel():
-                self.group.send([value], self.peer, 0).wait()
-        self.stream.synchronize()
+                work.append(self.group.send([value], self.peer, 0))
+        for operation in work:
+            operation.wait()
 
     def recv(self, descriptors):
         result, total = {}, 0
+        work = []
         for item in descriptors:
             name, shape = item["name"], item["shape"]
             if name in result or item["dtype"] not in DTYPES or len(shape) > 4:
@@ -83,9 +86,10 @@ class TensorChannel:
                 raise ValueError("remote DFlash packet exceeds transfer limit")
             value = torch.empty(shape, device=self.device, dtype=dtype)
             if elements:
-                self.group.recv([value], self.peer, 0).wait()
+                work.append(self.group.recv([value], self.peer, 0))
             result[name] = value
-        self.stream.synchronize()
+        for operation in work:
+            operation.wait()
         return result
 
     def close(self):
@@ -129,6 +133,9 @@ class RemoteDraftClient:
             if "error" in response:
                 raise RuntimeError(f"remote drafter: {response['error']}")
             values = self.channel.recv(response["tensors"])
+            # Publish a future only when its tensors are ready on this device.
+            # Intermediate send/receive dependencies stay on the CUDA stream.
+            self.channel.stream.synchronize()
         response["target_rpc_start_ns"] = start
         response["target_rpc_end_ns"] = time.monotonic_ns()
         return response, values
@@ -163,7 +170,6 @@ def serve_drafter(*, host, port, handler, device="cuda:0", timeout=120):
                         metadata, output = {}, {}
                     else:
                         metadata, output = handler(message, values)
-                    channel.stream.synchronize()
                     socket.send_json(
                         dict(metadata, tensors=channel.descriptors(output))
                     )

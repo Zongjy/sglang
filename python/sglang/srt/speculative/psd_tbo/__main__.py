@@ -1,6 +1,7 @@
-"""Start either cross-host parallel speculative decoding mode."""
+"""Start a target or draft worker for parallel speculative decoding."""
 
 import argparse
+import math
 import os
 
 
@@ -8,7 +9,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=["target", "draft"], required=True)
     parser.add_argument(
-        "--execution-mode", choices=["psd_tbo", "psd_sbo"], default="psd_tbo"
+        "--execution-mode", choices=["psd_tbo", "sbo_suffix", "sbo_spectre"], default="psd_tbo"
     )
     parser.add_argument("--host", required=True, help="target's RDMA address")
     parser.add_argument("--port", type=int, default=32580)
@@ -16,8 +17,9 @@ def parse_args():
     parser.add_argument("--http-port", type=int, default=31000)
     parser.add_argument("--target-tp", type=int, default=2)
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
-    parser.add_argument("--draft-model", default="z-lab/Qwen3-8B-DFlash-b16")
-    parser.add_argument("--block-size", type=int, default=16)
+    parser.add_argument("--draft-model")
+    parser.add_argument("--draft-algorithm", choices=["dflash", "standalone", "eagle3"], default="dflash")
+    parser.add_argument("--block-size", type=int)
     parser.add_argument("--max-running-requests", type=int, required=True)
     parser.add_argument("--dcut", choices=["off", "fixed", "auto"])
     parser.add_argument("--dcut-ratio", type=float, default=1.0)
@@ -34,7 +36,30 @@ def parse_args():
     parser.add_argument("--auto-profile-samples", type=int, default=3)
     parser.add_argument("--auto-overlap-margin", type=float, default=1.0)
     parser.add_argument(
-        "--sbo-verify-cap",
+        "--sbo-spectre-retry-fail-ratio",
+        default="auto",
+        help="auto: measured block-cost threshold; or a fixed ratio in [0,1]",
+    )
+    parser.add_argument(
+        "--sbo-spectre-retry-min-count",
+        type=int,
+        default=4,
+        help="retry only above this batch size, matching SBO-spectre's code",
+    )
+    parser.add_argument(
+        "--sbo-spectre-no-draft-ratio",
+        type=float,
+        default=1.0,
+        help="use whole-batch AR when the missing-candidate ratio exceeds this",
+    )
+    parser.add_argument(
+        "--sbo-spectre-eagle-feature-policy",
+        choices=["rollback", "confirmed"],
+        default="rollback",
+        help="EAGLE3: keep matching predicted-feature KV, or update confirmed target features every round",
+    )
+    parser.add_argument(
+        "--sbo-suffix-verify-cap",
         type=int,
         default=0,
         help="maximum verify inputs per request; 0 reserves half the window for overlap",
@@ -51,25 +76,52 @@ def parse_args():
     parser.add_argument("--quality-output")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
-    args.dcut = args.dcut or ("auto" if args.execution_mode == "psd_sbo" else "off")
-    if args.execution_mode == "psd_sbo" and args.dcut != "auto":
-        parser.error("PSD-SBO supports Cut-auto only; off and fixed have been removed")
+    args.draft_model = args.draft_model or {
+        "dflash": "z-lab/Qwen3-8B-DFlash-b16", "standalone": "Qwen/Qwen3-0.6B",
+        "eagle3": "AngelSlim/Qwen3-8B_eagle3",
+    }[args.draft_algorithm]
+    args.block_size = args.block_size if args.block_size is not None else (16 if args.draft_algorithm == "dflash" else 4)
+    if args.draft_algorithm != "dflash" and (args.execution_mode != "sbo_spectre" or args.dcut not in (None, "off")):
+        parser.error("AR drafters currently support SBO-spectre with --dcut off only")
+    args.dcut = args.dcut or ("auto" if args.execution_mode == "sbo_suffix" else "off")
+    if args.execution_mode == "sbo_suffix" and args.dcut != "auto":
+        parser.error("SBO-suffix supports Cut-auto only; off and fixed have been removed")
+    if args.execution_mode == "sbo_spectre":
+        from .sbo_spectre import retry_threshold
+
+        try:
+            args.sbo_spectre_retry_fail_ratio = retry_threshold(
+                args.sbo_spectre_retry_fail_ratio
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.dcut not in ("off", "auto"):
+            parser.error("sbo_spectre supports --dcut off (full block) or auto")
+        if args.sbo_spectre_retry_min_count < 0:
+            parser.error("sbo_spectre retry minimum batch size must be nonnegative")
+        if (
+            not math.isfinite(args.sbo_spectre_no_draft_ratio)
+            or not 0 <= args.sbo_spectre_no_draft_ratio <= 1
+        ):
+            parser.error("sbo_spectre no-draft ratio must be in [0, 1]")
+        if args.acceptance_profile:
+            parser.error("SBO-suffix acceptance profiles do not apply to sbo_spectre")
     if args.max_running_requests < 1 or args.block_size < 2:
         parser.error("require positive concurrency and block-size >= 2")
     if not 0 < args.dcut_ratio <= 1:
         parser.error("dcut-ratio must be in (0, 1]")
-    if not 0 <= args.sbo_verify_cap <= args.block_size:
-        parser.error("SBO verify cap must be in [0, block_size]")
+    if not 0 <= args.sbo_suffix_verify_cap <= args.block_size:
+        parser.error("SBO-suffix verify cap must be in [0, block_size]")
     if args.quality_datasets and (
-        args.execution_mode != "psd_sbo"
+        args.execution_mode != "sbo_suffix"
         or min(args.quality_prompts, args.quality_steps, args.quality_prompt_max_tokens)
         < 1
         or not 1 <= args.quality_cut <= args.block_size // 2
     ):
-        parser.error("invalid SBO quality probe configuration")
+        parser.error("invalid SBO-suffix quality probe configuration")
     args.microbatch = (
         args.max_running_requests
-        if args.execution_mode == "psd_sbo"
+        if args.execution_mode in ("sbo_suffix", "sbo_spectre")
         else (args.max_running_requests + 1) // 2
     )
     return args
@@ -86,7 +138,12 @@ def main():
 
     torch.set_grad_enabled(False)
     if args.role == "draft":
-        handler = RemoteDraftExecutor(args)
+        if args.draft_algorithm == "dflash":
+            handler = RemoteDraftExecutor(args)
+        else:
+            from .sbo_spectre_ar import ARDraftExecutor
+
+            handler = ARDraftExecutor(args)
         try:
             serve_drafter(
                 host=args.host, port=args.port, handler=handler, timeout=args.timeout

@@ -88,8 +88,8 @@ class Frontend:
 
         @app.get("/diagnostics")
         async def diagnostics():
-            if self.args.execution_mode != "psd_sbo" or not self.ready:
-                raise HTTPException(404, "single-batch metrics unavailable")
+            if not self.ready:
+                raise HTTPException(503, "model workers are starting")
             nonce = uuid.uuid4().hex
             future = asyncio.get_running_loop().create_future()
             self.pending_metrics[nonce] = future
@@ -125,7 +125,14 @@ class Frontend:
             )
             if (
                 not tokens
-                or len(tokens) + limit + self.args.block_size
+                or len(tokens)
+                + limit
+                + self.args.block_size
+                + (
+                    self.args.block_size
+                    if self.args.execution_mode == "sbo_spectre"
+                    else 0
+                )
                 > self.args.context_capacity
             ):
                 raise HTTPException(400, "request exceeds context capacity")

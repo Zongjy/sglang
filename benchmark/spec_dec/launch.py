@@ -20,7 +20,6 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import msgspec
-
 import sweep
 
 BENCH = Path(__file__).resolve().parent
@@ -65,7 +64,11 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     auto_profile_contexts: tuple[int, ...] = (128, 512, 2048)
     auto_profile_samples: int = 3
     auto_overlap_margin: float = 1.0
-    sbo_verify_cap: int = 0
+    sbo_suffix_verify_cap: int = 0
+    sbo_spectre_retry_fail_ratio: str = "auto"
+    sbo_spectre_retry_min_count: int = 4
+    sbo_spectre_no_draft_ratio: float = 1.0
+    sbo_spectre_eagle_feature_policy: str = "rollback"
     acceptance_profile: Path | None = None
     quality_only: bool = False
     quality_datasets: str | None = None
@@ -160,7 +163,7 @@ def _mem_fraction(engine, settings):
     return MEM_FRACTION[engine]
 
 
-def _context_capacity(settings):
+def _context_capacity(settings, method=None):
     """Prompt budget plus the longest generation, with room for the draft window."""
     probe = 0
     if settings.quality_only:
@@ -168,7 +171,7 @@ def _context_capacity(settings):
     return (
         settings.prompt_max_tokens
         + max(32, settings.max_tokens, probe)
-        + settings.draft_tokens
+        + (method.draft_tokens if method and method.draft_tokens else settings.draft_tokens)
         + 256
     )
 
@@ -259,7 +262,9 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--model",
         settings.target_model,
         "--draft-model",
-        settings.draft_model,
+        method.draft_model or settings.draft_model,
+        "--draft-algorithm",
+        method.draft_algorithm,
         "--host",
         endpoint["address"],
         "--port",
@@ -273,11 +278,11 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--max-running-requests",
         str(concurrency),
         "--block-size",
-        str(settings.draft_tokens),
+        str(method.draft_tokens or settings.draft_tokens),
         "--max-tokens",
         str(settings.max_tokens),
         "--context-capacity",
-        str(_context_capacity(settings)),
+        str(_context_capacity(settings, method)),
         "--mem-fraction-static",
         str(_mem_fraction("psd", settings)),
         "--timeout",
@@ -290,12 +295,19 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--auto-overlap-margin",
         str(settings.auto_overlap_margin),
     ]
-    if method.execution_mode == "psd_sbo":
-        argv += ["--sbo-verify-cap", str(settings.sbo_verify_cap)]
+    if method.execution_mode == "sbo_suffix":
+        argv += ["--sbo-suffix-verify-cap", str(settings.sbo_suffix_verify_cap)]
         if role == "target" and settings.acceptance_profile:
             argv += ["--acceptance-profile", str(settings.acceptance_profile)]
         if role == "target" and settings.quality_only:
             argv += _quality_args(settings, directory)
+    if method.execution_mode == "sbo_spectre":
+        argv += [
+            "--sbo-spectre-retry-fail-ratio", settings.sbo_spectre_retry_fail_ratio,
+            "--sbo-spectre-retry-min-count", str(settings.sbo_spectre_retry_min_count),
+            "--sbo-spectre-no-draft-ratio", str(settings.sbo_spectre_no_draft_ratio),
+            "--sbo-spectre-eagle-feature-policy", settings.sbo_spectre_eagle_feature_policy,
+        ]
     disabled = {
         "target": settings.disable_target_cuda_graph,
         "draft": settings.disable_draft_cuda_graph,

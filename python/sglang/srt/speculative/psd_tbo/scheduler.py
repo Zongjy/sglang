@@ -3,6 +3,7 @@
 import queue
 import time
 from collections import deque
+from concurrent.futures import wait
 
 import torch
 import torch.distributed as dist
@@ -11,14 +12,36 @@ from .calibration import calibrate
 from .cuda_graph import execution_config
 from .dcut import CostModel, choose_prefix_lengths
 from .model import TargetExecutor
-from .transport import RemoteDraftClient
+
+
+def apply_controls(scheduler, messages):
+    for message in messages:
+        kind = message["type"]
+        if kind == "request":
+            scheduler.waiting.append(message)
+        elif kind == "cancel":
+            if any(
+                request["rid"] == message["rid"] for request in scheduler.members.values()
+            ) or any(request["rid"] == message["rid"] for request in scheduler.waiting):
+                scheduler.cancelled.add(message["rid"])
+        elif kind == "stop":
+            scheduler.stopping = True
+        elif kind == "stats":
+            scheduler.emit(
+                dict(type="metrics", nonce=message["nonce"], values=scheduler.metrics())
+            )
+        else:
+            raise ValueError(f"unknown engine command: {kind}")
 
 
 def shared(value, rank):
     from sglang.srt.distributed import get_tp_group
 
+    group = get_tp_group()
+    if group.world_size == 1:
+        return value
     values = [value if rank == 0 else None]
-    dist.broadcast_object_list(values, src=0, group=get_tp_group().cpu_group)
+    dist.broadcast_object_list(values, src=0, group=group.cpu_group)
     return values[0]
 
 
@@ -47,6 +70,7 @@ def select_batch(batch, indices):
     packet = batch["packet"]
     chunks = torch.split(batch["tensors"]["features"], packet["counts"])
     bonus = batch["bonus"][indices].contiguous()
+    token_chunks = torch.split(batch["tensors"]["tokens"], packet["counts"]) if "tokens" in batch["tensors"] else None
     return dict(
         ids=[batch["ids"][i] for i in indices],
         prefix=[batch["prefix"][i] for i in indices],
@@ -61,6 +85,7 @@ def select_batch(batch, indices):
         tensors={
             "features": torch.cat([chunks[i] for i in indices]).contiguous(),
             "bonus": bonus,
+            **({"tokens": torch.cat([token_chunks[i] for i in indices]).contiguous()} if token_chunks is not None else {}),
         },
     )
 
@@ -86,6 +111,7 @@ def merge_batches(left, right):
                     [left["tensors"]["features"], right["tensors"]["features"]]
                 ),
                 "bonus": bonus,
+                **({"tokens": torch.cat([left["tensors"]["tokens"], right["tensors"]["tokens"]])} if "tokens" in left["tensors"] else {}),
             },
         )
     return result
@@ -118,25 +144,22 @@ class TwoMicroBatchScheduler:
         self.pending_choices = []
         self.release_slots = []
         self.stopping = False
+        self.stats = dict(steps=0, verify_wall_ms=0.0, draft_rpc_ms=0.0,
+                          actual_commits=0, verify_positions=0, verify_graph_tokens=0)
+
+    def metrics(self):
+        return dict(
+            self.stats, execution_mode="psd_tbo", execution=execution_config(self.args),
+            verify_graph_grid=getattr(self.executor, "verify_graph_grid", lambda: [])(),
+            verify_timer="host forward and commit submission; packet completion uses CUDA producer events",
+        )
 
     def emit(self, value):
         if self.rank == 0:
             self.events.put(value)
 
     def controls(self, messages):
-        for message in messages:
-            kind = message["type"]
-            if kind == "request":
-                self.waiting.append(message)
-            elif kind == "cancel":
-                if any(
-                    r["rid"] == message["rid"] for r in self.members.values()
-                ) or any(r["rid"] == message["rid"] for r in self.waiting):
-                    self.cancelled.add(message["rid"])
-            elif kind == "stop":
-                self.stopping = True
-            else:
-                raise ValueError(f"unknown engine command: {kind}")
+        apply_controls(self, messages)
 
     def accept_ready(self, payload):
         if payload is None:
@@ -146,6 +169,7 @@ class TwoMicroBatchScheduler:
         draft_ms = (
             response["target_rpc_end_ns"] - response["target_rpc_start_ns"]
         ) / 1e6
+        self.stats["draft_rpc_ms"] += draft_ms
         choices, self.pending_choices = self.pending_choices, []
         if (
             self.cost is not None
@@ -168,10 +192,12 @@ class TwoMicroBatchScheduler:
                     choice["verify_graph_tokens"] / bs,
                     max(0.001, draft_ms - base_peer + reference),
                 )
-        self.ready[lane] = (
-            response,
-            torch.tensor(tokens, device=self.executor.device, dtype=torch.int64),
-        )
+        if isinstance(tokens, torch.Tensor):
+            candidates = tokens.to(device=self.executor.device, dtype=torch.int64)
+            candidates.record_stream(torch.cuda.current_stream(self.executor.device))
+        else:
+            candidates = torch.tensor(tokens, device=self.executor.device, dtype=torch.int64)
+        self.ready[lane] = response, candidates
         self.pending_lane = None
         self.future = None
 
@@ -236,18 +262,20 @@ class TwoMicroBatchScheduler:
                 prompt_tokens=len(request["tokens"]),
                 spec_verify_ct=count,
                 spec_num_correct_drafts=request["correct"],
-                spec_accept_length=(request["correct"] + count) / count
-                if count
-                else None,
-                spec_dcut_keep_ratio=request["kept"] / (count * self.args.block_size)
-                if count
-                else None,
+                spec_accept_length=(
+                    (request["correct"] + count) / count if count else None
+                ),
+                spec_dcut_keep_ratio=(
+                    request["kept"] / (count * self.args.block_size) if count else None
+                ),
                 finish_reason=(
                     {"type": "length", "length": request["limit"]}
                     if len(output) == request["limit"]
-                    else {"type": "stop", "length": len(output)}
-                    if request["stopped"]
-                    else None
+                    else (
+                        {"type": "stop", "length": len(output)}
+                        if request["stopped"]
+                        else None
+                    )
                 ),
             )
             self.emit(
@@ -337,6 +365,11 @@ class TwoMicroBatchScheduler:
             else:
                 keep = [self.args.block_size] * len(batch["ids"])
             result = self.executor.verify(batch, keep, candidates)
+            self.stats["steps"] += 1
+            self.stats["verify_wall_ms"] += result.get("verify_wall_ms", 0.0)
+            self.stats["verify_positions"] += sum(result["per_request_keep"])
+            self.stats["actual_commits"] += sum(result["per_request_commits"])
+            self.stats["verify_graph_tokens"] += result.get("verify_graph_tokens", sum(result["per_request_keep"]))
             if decision is not None:
                 if self.rank == 0:
                     self.cost.observe(
@@ -369,25 +402,28 @@ class TwoMicroBatchScheduler:
 
 
 def engine_main(rank, args, commands, events):
+    from .transport import RemoteDraftClient
+
     torch.set_grad_enabled(False)
-    executor = TargetExecutor(args, rank)
-    client = (
-        RemoteDraftClient(host=args.host, port=args.port, timeout=args.timeout)
-        if rank == 0
-        else None
-    )
+    client = None
     scheduler = None
     try:
+        executor = TargetExecutor(args, rank)
+        client = (
+            RemoteDraftClient(host=args.host, port=args.port, timeout=args.timeout)
+            if rank == 0 else None
+        )
         if getattr(args, "acceptance_profile", None):
             import json
             from pathlib import Path
 
             quality = json.loads(Path(args.acceptance_profile).read_text())
             if quality.get("format") not in (
+                "sbo_suffix_quality_v1",
                 "psd_sbo_quality_v1",
                 "psd_one_batch_quality_v1",
             ):
-                raise ValueError("expected a SBO quality calibration profile")
+                raise ValueError("expected an SBO-suffix quality calibration profile")
             if any(
                 quality.get(key) != getattr(args, key)
                 for key in ("model", "draft_model", "block_size")
@@ -402,12 +438,20 @@ def engine_main(rank, args, commands, events):
         profile = (
             calibrate(executor, client, args, rank, shared)
             if args.dcut == "auto"
+            or (
+                args.execution_mode == "sbo_spectre"
+                and args.sbo_spectre_retry_fail_ratio is None
+            )
             else None
         )
-        if args.execution_mode == "psd_sbo":
-            from .sbo import SingleBatchOverlapScheduler
+        if args.execution_mode == "sbo_suffix":
+            from .sbo_suffix import SboSuffixScheduler
 
-            scheduler_class = SingleBatchOverlapScheduler
+            scheduler_class = SboSuffixScheduler
+        elif args.execution_mode == "sbo_spectre":
+            from .sbo_spectre import SboSpectreScheduler
+
+            scheduler_class = SboSpectreScheduler
         else:
             scheduler_class = TwoMicroBatchScheduler
         scheduler = scheduler_class(executor, client, args, rank, events, profile)
@@ -428,9 +472,13 @@ def engine_main(rank, args, commands, events):
                         break
                 if scheduler.future is not None and scheduler.future.done():
                     response, tensors = scheduler.future.result()
-                    payload = response, tensors["candidates"].cpu().tolist()
+                    if args.target_tp == 1 and args.execution_mode == "psd_tbo":
+                        payload = response, tensors["candidates"]
+                    else:
+                        payload = response, tensors["candidates"].cpu().tolist()
             messages, payload = shared((messages, payload), rank)
-            if args.execution_mode == "psd_sbo":
+            single_batch = args.execution_mode in ("sbo_suffix", "sbo_spectre")
+            if single_batch:
                 scheduler.controls(messages)
                 if scheduler.stopping:
                     break
@@ -448,16 +496,22 @@ def engine_main(rank, args, commands, events):
                 progress = scheduler.dispatch() or progress
                 progress = scheduler.verify() or progress
             if not progress and rank == 0:
-                time.sleep(0.001)
+                if scheduler.future is not None:
+                    # Wake on RPC completion instead of adding a polling bubble.
+                    wait((scheduler.future,), timeout=0.001)
+                else:
+                    time.sleep(0.001)
         if rank == 0:
             if scheduler.future is not None:
                 scheduler.future.result()
             client.submit({"op": "close"}, {}).result()
-            if args.execution_mode == "psd_sbo":
-                import json
+            import json
 
-                print(json.dumps(dict(psd_sbo=scheduler.stats)), flush=True)
+            print(json.dumps({args.execution_mode: scheduler.stats}), flush=True)
     except BaseException as exc:
+        import traceback
+
+        traceback.print_exc()
         if rank == 0:
             events.put(dict(type="fatal", error=f"{type(exc).__name__}: {exc}"))
         raise

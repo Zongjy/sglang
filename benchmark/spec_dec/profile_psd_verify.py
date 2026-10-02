@@ -22,8 +22,8 @@ import sweep
 
 
 def profiler_config(contexts):
-    """The SBO method and the single-host two-GPU layout this profiler drives."""
-    method = sweep.methods(["psd_sbo"], sweep.MethodOptions())[0]
+    """The SBO-suffix method and the single-host two-GPU layout this profiler drives."""
+    method = sweep.methods(["sbo_suffix"], sweep.MethodOptions())[0]
     settings = launch.LaunchSettings(
         target_model=os.getenv("TARGET_MODEL", "Qwen/Qwen3-8B"),
         draft_model=os.getenv("DFLASH_DRAFT_MODEL", "z-lab/Qwen3-8B-DFlash-b16"),

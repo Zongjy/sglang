@@ -1115,8 +1115,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         stream_idx: Optional[int] = None,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
+        *,
+        num_tokens: Optional[int] = None,
     ):
-        num_tokens = size * self.captured_req_width
+        # Compact verification may capture a token tier smaller than one
+        # full speculative window. Ordinary callers retain their static width.
+        if num_tokens is None:
+            num_tokens = size * self.captured_req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.

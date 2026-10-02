@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from .acceptance import AcceptanceCalibration
-from .sbo import CandidateWindow
+from .sbo import CandidateWindow, padded
 
 
 def load_prompts(paths, tokenizer, count, max_tokens, offset):
@@ -50,7 +50,7 @@ def probe(executor, client, args, rank, shared):
     """
     calibration = AcceptanceCalibration()
     report = dict(
-        format="psd_sbo_quality_v1",
+        format="sbo_suffix_quality_v1",
         correction="absolute-position rebase and true bonus; no DFlash logit correction",
         cut=args.quality_cut,
         model=args.model,
@@ -94,7 +94,7 @@ def probe(executor, client, args, rank, shared):
             ]
 
         def verify(batch, candidates, keep):
-            rows = [list(c.tokens) + [0] * (window - len(c.tokens)) for c in candidates]
+            rows = [padded(c.tokens, window, 0) for c in candidates]
             tokens = torch.tensor(rows, device=executor.device, dtype=torch.int64)
             return executor.verify(batch, keep, tokens)
 

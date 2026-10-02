@@ -1,6 +1,6 @@
 """Run every (dataset, method, concurrency) point and collect them into one CSV.
 
-    python run_benchmark.py --methods dflash-cut_fixed,psd_tbo --datasets math500 --concurrency 4,8
+    python run_benchmark.py --methods dflash-cut_fixed,tbo-minedraft --datasets math500 --concurrency 4,8
 
 The work is split three ways: `sweep` says what to measure, `launch` runs one
 point, and this file walks the points, records failures and summarizes them.
@@ -20,9 +20,8 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-import msgspec
-
 import launch
+import msgspec
 import sweep
 
 BENCH = Path(__file__).resolve().parent
@@ -54,7 +53,7 @@ def parse_args(argv=None):
     what = parser.add_argument_group("what to measure")
     what.add_argument(
         "--methods",
-        default="ar,standalone,eagle3,dflash,dflash-cut_fixed,dflash-cut_auto",
+        default="ar,standalone,eagle3,dflash,dflash-cut_fixed,dflash-cut",
     )
     what.add_argument("--datasets", default="sharegpt,math500")
     what.add_argument(
@@ -70,6 +69,8 @@ def parse_args(argv=None):
     what.add_argument("--confidence-head", type=Path)
     what.add_argument("--standalone-draft-tokens", type=int, default=4)
     what.add_argument("--eagle3-draft-tokens", type=int, default=4)
+    what.add_argument("--standalone-model", default="Qwen/Qwen3-0.6B")
+    what.add_argument("--eagle3-model", default="AngelSlim/Qwen3-8B_eagle3")
     what.add_argument("--dflash-draft-tokens", type=int, default=16)
     what.add_argument(
         "--dflash-model", default=os.getenv("DFLASH_DRAFT_MODEL", "z-lab/Qwen3-8B-DFlash-b16")
@@ -101,7 +102,11 @@ def parse_args(argv=None):
     limits.add_argument("--auto-profile-contexts", type=int_tuple, default=(128, 512, 2048))
     limits.add_argument("--auto-profile-samples", type=int, default=3)
     limits.add_argument("--auto-overlap-margin", type=float, default=1.0)
-    limits.add_argument("--sbo-verify-cap", type=int, default=0)
+    limits.add_argument("--sbo-suffix-verify-cap", type=int, default=0)
+    limits.add_argument("--sbo-spectre-retry-fail-ratio", default="auto")
+    limits.add_argument("--sbo-spectre-retry-min-count", type=int, default=4)
+    limits.add_argument("--sbo-spectre-no-draft-ratio", type=float, default=1.0)
+    limits.add_argument("--sbo-spectre-eagle-feature-policy", choices=["rollback", "confirmed"], default="rollback")
     limits.add_argument("--acceptance-profile", type=Path)
     limits.add_argument("--disable-target-cuda-graph", action="store_true")
     limits.add_argument("--disable-draft-cuda-graph", action="store_true")
@@ -133,6 +138,8 @@ def method_options(args):
         draft_request_ratios=args.draft_request_ratios,
         standalone_draft_tokens=args.standalone_draft_tokens,
         eagle3_draft_tokens=args.eagle3_draft_tokens,
+        standalone_model=args.standalone_model,
+        eagle3_model=args.eagle3_model,
         dflash_draft_tokens=args.dflash_draft_tokens,
         dflash_model=args.dflash_model,
         cost_table=args.cost_table,
@@ -161,7 +168,11 @@ def launcher_for(args, options):
         auto_profile_contexts=args.auto_profile_contexts,
         auto_profile_samples=args.auto_profile_samples,
         auto_overlap_margin=args.auto_overlap_margin,
-        sbo_verify_cap=args.sbo_verify_cap,
+        sbo_suffix_verify_cap=args.sbo_suffix_verify_cap,
+        sbo_spectre_retry_fail_ratio=args.sbo_spectre_retry_fail_ratio,
+        sbo_spectre_retry_min_count=args.sbo_spectre_retry_min_count,
+        sbo_spectre_no_draft_ratio=args.sbo_spectre_no_draft_ratio,
+        sbo_spectre_eagle_feature_policy=args.sbo_spectre_eagle_feature_policy,
         acceptance_profile=args.acceptance_profile,
         quality_only=args.quality_only,
         quality_datasets=args.quality_datasets,
@@ -231,12 +242,12 @@ def run_point(run, dataset, method, concurrency, directory):
         launch.run_client(
             client, engines, timeout=settings.case_timeout, directory=directory
         )
-        if method.execution_mode == "psd_sbo":
+        if method.execution_mode in ("sbo_suffix", "sbo_spectre"):
             capture_diagnostics(engines.url, directory)
 
 
 def capture_diagnostics(url, directory):
-    """PSD-SBO records why it cut where it did; keep that beside the results."""
+    """Keep single-batch scheduling and recovery decisions beside the results."""
     with urlopen(f"{url}/diagnostics", timeout=30) as response:
         payload = json.load(response)
     (directory / "engine_diagnostics.json").write_text(json.dumps(payload, indent=2) + "\n")
@@ -273,6 +284,7 @@ def run_points(run, points, *, resume):
         print(f"[{method.name}] C={concurrency}, output={directory}", flush=True)
         try:
             run_point(run, dataset, method, concurrency, directory)
+            (directory / "FAILED").unlink(missing_ok=True)
         except Exception as error:  # noqa: BLE001 - reported, then the sweep goes on
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "FAILED").write_text(f"{error}\n")

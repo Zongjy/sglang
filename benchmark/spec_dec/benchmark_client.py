@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SPECTRE-style online benchmark client for SGLang.
+"""SBO-spectre-style online benchmark client for SGLang.
 
 Requests arrive according to a Poisson process and are admitted through a
 client-side FIFO concurrency cap. Prompts come from converted ShareGPT JSONL,

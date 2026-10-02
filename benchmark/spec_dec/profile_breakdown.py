@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline decode-phase breakdown profiling: draft vs target (verify) GPU time.
 
-Unlike run_benchmark.py (SPECTRE-style online load), this script measures the
+Unlike run_benchmark.py (SBO-spectre-style online load), this script measures the
 per-decode-iteration breakdown needed for the paper-style figure: for each
 (draft method, batch size) point it
 
