@@ -76,18 +76,14 @@ class Spec(msgspec.Struct):
     speculative_dflash_dcut_mode: A[
         str,
         Arg(
-            help="DFLASH D-Cut verify-token pruning, orthogonal to "
+            help="D-Cut verify-token pruning for DFLASH or rank-zero DeepSpec DFlash "
+            "on DSPARK; orthogonal to "
             "--speculative-dflash-draft-request-ratio. off keeps the full window; "
-            "fixed keeps --speculative-dflash-dcut-ratio of drafted-request "
-            "tokens (anchors included); auto uses the anchor-inclusive "
+            "auto uses measured costs and the anchor-inclusive "
             "expected-output objective.",
-            choices=["off", "fixed", "auto"],
+            choices=["off", "auto"],
         ),
     ] = "off"
-    speculative_dflash_dcut_ratio: A[
-        float,
-        "DFLASH D-Cut retained verify-token fraction of drafted requests, including their anchors, in (0, 1].",
-    ] = 1.0
     speculative_dflash_draft_request_ratio: A[
         float,
         "Draft the first ceil(ratio * batch_size) requests each decode step; "
@@ -96,11 +92,11 @@ class Spec(msgspec.Struct):
     ] = 1.0
     speculative_dflash_dcut_sps_table_path: A[
         Optional[str],
-        "DFLASH D-Cut auto cost table (SPS or additive JSON); profile for this target/drafter/TP/context.",
+        "D-Cut cost table (SPS or additive JSON); profile for this target/drafter/window/TP/context.",
     ] = None
     speculative_dflash_dcut_confidence_head: A[
         Optional[str],
-        "Optional safetensors DSpark confidence head trained on this DFlash drafter; default uses softmax maximum probability.",
+        "Legacy DFLASH only: optional safetensors confidence head trained on this drafter; default and DeepSpec DFlash D-Cut use softmax maximum probability.",
     ] = None
     speculative_domino_candidate_pool_size: A[
         int,

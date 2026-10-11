@@ -91,12 +91,6 @@ def resolve_runtime_config(
     verify window, mask token) from the draft checkpoint config, with
     server_args.speculative_num_draft_tokens taking precedence for gamma."""
     draft_config = parse_dspark_draft_config(draft_hf_config=draft_hf_config)
-    if not draft_config.require_markov():
-        raise ValueError(
-            "DSpark draft requires markov_rank > 0; got "
-            f"markov_rank={draft_config.markov_rank}."
-        )
-
     if speculative_num_draft_tokens is None:
         gamma = int(draft_config.resolve_gamma(default=None) or 0)
         if gamma < 1:
@@ -243,6 +237,34 @@ def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
     markov_rank = int(raw_markov_rank) if raw_markov_rank is not None else 0
     if markov_rank < 0:
         raise ValueError(f"DSpark markov_rank must be >= 0, got {markov_rank}.")
+    confidence_with_markov = dspark_cfg.get(
+        "confidence_head_with_markov",
+        _cfg_get(
+            text_config,
+            "confidence_head_with_markov",
+            _cfg_get(draft_hf_config, "confidence_head_with_markov", markov_rank > 0),
+        ),
+    )
+    if markov_rank == 0 and bool(confidence_with_markov):
+        raise ValueError(
+            "DSpark confidence_head_with_markov requires markov_rank > 0, "
+            "got markov_rank=0."
+        )
+
+    enable_confidence_head = dspark_cfg.get(
+        "enable_confidence_head",
+        _cfg_get(
+            text_config,
+            "enable_confidence_head",
+            _cfg_get(draft_hf_config, "enable_confidence_head", None),
+        ),
+    )
+    if markov_rank == 0 and bool(enable_confidence_head):
+        raise ValueError(
+            "DeepSpec DFlash with markov_rank=0 requires "
+            "enable_confidence_head=False; the shared DSPARK path uses "
+            "draft logits for DFlash cut confidence."
+        )
 
     markov_head_type = (
         prefixed_markov_head_type

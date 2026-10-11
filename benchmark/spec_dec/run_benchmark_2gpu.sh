@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every method family, two GPU layouts, one output root.
+# Seven DeepSpec methods by default, two GPU layouts, one output root.
 #
 # sglang families use target TP 2 on GPUs 0,1.
 # PSD families use a TP 1 target on GPU 0 and a drafter on GPU 1.
@@ -9,23 +9,18 @@
 # family names, replaces the uncommented lists entirely:
 #
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh
-#   bash benchmark/spec_dec/run_benchmark_2gpu.sh sbo_suffix sbo_spectre
-#   bash benchmark/spec_dec/run_benchmark_2gpu.sh --methods sbo_suffix,psd_tbo --dry-run
+#   bash benchmark/spec_dec/run_benchmark_2gpu.sh dflash-tbo-cut dspark-tbo-cut
+#   bash benchmark/spec_dec/run_benchmark_2gpu.sh --methods dflash-tbo-cut,dspark-tbo-cut --dry-run
 SGLANG_METHODS=(
   ar
-  standalone
-  eagle3
   dflash
   dflash-cut
+  dspark
+  dspark-cut
 )
 PSD_METHODS=(
-  tbo-minedraft
-  tbo-minedraft-cut
-  sbo_suffix
-  sbo_spectre
-  sbo_spectre-cut
-  sbo_spectre-standalone
-  sbo_spectre-eagle3
+  dflash-tbo-cut
+  dspark-tbo-cut
 )
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -37,7 +32,7 @@ export PYTHONUNBUFFERED=1
 
 is_family() {
   case "$1" in
-    ar|standalone|eagle3|dflash|dflash-cut|dflash-cut_fixed|dflash-cut_auto|tbo-minedraft|tbo-minedraft-cut|psd_tbo|psd_tbo-cut_fixed|psd_tbo-cut_auto|sbo_suffix|sbo_spectre|sbo_spectre-cut|sbo_spectre-cut_auto|sbo_spectre-standalone|sbo_spectre-eagle3)
+    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tbo-cut|dspark-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
       return 0
       ;;
   esac
@@ -58,7 +53,7 @@ while [[ $# -gt 0 ]]; do
       selected+=("${parts[@]}")
       shift
       ;;
-    --dry-run|--resume|--no-plot|--quality-only|--disable-target-cuda-graph|--disable-draft-cuda-graph)
+    --dry-run|--resume|--no-plot|--disable-target-cuda-graph|--disable-draft-cuda-graph)
       forward+=("$1")
       shift
       ;;
@@ -90,10 +85,10 @@ psd=()
 for method in "${selected[@]}"; do
   [[ -z "$method" ]] && continue
   case "$method" in
-    ar|standalone|eagle3|dflash|dflash-cut|dflash-cut_fixed|dflash-cut_auto)
+    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut)
       sglang+=("$method")
       ;;
-    tbo-minedraft|tbo-minedraft-cut|psd_tbo|psd_tbo-cut_fixed|psd_tbo-cut_auto|sbo_suffix|sbo_spectre|sbo_spectre-cut|sbo_spectre-cut_auto|sbo_spectre-standalone|sbo_spectre-eagle3)
+    dflash-tbo-cut|dspark-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
       psd+=("$method")
       ;;
     *)

@@ -62,6 +62,8 @@ class RequestResult:
     spec_verify_ct: int | None
     spec_num_correct_drafts: int | None
     error: str | None = None
+    # Mean verified positions per decode step, including the anchor.
+    spec_cap_length: float | None = None
 
 
 @dataclass
@@ -93,6 +95,8 @@ class PointSummary:
     peak_active: int
     max_queue: int
     arrivals_at_cap: int
+    # Weighted by verify count, using only requests that report this metric.
+    mean_spec_cap_length: float | None = None
 
 
 class MetricState:
@@ -101,6 +105,7 @@ class MetricState:
         self.completion_tokens = self.prompt_tokens = None
         self.server_accept_length = self.dcut_keep_ratio = None
         self.spec_verify_ct = self.spec_num_correct_drafts = None
+        self.spec_cap_length = None
         self.finish_reason = None
         self.finished = False
 
@@ -128,6 +133,9 @@ class MetricState:
             self.server_accept_length = float(meta["spec_accept_length"])
         if meta.get("spec_dcut_keep_ratio") is not None:
             self.dcut_keep_ratio = float(meta["spec_dcut_keep_ratio"])
+        if meta.get("spec_cap_length") is not None:
+            # Server metadata is a cumulative mean; retain the latest value.
+            self.spec_cap_length = float(meta["spec_cap_length"])
         if meta.get("finish_reason") is not None:
             self.finish_reason = meta["finish_reason"]
             self.finished = True
@@ -244,7 +252,7 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     close = time.perf_counter() - started
     error = error or metrics.error(config.max_tokens, config.ignore_eos)
     completion_offset = dispatch + metrics.last_token_s if error is None and metrics.last_token_s is not None else None
-    return RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error)
+    return RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error, spec_cap_length=metrics.spec_cap_length)
 
 
 async def run_point(config, point, prompts):
@@ -299,7 +307,13 @@ async def run_point(config, point, prompts):
     dcut = [item for item in spec if item.dcut_keep_ratio is not None]
     verify = sum(item.spec_verify_ct or 0 for item in spec)
     correct = sum(item.spec_num_correct_drafts or 0 for item in spec)
-    summary = PointSummary(config.label, point.max_concurrency, point.request_rate_rps, point.num_requests, len(good), duration, total_tokens / duration if duration else 0, len(good) / duration if duration else 0, percentile(ttft, .5), percentile(ttft, .99), sum(tpot) / len(tpot) if tpot else None, percentile(tpot, .5), percentile(tpot, .9), percentile(tpot, .99), (correct + verify) / verify if verify else None, sum(accepts) / len(accepts) if accepts else None, percentile(accepts, .5), percentile(accepts, .9), percentile(accepts, .99), sum(item.dcut_keep_ratio for item in dcut) / len(dcut) if dcut else None, sum((item.dcut_keep_ratio or 0) * (item.spec_verify_ct or 0) for item in dcut) / sum(item.spec_verify_ct or 0 for item in dcut) if dcut and sum(item.spec_verify_ct or 0 for item in dcut) else None, len(spec), verify, correct, peak_active, max_queue, arrivals_at_cap)
+    cap_metrics = [item for item in good if item.spec_cap_length is not None and item.spec_verify_ct]
+    cap_verify_ct = sum(item.spec_verify_ct for item in cap_metrics)
+    mean_spec_cap_length = (
+        sum(item.spec_cap_length * item.spec_verify_ct for item in cap_metrics) / cap_verify_ct
+        if cap_verify_ct else None
+    )
+    summary = PointSummary(config.label, point.max_concurrency, point.request_rate_rps, point.num_requests, len(good), duration, total_tokens / duration if duration else 0, len(good) / duration if duration else 0, percentile(ttft, .5), percentile(ttft, .99), sum(tpot) / len(tpot) if tpot else None, percentile(tpot, .5), percentile(tpot, .9), percentile(tpot, .99), (correct + verify) / verify if verify else None, sum(accepts) / len(accepts) if accepts else None, percentile(accepts, .5), percentile(accepts, .9), percentile(accepts, .99), sum(item.dcut_keep_ratio for item in dcut) / len(dcut) if dcut else None, sum((item.dcut_keep_ratio or 0) * (item.spec_verify_ct or 0) for item in dcut) / sum(item.spec_verify_ct or 0 for item in dcut) if dcut and sum(item.spec_verify_ct or 0 for item in dcut) else None, len(spec), verify, correct, peak_active, max_queue, arrivals_at_cap, mean_spec_cap_length=mean_spec_cap_length)
     return results, summary
 
 

@@ -76,18 +76,33 @@ def enlarge_prefill_plan_workspace(backend, batch_size):
 
 def execution_config(args):
     return dict(
-        executor="legacy" if os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") == "1" else "gpu_commit",
-        target_verify="eager"
-        if getattr(args, "disable_target_cuda_graph", False)
-        else "cuda_graph",
-        draft="eager"
-        if getattr(args, "disable_draft_cuda_graph", False)
-        else "cuda_graph",
+        executor=(
+            "legacy"
+            if os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") == "1"
+            else "gpu_commit"
+        ),
+        target_verify=(
+            "eager"
+            if getattr(args, "disable_target_cuda_graph", False)
+            else "cuda_graph"
+        ),
+        draft=(
+            "eager"
+            if getattr(args, "disable_draft_cuda_graph", False)
+            else "cuda_graph"
+        ),
         draft_attention=(
-            "causal_ar" if getattr(args, "draft_algorithm", "dflash") != "dflash" else
-            "causal_anchors_bidirectional_masks"
-            if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre"
-            else "native_dflash"
+            "native_dspark"
+            if getattr(args, "draft_algorithm", "dflash") == "dspark"
+            else (
+                "causal_ar"
+                if getattr(args, "draft_algorithm", "dflash") != "dflash"
+                else (
+                    "causal_anchors_bidirectional_masks"
+                    if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre"
+                    else "native_dflash"
+                )
+            )
         ),
         prefill="eager",
     )

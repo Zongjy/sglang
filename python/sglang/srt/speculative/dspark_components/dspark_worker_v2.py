@@ -717,6 +717,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 anchor_tokens=draft_block_ids[:, 0],
                 draft_tokens=draft_tokens,
                 confidence_tap=proposal.confidence_tap,
+                base_logits=draft_block.corrected_logits,
             )
 
         verify_token_budget = self._verify_planner.resolve_verify_token_budget(
@@ -826,7 +827,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
         if on_publish is not None:
-            if confidence is not None:
+            if confidence is not None and not self._verify_planner.uses_dflash_dcut:
                 on_publish(accept.new_seq_lens, confidence=confidence)
             else:
                 on_publish(accept.new_seq_lens)
@@ -886,6 +887,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_accept_lens=accept.commit_lens + accept.cap_trim_lens,
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
+            ),
+            dcut_verify_lens=(
+                layout.verify_lens
+                if self._verify_planner.uses_dflash_dcut and layout is not None
+                else None
             ),
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,

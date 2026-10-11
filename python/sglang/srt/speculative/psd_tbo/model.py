@@ -1,4 +1,4 @@
-"""Native SGLang model executors for two-microbatch parallel DFlash.
+"""Native SGLang model executors for two-microbatch parallel block drafting.
 
 Only the target process loads the target transformer. The drafter loads its
 own transformer plus the target embedding/head weights, with independent KV
@@ -33,7 +33,7 @@ def draft_algorithm(owner):
 
 def draft_tensors(features, bonus, tokens, algorithm):
     tensors = {"features": features, "bonus": bonus}
-    if algorithm != "dflash":
+    if algorithm not in ("dflash", "dspark"):
         tensors["tokens"] = tokens
         if algorithm == "standalone":
             tensors["features"] = features.new_empty((tokens.shape[0], 0))
@@ -59,6 +59,30 @@ def load_checkpoint_tensor(path, key):
     raise ValueError(f"checkpoint does not contain {key}")
 
 
+def remote_spec_kwargs(args, *, draft):
+    """Keep target feature capture and draft query sizing on one native family."""
+    algorithm = getattr(args, "draft_algorithm", "dflash")
+    ar_draft = algorithm not in ("dflash", "dspark")
+    deep_spec = algorithm == "dspark"
+    return dict(
+        speculative_algorithm=(
+            (algorithm.upper() if draft else None)
+            if ar_draft
+            else ("DSPARK" if deep_spec else "DFLASH")
+        ),
+        speculative_draft_model_path=(
+            str(resolve_checkpoint(args.draft_model)) if draft or not ar_draft else None
+        ),
+        speculative_num_steps=args.block_size - 1 if ar_draft and draft else None,
+        speculative_num_draft_tokens=(
+            args.block_size if deep_spec or (ar_draft and draft) else None
+        ),
+        speculative_eagle_topk=1 if ar_draft and draft else None,
+        speculative_dflash_block_size=None if deep_spec else args.block_size,
+        speculative_dspark_block_size=args.block_size - 1 if deep_spec else None,
+    )
+
+
 class NativeExecutor:
     def __init__(self, args, *, draft, rank=0):
         from sglang.srt.distributed.parallel_state_wrapper import ParallelState
@@ -74,7 +98,7 @@ class NativeExecutor:
         )
         self.last_graph = False
         self.last_graph_tokens = 0
-        # Remote PSD always uses compact causal verification, including fixed cuts.
+        # Remote PSD uses compact causal verification with pruning off or auto.
         os.environ["SGLANG_RAGGED_VERIFY_MODE"] = "compact"
         self.window = args.block_size
         self.device = torch.device("cuda", rank)
@@ -84,20 +108,13 @@ class NativeExecutor:
         )
         self.capacity = args.context_capacity
         draft_algorithm = getattr(args, "draft_algorithm", "dflash")
-        ar_draft = draft_algorithm != "dflash"
+        ar_draft = draft_algorithm not in ("dflash", "dspark")
         optimized = os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
         self.capture_target_features = not (optimized and draft_algorithm == "standalone")
         tp = 1 if draft else args.target_tp
         server = ServerArgs(
             model_path=str(resolve_checkpoint(args.model)),
-            speculative_algorithm=(draft_algorithm.upper() if draft else None)
-            if ar_draft else "DFLASH",
-            speculative_draft_model_path=str(resolve_checkpoint(args.draft_model))
-            if draft or not ar_draft else None,
-            speculative_num_steps=self.window - 1 if ar_draft and draft else None,
-            speculative_num_draft_tokens=self.window if ar_draft and draft else None,
-            speculative_eagle_topk=1 if ar_draft and draft else None,
-            speculative_dflash_block_size=self.window,
+            **remote_spec_kwargs(args, draft=draft),
             tp_size=tp,
             dtype="bfloat16",
             context_length=self.capacity,
@@ -341,7 +358,11 @@ class NativeExecutor:
             else DFlashVerifyInput(
                 draft_token=tokens,
                 positions=positions,
-                draft_token_num=self.window,
+                draft_token_num=(
+                    getattr(self, "query_token_num", self.window)
+                    if draft
+                    else self.window
+                ),
                 ragged_verify_layout=layout,
                 capture_hidden_mode=capture,
             )
@@ -356,7 +377,11 @@ class NativeExecutor:
             out_cache_loc=locations,
             seq_lens_sum=sum(host_seq),
             positions=positions,
-            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            spec_algorithm=(
+                SpeculativeAlgorithm.DSPARK
+                if draft_algorithm(self) == "dspark"
+                else SpeculativeAlgorithm.DFLASH
+            ),
             spec_info=spec,
             capture_hidden_mode=capture,
             input_embeds=embeds,
@@ -494,6 +519,9 @@ class RemoteDraftExecutor(NativeExecutor):
                 bonus,
                 message["phase"],
             )
+        return self.propose(ids, prefix, bonus)
+
+    def propose(self, ids, prefix, bonus):
         tokens = torch.full(
             (len(ids), self.window), self.mask, dtype=torch.int64, device=self.device
         )
@@ -515,6 +543,197 @@ class RemoteDraftExecutor(NativeExecutor):
             proposed, scores = self.draft_head.compute(out.hidden_states)
         tokens[:, 1:] = proposed
         return dict(confidence=scores.cpu().tolist()), {"candidates": tokens}
+
+
+class RemoteLMHead(torch.nn.Module):
+    """An unsharded target head with the native DSpark projection interface."""
+
+    def __init__(self, weight):
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.org_vocab_size = int(weight.shape[0])
+        self.quant_method = None
+
+
+class DeepSpecDraftHead:
+    """Use the native proposal and conditional-confidence computation in PSD.
+
+    The query rows follow the checkpoint's sample_from_anchor convention;
+    candidates always contain the separate anchor followed by gamma drafts.
+    """
+
+    def __init__(self, model, window, max_batch, device, tp_sync):
+        from sglang.srt.speculative.dflash_dcut import MaxProbConfidence
+        from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+            DsparkDraftSampler,
+        )
+
+        self.model, self.gamma = model, int(window) - 1
+        if self.gamma != int(model.gamma):
+            raise ValueError("PSD verify window must equal checkpoint block_size + 1")
+        self.query_token_num = self.gamma if model.sample_from_anchor else window
+        self.confidence_source = (
+            "logits_max_probability"
+            if model.is_independent_draft
+            else "learned_confidence_head"
+        )
+        if not model.is_independent_draft and model.confidence_head is None:
+            raise ValueError("PSD DSpark auto requires its learned confidence head")
+        self.logits_confidence = MaxProbConfidence()
+        self.sampler = DsparkDraftSampler(
+            model=model,
+            gamma=self.gamma,
+            max_bs=max_batch,
+            device=device,
+            tp_sync=tp_sync,
+            confidence_fn=self.compute_confidence,
+            folded_sampling=False,
+        )
+        self.proposed = self.sampler.out.view(max_batch, self.gamma)
+        self.confidence = self.sampler.confidence_out
+
+    def compute_confidence(
+        self,
+        *,
+        draft_hidden,
+        anchor_tokens,
+        draft_tokens,
+        confidence_tap=None,
+        base_logits=None,
+    ):
+        del confidence_tap
+        if self.model.is_independent_draft:
+            if base_logits is None:
+                raise ValueError("DeepSpec DFlash confidence requires draft logits")
+            logits = base_logits.reshape(-1, base_logits.shape[-1])
+            return self.logits_confidence.finalize(
+                self.logits_confidence.local(None, logits), logits.shape[0]
+            ).view(-1, self.gamma)
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            compute_confidence,
+        )
+
+        return compute_confidence(
+            draft_hidden=draft_hidden,
+            anchor_tokens=anchor_tokens,
+            draft_tokens=draft_tokens,
+            confidence_head=self.model.confidence_head,
+            markov_head=self.model.markov_head,
+            gamma=self.gamma,
+        )
+
+    def compute(self, hidden, input_ids):
+        self.sampler(hidden, input_ids)
+        batch = input_ids.numel() // self.query_token_num
+        return self.proposed[:batch], self.confidence[:batch]
+
+    def capture_hook(self, runner, out, forward_batch, num_tokens):
+        del runner, num_tokens
+        self.compute(out.hidden_states, forward_batch.input_ids)
+
+
+class RemoteDSparkDraftExecutor(RemoteDraftExecutor):
+    """Remote DeepSpec DFlash or DSpark, with the same proposal as native SD."""
+
+    def __init__(self, args):
+        # Skip the legacy DFlash initialization: its anchor row is input-only.
+        NativeExecutor.__init__(self, args, draft=True)
+        from sglang.srt.distributed.parallel_state import get_tp_group
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            parse_dspark_draft_config,
+            resolve_runtime_config,
+        )
+        from sglang.srt.speculative.spec_tp_sync import SpecTpSync
+        from .cuda_graph import ContextKVGraphs
+
+        self.model = self.runner.model
+        cfg = parse_dspark_draft_config(
+            draft_hf_config=self.runner.model_config.hf_config
+        )
+        if cfg.resolve_gamma() != self.window - 1:
+            raise ValueError("PSD verify window must equal checkpoint block_size + 1")
+        self.embedding = load_checkpoint_tensor(args.model, "model.embed_tokens.weight")
+        self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
+        runtime = resolve_runtime_config(
+            draft_hf_config=self.runner.model_config.hf_config,
+            speculative_num_draft_tokens=self.window,
+            target_vocab_size=int(self.embedding.shape[0]),
+        )
+        self.mask = runtime.mask_token_id
+        self.query_token_num = (
+            runtime.gamma if self.model.sample_from_anchor else self.window
+        )
+        self.model.set_block_size(self.query_token_num)
+        self.model.attach_shared_modules(
+            embed_tokens=torch.nn.Embedding.from_pretrained(
+                self.embedding, freeze=True
+            ),
+            lm_head=RemoteLMHead(self.head),
+        )
+        self.draft_head = DeepSpecDraftHead(
+            self.model,
+            self.window,
+            args.microbatch,
+            self.device,
+            SpecTpSync(get_tp_group()),
+        )
+        self.sbo_spectre_draft = None
+        if self.graph_enabled:
+            self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
+        self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
+        self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+        print(
+            json.dumps(
+                dict(
+                    remote_draft="deepspec",
+                    draft_model=args.draft_model,
+                    markov_rank=cfg.markov_rank,
+                    gamma=runtime.gamma,
+                    query_token_num=self.query_token_num,
+                    verify_window=self.window,
+                    confidence_source=self.draft_head.confidence_source,
+                )
+            ),
+            flush=True,
+        )
+
+    def materialize_context(self, features, positions, locations):
+        self.model.write_target_hidden_kv(
+            target_hidden=features,
+            pool=self.runner.token_to_kv_pool,
+            positions=positions,
+            cache_loc=locations,
+        )
+
+    def propose(self, ids, prefix, bonus):
+        query = torch.full(
+            (len(ids), self.query_token_num),
+            self.mask,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        query[:, 0] = bonus
+        out = self.forward(
+            ids=ids,
+            starts=list(prefix),
+            counts=[self.query_token_num] * len(ids),
+            tokens=query.flatten(),
+            draft=True,
+        )
+        if self.last_graph:
+            proposed, scores = (
+                self.draft_head.proposed[: len(ids)],
+                self.draft_head.confidence[: len(ids)],
+            )
+        else:
+            proposed, scores = self.draft_head.compute(
+                out.hidden_states, query.flatten()
+            )
+        candidates = torch.cat((bonus[:, None], proposed), dim=1)
+        return dict(
+            confidence=scores.cpu().tolist(),
+            confidence_source=self.draft_head.confidence_source,
+        ), {"candidates": candidates}
 
 
 class TargetExecutor(NativeExecutor):
@@ -606,7 +825,7 @@ class TargetExecutor(NativeExecutor):
         out = self.forward(
             ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens
         )
-        ar_draft = draft_algorithm(self) != "dflash"
+        ar_draft = draft_algorithm(self) not in ("dflash", "dspark")
         commits, generated, bonus, features, inputs = self.verify_workspace.finish(
             candidates, out.next_token_logits.argmax(-1), lane["bonus"],
             out.hidden_states, keep, return_input_tokens=ar_draft,

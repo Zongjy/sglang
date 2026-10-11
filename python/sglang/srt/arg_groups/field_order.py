@@ -272,7 +272,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_num_draft_tokens",
     "speculative_dflash_block_size",
     "speculative_dflash_dcut_mode",
-    "speculative_dflash_dcut_ratio",
     "speculative_dflash_draft_request_ratio",
     "speculative_dflash_dcut_sps_table_path",
     "speculative_dflash_dcut_confidence_head",

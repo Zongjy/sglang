@@ -1,6 +1,6 @@
 """Run every (dataset, method, concurrency) point and collect them into one CSV.
 
-    python run_benchmark.py --methods dflash-cut_fixed,tbo-minedraft --datasets math500 --concurrency 4,8
+    python run_benchmark.py --methods dflash,dspark --datasets math500 --concurrency 4,8
 
 The work is split three ways: `sweep` says what to measure, `launch` runs one
 point, and this file walks the points, records failures and summarizes them.
@@ -35,10 +35,6 @@ class Run(msgspec.Struct, frozen=True, kw_only=True):
     datasets: dict[str, Path]
 
 
-def float_tuple(text):
-    return tuple(float(value) for value in text.split(",") if value)
-
-
 def int_tuple(text):
     return tuple(int(value) for value in text.split(",") if value)
 
@@ -53,7 +49,7 @@ def parse_args(argv=None):
     what = parser.add_argument_group("what to measure")
     what.add_argument(
         "--methods",
-        default="ar,standalone,eagle3,dflash,dflash-cut_fixed,dflash-cut",
+        default="ar,standalone,eagle3,dflash,dflash-cut",
     )
     what.add_argument("--datasets", default="sharegpt,math500")
     what.add_argument(
@@ -61,23 +57,50 @@ def parse_args(argv=None):
         type=lambda text: [int(value) for value in text.split(",")],
         default="4,8,16,32,64,128",
     )
-    what.add_argument("--ratios", type=float_tuple, default=(1.0, 0.75, 0.5, 0.25))
-    what.add_argument("--draft-request-ratios", type=float_tuple, default=(1.0,))
-    what.add_argument(
-        "--cost-table", type=Path, default=BENCH / "results/dcut_cost_tp2_ctx2048.json"
-    )
-    what.add_argument("--confidence-head", type=Path)
     what.add_argument("--standalone-draft-tokens", type=int, default=4)
     what.add_argument("--eagle3-draft-tokens", type=int, default=4)
     what.add_argument("--standalone-model", default="Qwen/Qwen3-0.6B")
     what.add_argument("--eagle3-model", default="AngelSlim/Qwen3-8B_eagle3")
-    what.add_argument("--dflash-draft-tokens", type=int, default=16)
     what.add_argument(
-        "--dflash-model", default=os.getenv("DFLASH_DRAFT_MODEL", "z-lab/Qwen3-8B-DFlash-b16")
+        "--dflash-model",
+        default=os.getenv("DFLASH_DRAFT_MODEL", "deepseek-ai/dflash_qwen3_8b_block7"),
+    )
+    what.add_argument(
+        "--dflash-draft-tokens",
+        type=int,
+        default=8,
+        help="DFlash verify window including the anchor (block7 checkpoint: 8)",
+    )
+    what.add_argument(
+        "--dflash-sps-table",
+        type=Path,
+        help="Profiled target/DFlash SPS table; required for dflash-cut",
+    )
+    what.add_argument(
+        "--dspark-model",
+        default=os.getenv("DSPARK_DRAFT_MODEL", "deepseek-ai/dspark_qwen3_8b_block7"),
+    )
+    what.add_argument(
+        "--dspark-draft-tokens",
+        type=int,
+        default=8,
+        help="DSpark verify window including the anchor (block7 checkpoint: 8)",
+    )
+    what.add_argument(
+        "--dspark-sps-table",
+        type=Path,
+        help="Profiled DSpark SPS cost table; required for dspark-cut",
+    )
+    what.add_argument(
+        "--dspark-confidence-sts",
+        type=Path,
+        help="Optional DSpark confidence calibration table",
     )
 
     where = parser.add_argument_group("where the engines run")
-    where.add_argument("--target-model", "--model", default=os.getenv("TARGET_MODEL", "Qwen/Qwen3-8B"))
+    where.add_argument(
+        "--target-model", "--model", default=os.getenv("TARGET_MODEL", "Qwen/Qwen3-8B")
+    )
     where.add_argument("--gpus", default=os.getenv("GPUS", "0,1"))
     where.add_argument("--draft-gpus", default=os.getenv("DRAFT_GPUS"))
     where.add_argument("--draft-host", default=os.getenv("DRAFT_HOST", "local"))
@@ -90,39 +113,41 @@ def parse_args(argv=None):
     where.add_argument("--draft-local-port", type=int)
 
     limits = parser.add_argument_group("limits")
-    limits.add_argument("--max-tokens", type=int, default=int(os.getenv("MAX_TOKENS", "1024")))
     limits.add_argument(
-        "--prompt-max-tokens", type=int, default=int(os.getenv("PROMPT_MAX_TOKENS", "2048"))
+        "--max-tokens", type=int, default=int(os.getenv("MAX_TOKENS", "1024"))
+    )
+    limits.add_argument(
+        "--prompt-max-tokens",
+        type=int,
+        default=int(os.getenv("PROMPT_MAX_TOKENS", "2048")),
     )
     limits.add_argument("--mem-fraction-static", type=float)
     limits.add_argument("--startup-timeout", type=int, default=600)
     limits.add_argument("--case-timeout", type=int, default=3600)
     limits.add_argument("--request-timeout-s", type=float, default=1800)
     limits.add_argument("--cooldown-s", type=float, default=10)
-    limits.add_argument("--auto-profile-contexts", type=int_tuple, default=(128, 512, 2048))
+    limits.add_argument(
+        "--auto-profile-contexts", type=int_tuple, default=(128, 512, 2048)
+    )
     limits.add_argument("--auto-profile-samples", type=int, default=3)
     limits.add_argument("--auto-overlap-margin", type=float, default=1.0)
-    limits.add_argument("--sbo-suffix-verify-cap", type=int, default=0)
     limits.add_argument("--sbo-spectre-retry-fail-ratio", default="auto")
     limits.add_argument("--sbo-spectre-retry-min-count", type=int, default=4)
-    limits.add_argument("--sbo-spectre-no-draft-ratio", type=float, default=1.0)
-    limits.add_argument("--sbo-spectre-eagle-feature-policy", choices=["rollback", "confirmed"], default="rollback")
-    limits.add_argument("--acceptance-profile", type=Path)
+    limits.add_argument(
+        "--sbo-spectre-eagle-feature-policy",
+        choices=["rollback", "confirmed"],
+        default="rollback",
+    )
     limits.add_argument("--disable-target-cuda-graph", action="store_true")
     limits.add_argument("--disable-draft-cuda-graph", action="store_true")
-
-    quality = parser.add_argument_group("quality probe")
-    quality.add_argument("--quality-only", action="store_true")
-    quality.add_argument("--quality-datasets")
-    quality.add_argument("--quality-prompts", type=int, default=16)
-    quality.add_argument("--quality-steps", type=int, default=8)
-    quality.add_argument("--quality-cut", type=int, default=3)
 
     control = parser.add_argument_group("run control")
     control.add_argument("--dataset-dir", type=Path, default=BENCH / "dataset")
     control.add_argument("--output-root", type=Path, default=os.getenv("OUTPUT_ROOT"))
     control.add_argument("--hf-hub-offline", default=os.getenv("HF_HUB_OFFLINE", "1"))
-    control.add_argument("--resume", action="store_true", help="skip points already measured")
+    control.add_argument(
+        "--resume", action="store_true", help="skip points already measured"
+    )
     control.add_argument("--no-plot", action="store_true")
     control.add_argument("--dry-run", action="store_true")
 
@@ -134,16 +159,17 @@ def parse_args(argv=None):
 
 def method_options(args):
     return sweep.MethodOptions(
-        ratios=args.ratios,
-        draft_request_ratios=args.draft_request_ratios,
         standalone_draft_tokens=args.standalone_draft_tokens,
         eagle3_draft_tokens=args.eagle3_draft_tokens,
         standalone_model=args.standalone_model,
         eagle3_model=args.eagle3_model,
         dflash_draft_tokens=args.dflash_draft_tokens,
         dflash_model=args.dflash_model,
-        cost_table=args.cost_table,
-        confidence_head=args.confidence_head,
+        dflash_sps_table=args.dflash_sps_table,
+        dspark_draft_tokens=args.dspark_draft_tokens,
+        dspark_model=args.dspark_model,
+        dspark_sps_table=args.dspark_sps_table,
+        dspark_confidence_sts=args.dspark_confidence_sts,
     )
 
 
@@ -168,17 +194,9 @@ def launcher_for(args, options):
         auto_profile_contexts=args.auto_profile_contexts,
         auto_profile_samples=args.auto_profile_samples,
         auto_overlap_margin=args.auto_overlap_margin,
-        sbo_suffix_verify_cap=args.sbo_suffix_verify_cap,
         sbo_spectre_retry_fail_ratio=args.sbo_spectre_retry_fail_ratio,
         sbo_spectre_retry_min_count=args.sbo_spectre_retry_min_count,
-        sbo_spectre_no_draft_ratio=args.sbo_spectre_no_draft_ratio,
         sbo_spectre_eagle_feature_policy=args.sbo_spectre_eagle_feature_policy,
-        acceptance_profile=args.acceptance_profile,
-        quality_only=args.quality_only,
-        quality_datasets=args.quality_datasets,
-        quality_prompts=args.quality_prompts,
-        quality_steps=args.quality_steps,
-        quality_cut=args.quality_cut,
         draft_host=args.draft_host,
         draft_repo=args.draft_repo,
         draft_python=args.draft_python,
@@ -204,7 +222,9 @@ def build_run(args):
 def prepare_dataset(args, root, name, needed, *, dry_run):
     """Point the client at a file holding at least `needed` prompts."""
     if name not in sweep.DATASETS:
-        raise SystemExit(f"unknown dataset {name!r}; known: {', '.join(sweep.DATASETS)}")
+        raise SystemExit(
+            f"unknown dataset {name!r}; known: {', '.join(sweep.DATASETS)}"
+        )
     source = args.dataset_dir / sweep.DATASETS[name]
     if not source.is_file():
         raise SystemExit(f"missing dataset file: {source}")
@@ -224,11 +244,6 @@ def run_point(run, dataset, method, concurrency, directory):
     with launch.start(
         method, settings, concurrency=concurrency, directory=directory
     ) as engines:
-        if settings.quality_only:
-            # The target probes itself while starting and writes where it was told.
-            if not (directory / "quality_profile.json").is_file():
-                raise RuntimeError("quality probe did not write its result")
-            return
         client = launch.client_command(
             method,
             settings,
@@ -242,15 +257,28 @@ def run_point(run, dataset, method, concurrency, directory):
         launch.run_client(
             client, engines, timeout=settings.case_timeout, directory=directory
         )
-        if method.execution_mode in ("sbo_suffix", "sbo_spectre"):
+        if method.execution_mode in ("psd_tbo", "sbo_spectre"):
             capture_diagnostics(engines.url, directory)
+        if method.engine == "sglang" and method.draft_algorithm in ("dflash", "dspark"):
+            capture_dspark_info(engines.url, directory)
 
 
 def capture_diagnostics(url, directory):
     """Keep single-batch scheduling and recovery decisions beside the results."""
     with urlopen(f"{url}/diagnostics", timeout=30) as response:
         payload = json.load(response)
-    (directory / "engine_diagnostics.json").write_text(json.dumps(payload, indent=2) + "\n")
+    (directory / "engine_diagnostics.json").write_text(
+        json.dumps(payload, indent=2) + "\n"
+    )
+
+
+def capture_dspark_info(url, directory):
+    """Preserve runtime counters and optional DSpark core records before shutdown."""
+    with urlopen(f"{url}/server_info", timeout=30) as response:
+        payload = json.load(response)
+    (directory / "dspark_server_info.json").write_text(
+        json.dumps(payload, indent=2) + "\n"
+    )
 
 
 def print_plan(run, points):
@@ -338,7 +366,10 @@ def plot(csv_path):
 
 def main(argv=None):
     args = parse_args(argv)
-    methods = sweep.methods(args.methods, method_options(args))
+    try:
+        methods = sweep.methods(args.methods, method_options(args))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     points = list(sweep.points(methods, args.datasets, args.concurrency))
     run = build_run(args)
 

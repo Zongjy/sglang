@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from .calibration import calibrate
 from .cuda_graph import execution_config
-from .dcut import CostModel, choose_prefix_lengths
+from .dcut import CostModel
 from .model import TargetExecutor
 
 
@@ -21,7 +21,8 @@ def apply_controls(scheduler, messages):
             scheduler.waiting.append(message)
         elif kind == "cancel":
             if any(
-                request["rid"] == message["rid"] for request in scheduler.members.values()
+                request["rid"] == message["rid"]
+                for request in scheduler.members.values()
             ) or any(request["rid"] == message["rid"] for request in scheduler.waiting):
                 scheduler.cancelled.add(message["rid"])
         elif kind == "stop":
@@ -70,7 +71,11 @@ def select_batch(batch, indices):
     packet = batch["packet"]
     chunks = torch.split(batch["tensors"]["features"], packet["counts"])
     bonus = batch["bonus"][indices].contiguous()
-    token_chunks = torch.split(batch["tensors"]["tokens"], packet["counts"]) if "tokens" in batch["tensors"] else None
+    token_chunks = (
+        torch.split(batch["tensors"]["tokens"], packet["counts"])
+        if "tokens" in batch["tensors"]
+        else None
+    )
     return dict(
         ids=[batch["ids"][i] for i in indices],
         prefix=[batch["prefix"][i] for i in indices],
@@ -85,7 +90,11 @@ def select_batch(batch, indices):
         tensors={
             "features": torch.cat([chunks[i] for i in indices]).contiguous(),
             "bonus": bonus,
-            **({"tokens": torch.cat([token_chunks[i] for i in indices]).contiguous()} if token_chunks is not None else {}),
+            **(
+                {"tokens": torch.cat([token_chunks[i] for i in indices]).contiguous()}
+                if token_chunks is not None
+                else {}
+            ),
         },
     )
 
@@ -111,7 +120,15 @@ def merge_batches(left, right):
                     [left["tensors"]["features"], right["tensors"]["features"]]
                 ),
                 "bonus": bonus,
-                **({"tokens": torch.cat([left["tensors"]["tokens"], right["tensors"]["tokens"]])} if "tokens" in left["tensors"] else {}),
+                **(
+                    {
+                        "tokens": torch.cat(
+                            [left["tensors"]["tokens"], right["tensors"]["tokens"]]
+                        )
+                    }
+                    if "tokens" in left["tensors"]
+                    else {}
+                ),
             },
         )
     return result
@@ -119,6 +136,8 @@ def merge_batches(left, right):
 
 class TwoMicroBatchScheduler:
     def __init__(self, executor, client, args, rank, events, profile=None):
+        if getattr(args, "dcut", "off") not in ("off", "auto"):
+            raise ValueError("D-Cut mode must be off or auto")
         self.executor, self.client, self.args, self.rank, self.events = (
             executor,
             client,
@@ -131,6 +150,14 @@ class TwoMicroBatchScheduler:
         split = (executor.request_count + 1) // 2
         self.free = [list(range(split)), list(range(split, executor.request_count))]
         self.members = {}
+        allocator = getattr(executor.runner, "token_to_kv_pool_allocator", None)
+        self.kv_token_capacity = (
+            int(allocator.available_size()) if allocator is not None else None
+        )
+        self.kv_reservations = {}
+        self.kv_reserved_tokens = 0
+        self.peak_kv_reserved_tokens = 0
+        self.peak_active_requests = 0
         self.waiting = deque()
         self.cancelled = set()
         self.pending_lane = None
@@ -144,12 +171,39 @@ class TwoMicroBatchScheduler:
         self.pending_choices = []
         self.release_slots = []
         self.stopping = False
-        self.stats = dict(steps=0, verify_wall_ms=0.0, draft_rpc_ms=0.0,
-                          actual_commits=0, verify_positions=0, verify_graph_tokens=0)
+        self.confidence_source = None
+        self.stats = dict(
+            steps=0,
+            verify_wall_ms=0.0,
+            draft_rpc_ms=0.0,
+            actual_commits=0,
+            verify_positions=0,
+            verify_graph_tokens=0,
+            keep_histogram={},
+            cut_steps=0,
+            trimmed_verify_positions=0,
+            eligible_verify_positions=0,
+        )
 
     def metrics(self):
         return dict(
-            self.stats, execution_mode="psd_tbo", execution=execution_config(self.args),
+            self.stats,
+            execution_mode="psd_tbo",
+            execution=execution_config(self.args),
+            model=getattr(self.args, "model", None),
+            draft_model=getattr(self.args, "draft_model", None),
+            block_size=self.args.block_size,
+            dcut=getattr(self.args, "dcut", "off"),
+            target_tp=getattr(self.args, "target_tp", None),
+            draft_tp=1,
+            confidence_source=self.confidence_source,
+            cost_profile=self.cost.profile if self.cost is not None else None,
+            keep_histogram=dict(self.stats["keep_histogram"]),
+            kv_token_capacity=self.kv_token_capacity,
+            kv_reserved_tokens=self.kv_reserved_tokens,
+            peak_kv_reserved_tokens=self.peak_kv_reserved_tokens,
+            active_requests=len(self.members),
+            peak_active_requests=self.peak_active_requests,
             verify_graph_grid=getattr(self.executor, "verify_graph_grid", lambda: [])(),
             verify_timer="host forward and commit submission; packet completion uses CUDA producer events",
         )
@@ -196,7 +250,9 @@ class TwoMicroBatchScheduler:
             candidates = tokens.to(device=self.executor.device, dtype=torch.int64)
             candidates.record_stream(torch.cuda.current_stream(self.executor.device))
         else:
-            candidates = torch.tensor(tokens, device=self.executor.device, dtype=torch.int64)
+            candidates = torch.tensor(
+                tokens, device=self.executor.device, dtype=torch.int64
+            )
         self.ready[lane] = response, candidates
         self.pending_lane = None
         self.future = None
@@ -206,6 +262,26 @@ class TwoMicroBatchScheduler:
         size = len(batch["ids"])
         return size, sum(batch["prefix"]) / size, sum(batch["packet"]["counts"]) / size
 
+    def kv_reservation(self, request):
+        # Reserve each request's possible lifetime KV, including the verify
+        # suffix and NativeExecutor.ensure_capacity's 64-token growth. This
+        # host budget does not allocate any device KV before it is needed.
+        tokens = len(request["tokens"]) + request["limit"] + self.args.block_size
+        return ((tokens + 63) // 64) * 64
+
+    def can_admit_next(self):
+        if not self.waiting:
+            return False
+        reservation = self.kv_reservation(self.waiting[0])
+        if self.kv_token_capacity is None:
+            return True
+        if reservation > self.kv_token_capacity:
+            raise ValueError(
+                f"request requires {reservation} KV tokens but target capacity "
+                f"is {self.kv_token_capacity} tokens"
+            )
+        return self.kv_reserved_tokens + reservation <= self.kv_token_capacity
+
     def dispatch(self):
         if self.pending_lane is not None:
             return False
@@ -214,7 +290,7 @@ class TwoMicroBatchScheduler:
             if batch is None or self.ready[lane] is not None:
                 continue
             # Admit waiting requests before freezing this lane for its RPC.
-            if self.waiting and self.free[lane]:
+            if self.free[lane] and self.can_admit_next():
                 continue
             packet = dict(batch["packet"], release_slots=self.release_slots)
             if self.rank == 0:
@@ -241,6 +317,7 @@ class TwoMicroBatchScheduler:
                 self.cancelled.discard(request["rid"])
                 self.executor.release([slot])
                 self.release_slots.append(slot)
+                self.kv_reserved_tokens -= self.kv_reservations.pop(slot, 0)
                 del self.members[slot]
                 self.free[lane].append(slot)
             else:
@@ -297,7 +374,7 @@ class TwoMicroBatchScheduler:
             and lane != self.pending_lane
             and self.ready[lane] is None
         ]
-        if not self.waiting or not choices:
+        if not self.can_admit_next() or not choices:
             return False
         lane = max(choices, key=lambda x: len(self.free[x]))
         requests, slots = [], []
@@ -305,13 +382,22 @@ class TwoMicroBatchScheduler:
         while self.free[lane] and self.waiting:
             if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > 8192:
                 break
+            if not self.can_admit_next():
+                break
             slot = self.free[lane].pop(0)
             request = self.waiting.popleft()
+            reservation = self.kv_reservation(request)
+            self.kv_reservations[slot] = reservation
+            self.kv_reserved_tokens += reservation
             prefill_tokens += len(request["tokens"])
             request.update(verify_ct=0, correct=0, kept=0, stopped=False)
             self.members[slot] = request
             requests.append(request)
             slots.append(slot)
+        self.peak_kv_reserved_tokens = max(
+            self.peak_kv_reserved_tokens, self.kv_reserved_tokens
+        )
+        self.peak_active_requests = max(self.peak_active_requests, len(self.members))
         if self.pending_lane is not None:
             self.pending_had_prefill = True
         added = self.executor.prefill(slots, [r["tokens"] for r in requests])
@@ -336,14 +422,14 @@ class TwoMicroBatchScheduler:
             batch["output_limits"] = [
                 self.members[slot]["limit"] for slot in batch["ids"]
             ]
+            limits = [
+                min(self.args.block_size, n - len(output))
+                for n, output in zip(batch["output_limits"], batch["output"])
+            ]
             decision = None
             context = sum(batch["prefix"]) / len(batch["ids"])
             if self.cost is not None:
                 if self.rank == 0:
-                    limits = [
-                        min(self.args.block_size, n - len(output))
-                        for n, output in zip(batch["output_limits"], batch["output"])
-                    ]
                     peer = (
                         self.draft_geometry(self.pending_lane)
                         if self.pending_lane is not None
@@ -358,18 +444,28 @@ class TwoMicroBatchScheduler:
                     )
                 decision = shared(decision, self.rank)
                 keep = decision["keep"]
-            elif self.args.dcut == "fixed":
-                keep = choose_prefix_lengths(
-                    response["confidence"], self.args.dcut_ratio, self.args.block_size
-                )
             else:
                 keep = [self.args.block_size] * len(batch["ids"])
             result = self.executor.verify(batch, keep, candidates)
+            self.confidence_source = response.get(
+                "confidence_source", self.confidence_source
+            )
+            actual_keep = result["per_request_keep"]
+            trimmed = sum(limit - kept for limit, kept in zip(limits, actual_keep))
+            self.stats["eligible_verify_positions"] += sum(limits)
+            self.stats["trimmed_verify_positions"] += trimmed
+            self.stats["cut_steps"] += int(trimmed > 0)
+            for kept in actual_keep:
+                histogram = self.stats["keep_histogram"]
+                key = str(kept)
+                histogram[key] = histogram.get(key, 0) + 1
             self.stats["steps"] += 1
             self.stats["verify_wall_ms"] += result.get("verify_wall_ms", 0.0)
             self.stats["verify_positions"] += sum(result["per_request_keep"])
             self.stats["actual_commits"] += sum(result["per_request_commits"])
-            self.stats["verify_graph_tokens"] += result.get("verify_graph_tokens", sum(result["per_request_keep"]))
+            self.stats["verify_graph_tokens"] += result.get(
+                "verify_graph_tokens", sum(result["per_request_keep"])
+            )
             if decision is not None:
                 if self.rank == 0:
                     self.cost.observe(
@@ -411,7 +507,8 @@ def engine_main(rank, args, commands, events):
         executor = TargetExecutor(args, rank)
         client = (
             RemoteDraftClient(host=args.host, port=args.port, timeout=args.timeout)
-            if rank == 0 else None
+            if rank == 0
+            else None
         )
         if getattr(args, "acceptance_profile", None):
             import json

@@ -359,26 +359,3 @@ def measured_row(batch_size, context, length, samples):
         milliseconds=statistics.median(samples),
         samples_ms=samples,
     )
-
-
-def choose_prefix_lengths(confidence, ratio, window):
-    """Global survival ranking, deterministic ties, one anchor per request."""
-    if not math.isfinite(ratio) or not 0 < ratio <= 1 or window < 2:
-        raise ValueError("invalid keep ratio or block size")
-    bs = len(confidence)
-    if not bs or any(len(row) != window - 1 for row in confidence):
-        raise ValueError("invalid confidence shape")
-    budget = max(bs, min(bs * window, math.ceil(bs * window * ratio))) - bs
-    candidates = []
-    for i, row in enumerate(confidence):
-        survival = 1.0
-        for depth, probability in enumerate(row, 1):
-            if not math.isfinite(probability) or not 0 <= probability <= 1:
-                raise ValueError("confidence must be a finite probability")
-            survival *= probability
-            candidates.append((-survival, depth, i))
-    lengths = [1] * bs
-    # Depth before request index keeps equal/underflow scores prefix closed.
-    for _, _, i in sorted(candidates)[:budget]:
-        lengths[i] += 1
-    return lengths

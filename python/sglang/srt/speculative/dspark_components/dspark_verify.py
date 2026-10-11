@@ -417,8 +417,17 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             model_runner=self.model_runner,
         )
+        epilogue_has_capacity = (
+            self.verify_epilogue is not None and bs <= self.verify_epilogue.max_bs
+        )
         if self.verify_epilogue is not None:
-            self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+            # D-Cut also serves batches beyond the captured request capacity.
+            # The target runner rejects their graph replay; disarm the fixed
+            # epilogue buffers before forwarding so those batches can stay eager.
+            self.verify_epilogue.begin_step(
+                layout.verify_lens if epilogue_has_capacity else None,
+                armed=inject_gate and epilogue_has_capacity,
+            )
         target_verify = self._run_ragged(
             batch=batch,
             layout=layout,
@@ -429,6 +438,10 @@ class TargetVerifyExecutor:
 
         stride = self.verify_num_draft_tokens
         if self.verify_epilogue is not None and target_verify.can_run_cuda_graph:
+            assert epilogue_has_capacity, (
+                "target verify graph replay exceeded the epilogue request capacity; "
+                "the graph runner and epilogue must share the same max batch size"
+            )
             strided_logits = self.verify_epilogue.strided_logits
             hidden_strided = self.verify_epilogue.strided_hidden
             assert strided_logits is not None and hidden_strided is not None, (

@@ -89,9 +89,32 @@ class DSparkVerifyPlanner:
             get_spec().speculative_dspark_align_verify_tokens_to_graph_tier
         )
 
-        self._confidence_head = getattr(self.draft_model, "confidence_head", None)
+        self._independent_draft = bool(
+            getattr(self.draft_model, "is_independent_draft", False)
+        )
+        self._dcut_planner = None
+        self._dcut_confidence = None
+        dcut_mode = get_spec().speculative_dflash_dcut_mode
+        if dcut_mode != "off" and not self._independent_draft:
+            raise ValueError(
+                "DFlash D-Cut on the DSPARK path requires a DeepSpec DFlash "
+                "checkpoint with markov_rank=0; DSpark checkpoints use their "
+                "native confidence-head scheduler."
+            )
+        self._confidence_head = (
+            None
+            if self._independent_draft
+            else getattr(self.draft_model, "confidence_head", None)
+        )
 
         sts_path = get_spec().speculative_dspark_confidence_sts_path
+        if self._independent_draft and (
+            sts_path or envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        ):
+            raise ValueError(
+                "DeepSpec DFlash uses logits confidence and does not support "
+                "DSpark confidence-head STS calibration or collection."
+            )
         if sts_path and self._confidence_head is not None:
             calibration = load_sts_calibration_from_path(sts_path)
             sts_temperatures = torch.tensor(
@@ -136,7 +159,54 @@ class DSparkVerifyPlanner:
         self._dp_tier_gather_enabled = False
         self._is_verify_all = True
         self._uniform_layout_cache: dict = {}
-        if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
+        if self._independent_draft:
+            if dcut_mode == "off":
+                if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
+                    raise ValueError(
+                        "DeepSpec DFlash without D-Cut requires "
+                        "SGLANG_RAGGED_VERIFY_MODE=static. For compact verification, "
+                        "set --speculative-dflash-dcut-mode=auto."
+                    )
+            else:
+                if self._ragged_verify_mode is not RaggedVerifyMode.COMPACT:
+                    raise ValueError(
+                        "DeepSpec DFlash D-Cut requires "
+                        "SGLANG_RAGGED_VERIFY_MODE=compact."
+                    )
+                if get_spec().speculative_dflash_dcut_confidence_head:
+                    raise ValueError(
+                        "DeepSpec DFlash on the DSPARK path currently supports "
+                        "only logits max-probability confidence; an external "
+                        "--speculative-dflash-dcut-confidence-head is unsupported."
+                    )
+                if get_spec().speculative_dflash_draft_request_ratio != 1.0:
+                    raise ValueError(
+                        "DeepSpec DFlash on the DSPARK path requires "
+                        "--speculative-dflash-draft-request-ratio=1.0."
+                    )
+                # Lazy import: dflash_dcut imports the shared DSpark scheduling
+                # helpers from this module. No checkpoint-local head is needed.
+                from sglang.srt.speculative.dflash_dcut import (
+                    DFlashDcutPlanner,
+                    MaxProbConfidence,
+                )
+
+                self._dcut_planner = DFlashDcutPlanner(
+                    mode=dcut_mode,
+                    window=self.verify_num_draft_tokens,
+                    table_path=get_spec().speculative_dflash_dcut_sps_table_path,
+                )
+                self._dcut_confidence = MaxProbConfidence()
+                self._is_verify_all = False
+                if tp_rank == 0:
+                    logger.info(
+                        "DeepSpec DFlash D-Cut enabled on DSPARK path "
+                        "(mode=%s, confidence=max-prob, gamma=%d, window=%d).",
+                        dcut_mode,
+                        self.gamma,
+                        self.verify_num_draft_tokens,
+                    )
+        elif self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
             if self._confidence_head is None:
                 raise ValueError(
                     f"DSpark ragged-verify mode {self._ragged_verify_mode.value!r} "
@@ -208,7 +278,11 @@ class DSparkVerifyPlanner:
 
     @property
     def carries_confidence(self) -> bool:
-        return self._confidence_head is not None
+        return self._confidence_head is not None or self._dcut_planner is not None
+
+    @property
+    def uses_dflash_dcut(self) -> bool:
+        return self._dcut_planner is not None
 
     @property
     def last_confidence_raw(self) -> Optional[torch.Tensor]:
@@ -255,14 +329,31 @@ class DSparkVerifyPlanner:
         anchor_tokens: torch.Tensor,
         draft_tokens: torch.Tensor,
         confidence_tap: Optional[torch.Tensor] = None,
+        base_logits: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
+        if self._dcut_planner is not None:
+            if base_logits is None:
+                raise RuntimeError("DeepSpec DFlash D-Cut requires draft base logits")
+            bs = int(anchor_tokens.shape[0])
+            if base_logits.ndim != 3 or base_logits.shape[:2] != (bs, self.gamma):
+                raise ValueError(
+                    "DeepSpec DFlash D-Cut expects [batch, gamma, vocab] base logits"
+                )
+            # compute_base_logits already gathers TP shards and crops padded
+            # vocabulary. Reuse those logits, in both eager and captured proposal,
+            # without a second LM-head projection or a host synchronization.
+            logits = base_logits.reshape(bs * self.gamma, -1)
+            aux = self._dcut_confidence.local(None, logits)
+            return self._dcut_confidence.finalize(aux, bs * self.gamma).view(
+                bs, self.gamma
+            )
         if self._confidence_head is None:
             return None
         compute_confidence_hook = getattr(self.draft_model, "compute_confidence", None)
         if compute_confidence_hook is not None:
-            assert confidence_tap is not None, (
-                "dsv4 compute_confidence needs the compute_base_logits tap"
-            )
+            assert (
+                confidence_tap is not None
+            ), "dsv4 compute_confidence needs the compute_base_logits tap"
             with torch.inference_mode():
                 return compute_confidence_hook(
                     anchor_tokens=anchor_tokens,
@@ -418,6 +509,15 @@ class DSparkVerifyPlanner:
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
     ) -> Optional[RaggedVerifyLayout]:
+        if self._dcut_planner is not None:
+            if confidence is None:
+                raise RuntimeError("DeepSpec DFlash D-Cut requires draft confidence")
+            # Feed conditional probabilities once; DFlashDcutPlanner applies
+            # prefix survival and its lagged-auto budget policy. Its
+            # layout is consumed by the existing compact verify and KV commit.
+            return self._dcut_planner.plan(
+                confidence=confidence, model_runner=self.model_runner
+            )
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
         if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:
@@ -942,7 +1042,9 @@ def compute_verify_token_budget(
     num_requests = history_survival_probs.shape[0]
     if num_anchor_requests is not None:
         if num_anchor_requests < num_requests:
-            raise ValueError("Anchor count cannot be smaller than drafted request count")
+            raise ValueError(
+                "Anchor count cannot be smaller than drafted request count"
+            )
         num_requests = num_anchor_requests
     max_len = cfg.resolved_max_verify_len()
 

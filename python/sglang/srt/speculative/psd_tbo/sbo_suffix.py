@@ -15,7 +15,9 @@ class SboSuffixScheduler(SingleBatchScheduler):
 
     def __init__(self, executor, client, args, rank, events, profile=None):
         if args.dcut != "auto" or profile is None:
-            raise ValueError("SBO-suffix requires Cut-auto and a calibrated cost profile")
+            raise ValueError(
+                "SBO-suffix requires cut with automatic selection and a calibrated cost profile"
+            )
         super().__init__(executor, client, args, rank, events)
         self.cost = CostModel(profile)
         self.acceptance = AcceptanceCalibration(getattr(args, "acceptance_records", ()))

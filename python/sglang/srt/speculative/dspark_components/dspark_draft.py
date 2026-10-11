@@ -19,6 +19,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardMode,
     enable_num_token_non_padded,
 )
+from sglang.srt.models.dspark import IndependentDraftHead
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -147,6 +148,17 @@ def sample_draft_block(
     else:
         temperatures = (
             sampling_info.temperatures.view(-1).to(torch.float32).clamp_min(1e-5)
+        )
+
+    if not any_sampling and isinstance(markov_head, IndependentDraftHead):
+        expect(_DRAFT_STEP_LOGITS, base_logits, msg="independent block")
+        return DraftBlockResult(
+            draft_tokens=tp_sync.sync(
+                SpecTpSyncSite.DSPARK_DRAFT_GREEDY, base_logits.argmax(dim=-1)
+            ),
+            corrected_logits=base_logits,
+            greedy_mask=greedy_mask,
+            temperatures=temperatures,
         )
 
     if not any_sampling:

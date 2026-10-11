@@ -59,7 +59,6 @@ class SboSpectreScheduler(SingleBatchScheduler):
         self.draft_semantics = "featureless_anchor_rollforward" if self.draft_algorithm == "dflash" else "ar_rollforward"
         self.retry_ratio = args.sbo_spectre_retry_fail_ratio
         self.retry_min_count = args.sbo_spectre_retry_min_count
-        self.no_draft_ratio = args.sbo_spectre_no_draft_ratio
         self.cost = CostModel(profile) if profile is not None else None
         if (self.retry_ratio is None or args.dcut == "auto") and self.cost is None:
             raise ValueError("automatic SBO-spectre policy requires a cost profile")
@@ -79,7 +78,6 @@ class SboSpectreScheduler(SingleBatchScheduler):
             refresh_wall_ms=0.0,
             buffered_requests=0,
             anchor_only_requests=0,
-            batch_ar_steps=0,
             continuation_reused=0,
             rollback_requests=0,
             rejected_requests=0,
@@ -128,7 +126,6 @@ class SboSpectreScheduler(SingleBatchScheduler):
             confidence_basis="draft_softmax_prefix_product",
             retry_fail_ratio=self.retry_ratio,
             retry_min_batch_size=self.retry_min_count,
-            no_draft_ratio=self.no_draft_ratio,
             accepted_length_estimate=self.accepted_length,
             verify_length_estimate=self.verify_length,
             cost_profile=self.cost.profile if self.cost else None,
@@ -141,7 +138,7 @@ class SboSpectreScheduler(SingleBatchScheduler):
         if self.retry_ratio is None:
             committed = sum(batch["packet"]["counts"]) / bs
             draft_ms = self.cost.predict("draft", bs, context, committed)
-            # Cut-auto's measured verification length also informs recovery;
+            # Cut's measured verification length also informs recovery;
             # charging every cut as a full block biases the ordinary/AR choice.
             positions = self.cost.executed_positions(math.ceil(bs * self.verify_length))
             verify_ms = self.cost.predict("verify", bs, context, positions / bs)
@@ -192,9 +189,6 @@ class SboSpectreScheduler(SingleBatchScheduler):
             self.stats["bootstrap_refreshes"] += int(bootstrap)
         else:
             selected = batch
-        batch_ar = (
-            not refresh and len(missing) / len(batch["ids"]) > self.no_draft_ratio
-        )
         overlap_started_ns = time.monotonic_ns()
         budget = None
         if refresh:
@@ -217,7 +211,7 @@ class SboSpectreScheduler(SingleBatchScheduler):
                         0.0,
                     )
                 )
-                limits.append(1 if batch_ar else count)
+                limits.append(count)
                 available.append(min(len(row), remaining))
             # Select once, before launching the RPC. Both devices must use
             # exactly this prefix, including ragged cuts and final-token caps.
@@ -250,7 +244,6 @@ class SboSpectreScheduler(SingleBatchScheduler):
                 sum(selected["packet"]["counts"]) / len(selected["ids"]),
             ),
             mode=self.round_mode,
-            batch_ar=batch_ar,
             spines=spines,
             keep=keep,
             available=available,
@@ -336,7 +329,6 @@ class SboSpectreScheduler(SingleBatchScheduler):
         stop_at_eos(self.members, batch, pending["output_lengths"], self.eos_token_ids)
         self.stats["steps"] += 1
         self.stats[pending["mode"] + "_steps"] += 1
-        self.stats["batch_ar_steps"] += int(pending["batch_ar"])
         self.stats["verify_wall_ms"] += result["verify_wall_ms"]
         pending["verify_start_ns"] = result["verify_start_ns"]
         pending["verify_end_ns"] = result["verify_end_ns"]

@@ -67,7 +67,6 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     sbo_suffix_verify_cap: int = 0
     sbo_spectre_retry_fail_ratio: str = "auto"
     sbo_spectre_retry_min_count: int = 4
-    sbo_spectre_no_draft_ratio: float = 1.0
     sbo_spectre_eagle_feature_policy: str = "rollback"
     acceptance_profile: Path | None = None
     quality_only: bool = False
@@ -305,7 +304,6 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         argv += [
             "--sbo-spectre-retry-fail-ratio", settings.sbo_spectre_retry_fail_ratio,
             "--sbo-spectre-retry-min-count", str(settings.sbo_spectre_retry_min_count),
-            "--sbo-spectre-no-draft-ratio", str(settings.sbo_spectre_no_draft_ratio),
             "--sbo-spectre-eagle-feature-policy", settings.sbo_spectre_eagle_feature_policy,
         ]
     disabled = {

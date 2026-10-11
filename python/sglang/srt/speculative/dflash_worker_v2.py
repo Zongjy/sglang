@@ -715,7 +715,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 raise ValueError("D-Cut cannot be combined with simulated acceptance")
             self._dcut_planner = DFlashDcutPlanner(
                 mode=get_spec().speculative_dflash_dcut_mode,
-                ratio=get_spec().speculative_dflash_dcut_ratio,
                 draft_request_ratio=get_spec().speculative_dflash_draft_request_ratio,
                 window=self.block_size,
                 table_path=get_spec().speculative_dflash_dcut_sps_table_path,

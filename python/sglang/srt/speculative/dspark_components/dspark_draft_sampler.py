@@ -9,7 +9,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     SampleStepTokens,
 )
 from sglang.srt.environ import DsparkFoldedSampling, envs
-from sglang.srt.models.dspark import VanillaMarkov
+from sglang.srt.models.dspark import IndependentDraftHead, VanillaMarkov
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     select_draft_hidden_without_anchor,
 )
@@ -24,10 +24,24 @@ _CAPTURE_HEADROOM_GB = 1.0
 def _base_logits_dtype(model) -> torch.dtype:
     """Dtype of the block logits; a quantized head's packed `weight` carries no
     logits dtype, its kernel emits the activation (draft param) dtype instead."""
-    weight = model.lm_head.weight
-    if weight.is_floating_point():
+    weight = getattr(model.lm_head, "weight", None)
+    if weight is not None and weight.is_floating_point():
         return weight.dtype
-    return next(model.markov_head.parameters()).dtype
+    # Rank-zero heads have no parameters; packed/quantized target heads emit
+    # activation dtype, which must come from the draft backbone in that case.
+    for module in (model.markov_head, model):
+        for param in module.parameters():
+            if param.is_floating_point():
+                return param.dtype
+    config = getattr(model, "config", None)
+    dtype = getattr(config, "torch_dtype", None) or getattr(config, "dtype", None)
+    if isinstance(dtype, str):
+        dtype = getattr(torch, dtype.removeprefix("torch."), None)
+    if isinstance(dtype, torch.dtype) and dtype.is_floating_point:
+        return dtype
+    raise ValueError(
+        "Cannot resolve DSpark draft activation dtype for quantized lm_head."
+    )
 
 
 def greedy_step_sampler(step_logits: torch.Tensor, step_idx: int) -> torch.Tensor:
@@ -53,6 +67,7 @@ class DsparkDraftSampler:
     ):
         self.model = model
         self.markov_head = model.markov_head
+        self._independent = isinstance(self.markov_head, IndependentDraftHead)
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
@@ -85,8 +100,11 @@ class DsparkDraftSampler:
                 (max_bs,), dtype=torch.float32, device=device
             )
             self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
+            # Independent positions can be sampled together and synchronized
+            # once, without a sequential Markov dependency.
+            noise_rows = max_bs * self.gamma if self._independent else max_bs
             self.exp_noise = torch.empty(
-                (max_bs, vocab), dtype=torch.float32, device=device
+                (noise_rows, vocab), dtype=torch.float32, device=device
             )
             self.corrected_out = torch.empty(
                 (max_bs * self.gamma, vocab),
@@ -129,7 +147,27 @@ class DsparkDraftSampler:
         # Gated/RNN subclasses return None (hidden-state-dependent bias); fall
         # through to the block sampler below.
         draft_tokens = None
-        if (
+        if self._independent:
+            if self.folded_sampling:
+                draft_tokens = self._tp_sync.sync(
+                    SpecTpSyncSite.DSPARK_GRAPH_SAMPLE,
+                    SampleStepTokens.execute(
+                        step_logits=base_logits.reshape(bs * self.gamma, -1),
+                        temperatures=self.temperatures[:bs].repeat_interleave(
+                            self.gamma
+                        ),
+                        greedy_mask=self.greedy_mask[:bs].repeat_interleave(self.gamma),
+                        exp_noise=self.exp_noise[: bs * self.gamma].exponential_(),
+                    ).view(bs, self.gamma),
+                )
+                self.corrected_out[: bs * self.gamma].copy_(
+                    base_logits.reshape(bs * self.gamma, -1)
+                )
+            else:
+                draft_tokens = self._tp_sync.sync(
+                    SpecTpSyncSite.DSPARK_GRAPH_GREEDY, base_logits.argmax(dim=-1)
+                )
+        elif (
             not self.folded_sampling
             and self._fused_greedy
             and isinstance(self.markov_head, VanillaMarkov)
@@ -183,6 +221,7 @@ class DsparkDraftSampler:
                 anchor_tokens=anchor,
                 draft_tokens=draft_tokens,
                 confidence_tap=confidence_tap,
+                base_logits=base_logits,
             )
             self.confidence_out[:bs].copy_(confidence)
 
@@ -199,7 +238,12 @@ def _resolve_folded_sampling(
     if mode == DsparkFoldedSampling.FORCE:
         return True
     vocab = int(model.lm_head.org_vocab_size)
-    noise_bytes = max_bs * vocab * 4
+    noise_rows = (
+        max_bs * gamma
+        if isinstance(model.markov_head, IndependentDraftHead)
+        else max_bs
+    )
+    noise_bytes = noise_rows * vocab * 4
     logits_bytes = max_bs * gamma * vocab * _base_logits_dtype(model).itemsize
     need_gb = (noise_bytes + logits_bytes) / (1 << 30)
     if available_memory_gb - need_gb >= _CAPTURE_HEADROOM_GB:

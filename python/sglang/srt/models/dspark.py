@@ -83,6 +83,63 @@ def run_markov_block(
     )
 
 
+class IndependentDraftHead(nn.Module):
+    """DeepSpec DFlash proposals: each query uses its unchanged base logits.
+
+    This parameter-free head shares the DSpark block API without inheriting
+    Markov state or introducing checkpoint weights.
+    """
+
+    markov_head_type = "independent"
+    markov_rank = 0
+
+    def apply_step_logits(
+        self,
+        logits: torch.Tensor,
+        *,
+        token_ids: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        return logits
+
+    def apply_block_logits(
+        self,
+        base_logits: torch.Tensor,
+        *,
+        token_ids: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        return base_logits
+
+    def sample_block(
+        self,
+        base_logits: torch.Tensor,
+        *,
+        first_prev_tokens: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
+        sampler: StepSampler,
+        collect_corrected: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        # Random sampling may use the shared per-step sampler. Unlike Markov
+        # proposals, the probability q for every position is exactly its base
+        # logits, independent of earlier sampled tokens.
+        bs, gamma = base_logits.shape[:2]
+        tokens = (
+            torch.stack([sampler(base_logits[:, k, :], k) for k in range(gamma)], dim=1)
+            if gamma
+            else torch.empty(bs, 0, dtype=torch.long, device=base_logits.device)
+        )
+        return tokens, base_logits if collect_corrected else None
+
+    def sample_block_greedy_fused(
+        self,
+        base_logits: torch.Tensor,
+        *,
+        first_prev_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        return base_logits.argmax(dim=-1)
+
+
 class VanillaMarkov(nn.Module):
     markov_head_type = "vanilla"
 
@@ -372,11 +429,10 @@ class RNNHead(VanillaMarkov):
 
 def build_markov_head(config) -> Optional[nn.Module]:
     markov_rank = int(getattr(config, "markov_rank", 0))
-    if markov_rank <= 0:
-        raise ValueError(
-            "DSpark requires markov_rank > 0 (the Markov head is the core of the "
-            f"semi-AR draft); got markov_rank={markov_rank}."
-        )
+    if markov_rank < 0:
+        raise ValueError(f"DSpark markov_rank must be >= 0, got {markov_rank}.")
+    if markov_rank == 0:
+        return IndependentDraftHead()
     markov_head_type = str(getattr(config, "markov_head_type", "vanilla")).lower()
     vocab_size = int(config.vocab_size)
     hidden_size = int(config.hidden_size)
@@ -453,6 +509,25 @@ class DSparkConfidenceHead(nn.Module):
 
 
 def build_confidence_head(config) -> Optional[nn.Module]:
+    markov_rank = int(getattr(config, "markov_rank", 0))
+    with_markov = bool(getattr(config, "confidence_head_with_markov", markov_rank > 0))
+    if with_markov and markov_rank <= 0:
+        raise ValueError(
+            "DSpark confidence_head_with_markov requires markov_rank > 0, "
+            f"got markov_rank={markov_rank}."
+        )
+    if markov_rank == 0:
+        if bool(getattr(config, "enable_confidence_head", None)):
+            raise ValueError(
+                "DeepSpec DFlash with markov_rank=0 requires "
+                "enable_confidence_head=False; the shared DSPARK path uses "
+                "draft logits for DFlash cut confidence."
+            )
+        # Older independent checkpoints may omit the flag. They carry no
+        # confidence-head weights, unlike the legacy enabled default for DSpark.
+        return None
+    if not bool(getattr(config, "enable_confidence_head", True)):
+        return None
     if read_ragged_verify_mode() is RaggedVerifyMode.STATIC:
         return None
     if not hasattr(config, "enable_confidence_head"):
@@ -461,13 +536,6 @@ def build_confidence_head(config) -> Optional[nn.Module]:
             "confidence head as enabled."
         )
     hidden_size = int(config.hidden_size)
-    markov_rank = int(getattr(config, "markov_rank", 0))
-    with_markov = bool(getattr(config, "confidence_head_with_markov", markov_rank > 0))
-    if with_markov and markov_rank <= 0:
-        raise ValueError(
-            "DSpark confidence_head_with_markov requires markov_rank > 0, "
-            f"got markov_rank={markov_rank}."
-        )
     return DSparkConfidenceHead(
         hidden_size=hidden_size,
         markov_rank=markov_rank,
@@ -486,11 +554,7 @@ class DSparkDraftMixin:
         self._fused_kv_write_cache = None
         self.logits_mup_width_multiplier = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
-        if not dspark_config.require_markov():
-            raise ValueError(
-                "DSpark draft requires markov_rank > 0, "
-                f"got markov_rank={dspark_config.markov_rank}."
-            )
+        self.is_independent_draft = not dspark_config.require_markov()
         self.gamma = int(dspark_config.resolve_gamma(default=self.block_size))
         self.sample_from_anchor = get_dspark_sample_from_anchor(config)
         if self.is_nemotron_35_draft:

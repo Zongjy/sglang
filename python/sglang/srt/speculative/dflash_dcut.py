@@ -2,7 +2,7 @@
 
 The verify window includes the anchor. A budget counts only draft tokens.
 Request-level draft selection is orthogonal: only a prefix of the batch is
-drafted. Fixed / auto budgets apply to that drafted subset. Undrafted
+drafted. Auto budgets apply to that drafted subset. Undrafted
 requests add one anchor each. Graph padding never silently increases the
 requested budget.
 """
@@ -101,12 +101,6 @@ class DSparkHeadConfidence:
         return aux.reshape(n)
 
 
-def fixed_ratio_budget(*, bs: int, window: int, ratio: float) -> int:
-    if not math.isfinite(ratio) or not 0 < ratio <= 1:
-        raise ValueError("D-Cut ratio must be finite and in (0, 1]")
-    return max(0, math.ceil(bs * window * ratio) - bs)
-
-
 def batch_size_jumped(previous: int, current: int) -> bool:
     """The lagged verify budget is reused until the batch changes sharply.
 
@@ -152,23 +146,21 @@ def plan_partial_draft_layout(*, bs, draft_bs, window, model_runner, device):
 
 
 class DFlashDcutPlanner:
-    def __init__(
-        self, *, mode, ratio, window, table_path=None, draft_request_ratio=1.0
-    ):
+    def __init__(self, *, mode, window, table_path=None, draft_request_ratio=1.0):
+        if mode != "auto":
+            raise ValueError("D-Cut planner requires auto mode; off skips pruning")
         self.mode = mode
-        self.ratio = ratio
         self.window = window
         self.draft_request_ratio = draft_request_ratio
         fixed_draft_request_count(bs=1, ratio=draft_request_ratio)
-        # No probability threshold: even zero/underflowed survival must be
-        # eligible, otherwise rho=1 can accidentally truncate a request.
+        # No probability threshold: zero/underflowed survival remains eligible
+        # whenever the measured cost objective selects the full window.
         self.cfg = DSparkScheduleConfig(gamma=window - 1, survival_eps=0.0)
         self.cfg.validate()
-        fixed_ratio_budget(bs=1, window=window, ratio=ratio)
         self.table = load_sps_table_from_path(table_path) if table_path else None
-        if mode == "auto" and self.table is None:
-            raise ValueError("D-Cut auto requires a profiled SPS table")
-        if mode == "auto" and draft_request_ratio < 1:
+        if self.table is None:
+            raise ValueError("D-Cut requires a profiled SPS table")
+        if draft_request_ratio < 1:
             logger.warning(
                 "D-Cut partial drafting uses the supplied cost table at the full "
                 "request count and actual verify graph size. Calibrate the table "
@@ -275,10 +267,6 @@ class DFlashDcutPlanner:
         grid = ragged_capture_num_tokens(model_runner=model_runner)
         if draft_bs == 0:
             budget = 0
-        elif self.mode == "fixed":
-            budget = fixed_ratio_budget(
-                bs=draft_bs, window=self.window, ratio=self.ratio
-            )
         else:
             # Token ids are chosen with this step's confidence either way.
             # Only the budget integer lags, and only while the batch size stays
@@ -290,6 +278,10 @@ class DFlashDcutPlanner:
             else:
                 budget = self._budget_from_staged(grid)
             self._stage_confidence(confidence, bs=bs, draft_bs=draft_bs)
+        # A lagged auto budget can exceed the current candidate count after
+        # requests finish or the drafted subset shrinks. Cap it before deriving
+        # layout metadata and graph padding; every retained token must exist.
+        budget = max(0, min(int(budget), draft_bs * (self.window - 1)))
         total = bs + budget
         graph_tokens = (
             round_up_grid(total, grid) if grid and total <= grid[-1] else total

@@ -20,7 +20,7 @@ def fitting_sizes(sizes, context, window, capacity):
 
 def calibrate(executor, client, args, rank, shared):
     sbo_spectre = args.execution_mode == "sbo_spectre"
-    ar_draft = getattr(args, "draft_algorithm", "dflash") != "dflash"
+    ar_draft = getattr(args, "draft_algorithm", "dflash") not in ("dflash", "dspark")
     draft_width = args.block_size + (args.block_size if sbo_spectre else 0)
 
     def submit(packet, tensors, spine=None):
@@ -48,6 +48,10 @@ def calibrate(executor, client, args, rank, shared):
     start = time.monotonic()
     profile = dict(
         format=PROFILE_FORMAT,
+        target_model=getattr(args, "model", None),
+        draft_model=getattr(args, "draft_model", None),
+        draft_algorithm=getattr(args, "draft_algorithm", "dflash"),
+        block_size=args.block_size,
         verify=[],
         draft=[],
         overlap_draft=[],

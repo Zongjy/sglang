@@ -227,6 +227,11 @@ def _validate_dflash_draft_request_ratio(cfg) -> None:
         raise ValueError("DFlash draft request ratio must be finite and in [0, 1]")
     if ratio == 1:
         return
+    if cfg.speculative_algorithm == "DSPARK":
+        raise ValueError(
+            "DeepSpec DFlash on DSPARK currently drafts all requests; "
+            "--speculative-dflash-draft-request-ratio must be 1."
+        )
     if cfg.speculative_algorithm != "DFLASH":
         raise ValueError(
             "DFlash draft request ratio requires --speculative-algorithm DFLASH"
@@ -239,20 +244,15 @@ def _validate_dflash_draft_request_ratio(cfg) -> None:
 
 
 def _validate_dflash_dcut(cfg) -> None:
-    if cfg.speculative_algorithm != "DFLASH":
-        raise ValueError("D-Cut requires --speculative-algorithm DFLASH")
-    if cfg.speculative_dflash_dcut_mode not in ("fixed", "auto"):
-        raise ValueError("D-Cut mode must be off, fixed or auto")
-    ratio = cfg.speculative_dflash_dcut_ratio
-    if not math.isfinite(ratio) or not 0 < ratio <= 1:
-        raise ValueError("D-Cut ratio must be finite and in (0, 1]")
-    if (
-        cfg.speculative_dflash_dcut_mode == "auto"
-        and not cfg.speculative_dflash_dcut_sps_table_path
-    ):
+    if cfg.speculative_algorithm not in ("DFLASH", "DSPARK"):
         raise ValueError(
-            "D-Cut auto requires --speculative-dflash-dcut-sps-table-path"
+            "D-Cut requires DFLASH or a rank-zero DeepSpec DFlash checkpoint "
+            "with --speculative-algorithm DSPARK"
         )
+    if cfg.speculative_dflash_dcut_mode != "auto":
+        raise ValueError("D-Cut mode must be off or auto")
+    if not cfg.speculative_dflash_dcut_sps_table_path:
+        raise ValueError("D-Cut requires --speculative-dflash-dcut-sps-table-path")
     for path in (
         cfg.speculative_dflash_dcut_sps_table_path,
         cfg.speculative_dflash_dcut_confidence_head,
@@ -261,10 +261,36 @@ def _validate_dflash_dcut(cfg) -> None:
             raise ValueError(f"D-Cut file not found: {path}")
     _enable_dflash_compact_verify(cfg, reason="D-Cut")
     logger.info(
-        "D-Cut enabled: mode=%s ratio=%s, compact verify",
+        "D-Cut enabled: mode=%s, compact verify",
         cfg.speculative_dflash_dcut_mode,
-        ratio,
     )
+
+
+def _validate_deepspec_dflash_dcut(cfg, draft_config) -> None:
+    """Keep logits-based D-Cut separate from native DSpark head scheduling."""
+    if cfg.speculative_dflash_dcut_mode == "off":
+        return
+    if draft_config is None or draft_config.markov_rank != 0:
+        raise ValueError(
+            "D-Cut on DSPARK requires a readable DeepSpec DFlash checkpoint "
+            "with markov_rank=0; native DSpark uses its confidence-head scheduler."
+        )
+    if cfg.speculative_dflash_dcut_confidence_head:
+        raise ValueError(
+            "DeepSpec DFlash D-Cut currently uses draft-logit max probability; "
+            "--speculative-dflash-dcut-confidence-head is only supported by "
+            "the legacy DFLASH worker."
+        )
+    if (
+        cfg.speculative_dspark_sps_table_path
+        or cfg.speculative_dspark_confidence_sts_path
+        or cfg.speculative_dspark_align_verify_tokens_to_graph_tier
+    ):
+        raise ValueError(
+            "DeepSpec DFlash D-Cut cannot be combined with native DSpark "
+            "SPS/STS/graph-tier budget options. Use "
+            "--speculative-dflash-dcut-sps-table-path for D-Cut."
+        )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
@@ -709,6 +735,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "gamma resolution. Error: %s",
             e,
         )
+
+    _validate_deepspec_dflash_dcut(cfg, draft_config)
 
     gamma: Optional[int] = None
     if cfg.speculative_dspark_block_size is not None:
