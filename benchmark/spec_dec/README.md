@@ -4,6 +4,10 @@ Every online configuration starts a fresh engine, drives traffic with a
 client concurrency cap and open-loop Poisson arrivals, and records throughput,
 TTFT/TPOT and speculative acceptance statistics.
 
+Tree integration adds three staged comparisons and explicit TBO no-cut
+baselines; see [Tree experiment stages](#tree-experiment-stages). The two-GPU
+wrapper keeps every native and PSD point at exactly two total GPUs.
+
 ## DFlash / DSpark b8 experiments
 
 The requested comparison contains AR plus six DeepSpec methods. All use the
@@ -377,8 +381,8 @@ threshold in the example above is a separate invocation, not a different method
 name; pass those flags on the `run_benchmark.py` command and use its own
 `--output-root`.
 Serial
-`standalone,eagle3` with `--gpus 0` keeps target TP1; using `--gpus 0,1` compares
-equal total GPU budgets but gives the serial target TP2. Runtime differences
+`standalone,eagle3` with `--gpus 0,1` uses the same two total GPUs as the PSD
+target-plus-drafter layout. Runtime differences
 from the original standalone implementation include the existing NCCL tensor
 transport and compact causal verification; this is an integration of its policy,
 not a bitwise performance reproduction of that older SGLang revision.
@@ -399,3 +403,250 @@ not establish the cause of every divergence. Changing future
 spine tokens leaves earlier verified logits unchanged in the causality check.
 This does not establish bitwise equivalence to native AR; no numerical tolerance
 was relaxed. Full throughput/acceptance sweeps must be run separately.
+
+## Tree experiment stages
+
+Tree budgets count the root/anchor. With the DeepSpec block7 checkpoints the
+maximum path is still seven draft tokens plus the target bonus; budgets 16/32
+increase branching, not depth.
+The initial integration supports greedy decoding with dense full-attention
+Qwen targets, FlashInfer and page size 1. Native tree decoding rejects grammar,
+logit processors, sampling penalties and returned log probabilities. It is
+inspired by DDTree/CaDDTree/TreeSpark rather than a complete reproduction:
+proposals are built to a fixed budget before verification is pruned; online
+cost-aware construction stopping and fitted TreeSpark calibration are deferred.
+The native proposal budget must cover the checkpoint's eight draft-query
+scratch slots; cut and the profiler's verify-cap option can verify fewer nodes.
+The tree node budget is not MAT: MAT counts committed output tokens per verify
+round, including the target bonus, and remains at most 8 at this checkpoint depth.
+DFlash ranks paths from its independent block logits; DSpark additionally
+conditions each child on the parent through its
+Markov head. `--tree-policy best-first` allocates by path survival;
+`chain-preserving` reserves the ordinary chain before adding side branches.
+`--tree-build-cuda-graph` captures the separate tree-shaping stage and adds
+`+buildgraph` to the result label. The draft backbone keeps its existing graph
+behavior. Target tree CUDA Graphs are enabled with the normal decode graph
+setting; tree benchmark labels include `+verifygraph` to separate these runs
+from earlier eager-target results. Cost profiles must match both tree-build
+and target-verify execution modes.
+Native tree commands set `SGLANG_RAGGED_VERIFY_MODE=static` for the legacy chain
+planner; the tree executor independently narrows its actual verification width.
+An explicit tree marker isolates custom-mask tree graphs from causal chain
+graphs, including when a cut selects eight nodes. Tree target graphs use compact
+query-token buckets independently of the legacy chain layout setting.
+Both target-forward and tree-building graph buckets are warmed at startup.
+`--tree-calibration-a 1 --tree-calibration-b 0` is the identity calibration.
+Use this identity setting for the initial experiments. Sum of path survival is
+a draft-distribution estimate of expected commits, not a measured target
+acceptance rate. Nonidentity edge calibration does not renormalize siblings;
+its summed scores are a heuristic surrogate and can exceed the true depth-based
+MAT bound. Validate calibration on held-out target acceptances before using it
+to select budgets.
+Each budget, policy, branch cap and nonidentity calibration receives a distinct
+result label, so `--resume` does not mix different tree configurations.
+
+| Stage | Native methods | PSD methods |
+| --- | --- | --- |
+| Chain controls | `ar,dflash,dspark,dflash-cut,dspark-cut` | `dflash-tbo,dspark-tbo,dflash-tbo-cut,dspark-tbo-cut` |
+| 1: fixed tree | `dflash-tree,dspark-tree` | |
+| 2: tree with cut | `dflash-tree-cut,dspark-tree-cut` | |
+| 3: tree with TBO | | `dflash-tree-tbo,dspark-tree-tbo,dflash-tree-tbo-cut,dspark-tree-tbo-cut` |
+
+The root-inclusive `--tree-budgets` list defaults to `8,16,32`, and
+`--tree-branch-cap` defaults to 4. A single family expands into one method per
+budget. For example `dspark-tree-tbo-cut` with budget16 becomes
+`dspark+tree16+best-first+k4+verifygraph+tbo+cut`. Native and PSD tree verification
+capture FlashInfer custom ancestor masks with the target forward. PSD profiles
+its own tree target and drafter RPC costs. Chain baselines retain their normal
+graphs. Native `--disable-cuda-graph` disables model graphs; PSD supports
+`--disable-target-cuda-graph` for a target-only eager ablation.
+
+The equal-budget layout is native target TP2 on GPUs0,1 and PSD target TP1 on
+GPU0 plus its drafter on GPU1. `run_benchmark_2gpu.sh` fixes these layouts and
+rejects GPU override flags. It retains the historical QPS=C/2 and 4C requests.
+At concurrency 1, the existing load generator floors QPS to 1.
+Use the same datasets, concurrency, output lengths and seed across stages:
+
+```bash
+EXP=benchmark/spec_dec/results/block_tree_stages
+bash benchmark/spec_dec/run_benchmark_2gpu.sh \
+  --methods ar,dflash,dspark,dflash-tree,dspark-tree \
+  --tree-budgets 8,16,32 --tree-branch-cap 4 --tree-policy best-first \
+  --concurrency 1,2,4,8,16,32,64,128 --output-root "$EXP"
+```
+
+Native tree cut accepts `block_tree_cost_v1` and `block_tree_cost_v2` profiles. Legacy chain SPS
+and old PSD cost tables are rejected. Tables are checked against target and
+draft checkpoint, depth, target TP, executor, backend, policy, branch cap and
+calibration and target execution mode (`target_verify`). Eager tables are
+rejected by graph-enabled runs and must be re-profiled. The table's `tree_budget`
+is its measured proposal envelope; a
+runtime can use a smaller budget only when rows with that exact full
+`proposal_budget` were measured. Verify-cap rows from a full proposal32 never
+substitute for proposal8/16 draft/build costs. Separate
+DFlash/DSpark tables are required because their draft/build costs differ.
+
+The default profiler writes v2: one draft/build curve per full proposal and one
+verify/commit curve measured at the largest proposal, shared across proposals
+of the same drafter. A smaller proposal still requires its own measured draft
+rows. The profiler starts one service per proposal and reuses its models and
+graphs across batch, context, cap and repeat windows. It changes the verify cap
+through an idle-only `block_tree_profile` control after draining and flushing
+the preceding requests. `--full-grid` measures an independent v1 curve for every
+proposal while retaining service reuse.
+
+Target verify graph capture and its logits buffer follow the post-cut query
+envelope. The profiler passes `--speculative-tree-graph-max-tokens` as the
+maximum `batch_size * verify_cap` across all windows in each service. With the
+default grid, proposal8/16/32 therefore capture at most 1024/1024/4096 tokens.
+This preserves the full proposal's draft/build work and all planned verify caps.
+The proposal32 reference still needs its full 128-by-32 measurement; bounding
+the other services does not remove that point's memory requirement.
+
+For direct native serving, this option defaults to zero: a fixed
+`--speculative-tree-verify-cap` determines the capture envelope, otherwise the
+full proposal does. An explicit limit bounds total query tokens, including
+roots, and must cover the maximum graph batch's roots. Automatic cut restricts
+its choices to the captured token range; a smaller limit is thus a scheduling
+constraint. Profile controls reject batch/cap combinations beyond the captured
+envelope before changing the worker. Draft graph sizing still follows the
+checkpoint depth.
+
+The profiler enables
+`--speculative-tree-profile` and consumes rank0 `BLOCK_TREE_PROFILE_METADATA`
+and `BLOCK_TREE_PROFILE` records with synchronized draft/build,
+verify/accept/KV-commit, and cycle milliseconds. The `precut_v2` timer puts
+cap-dependent prefix compaction in the verify interval. Costs therefore include all
+executed padded slots, not just valid tree nodes. The native planner maximizes
+expected accepted length per measured cycle while retaining the full proposal's
+draft/build cost. Profiling logs add synchronization and logging overhead and
+must be collected separately from throughput runs.
+Raw records also expose per-verify committed tokens, actual MAT and predicted
+MAT. `target_cuda_graph` reports actual replay, and `executed_verify_tokens`
+includes graph padding while `verify_tokens` counts selected nodes. Graph
+profile aggregation rejects eager fallback samples. Use these decode-only values to check depth bounds; request-level acceptance
+ratios can include the initial prefill token, which matters in short smoke runs.
+
+```bash
+EXP="benchmark/spec_dec/results/tree_cost_$(date +%Y%m%d_%H%M%S)"
+EXP_ROOT="$EXP" bash run_tree_profile.sh
+bash benchmark/spec_dec/run_benchmark_2gpu.sh \
+  --methods dflash-tree-cut,dspark-tree-cut \
+  --dflash-tree-cost-table "$EXP/dflash_tree_cost.json" \
+  --dspark-tree-cost-table "$EXP/dspark_tree_cost.json" \
+  --tree-budgets 8,16,32 --concurrency 4,8,16,32,64,128 --output-root "$EXP"
+bash benchmark/spec_dec/run_benchmark_2gpu.sh \
+  --methods dflash-tbo,dspark-tbo,dflash-tbo-cut,dspark-tbo-cut,dflash-tree-tbo,dspark-tree-tbo,dflash-tree-tbo-cut,dspark-tree-tbo-cut \
+  --tree-budgets 8,16,32 --concurrency 4,8,16,32,64,128 --output-root "$EXP"
+```
+
+`run_tree_profile.sh` defaults to B=1/4/16/64/128, initial context=2048,
+proposal=8/16/32 and reference verify caps=1/4/8/16/32. Smaller proposals use
+cap=8 to measure their pre-cut cost and cross-check the shared verify curve.
+This is 35 windows and 3 service starts per drafter, or 70 windows and 6 starts
+for both drafters. Each window defaults to two requests per batch slot and 128
+output tokens, with one repeat. The formal benchmark workload is unchanged.
+Only profiling services set `--min-free-slots-delay 1`: the DFlash/DSpark
+default otherwise leaves a requested B=128 at B=125/126 with queued requests.
+Each service runs at least 5 seconds of separate B=1 warmup. Each measurement
+discards 8 matching-batch steps and requires at least 16 remaining samples.
+Four consecutive timing-block medians must differ by at most 25% for draft,
+verify and cycle; a failing window gets up to two retries in the same service.
+Warmup and rejected attempts never enter the cost table. These checks detect
+drift, not sustained interference; profile on otherwise idle GPUs.
+Target verify graphs remain on; tree-build graphs remain off unless enabled
+explicitly in both profiling and the benchmark. Additional shell arguments
+override the profiler defaults; `--full-grid` disables verify sharing.
+
+The profiler preserves per-proposal commands/server logs and `cases.jsonl`
+attempt status, batch histograms and timing diagnostics in `<output>.profile/`,
+all retained raw records in `<output>.records.jsonl`, and per-geometry medians
+with sample counts in the JSON table. `--from-logs PATH...` aggregates an
+existing collection without launching a model. `--discard-steps`,
+`--min-samples` and `--max-timing-drift` control aggregation. `--warmup-seconds`
+and `--case-retries` control collection. Warmup removal resets for each window;
+ramp/drain steps with a different actual batch size are excluded. V2 groups by
+the requested initial context and also records the mean observed decode context.
+Aggregation requires tagged windows, follows accepted-attempt checkpoints when
+present, and refuses failed/incomplete windows. Keep `cases.jsonl` beside its
+server log when using `--from-logs`. No final table is published on failure;
+the shell returns nonzero if either drafter fails.
+
+For a single-point recheck with the original proposal16 graph envelope:
+
+```bash
+DRAFTERS=dspark bash run_tree_profile.sh \
+  --proposal-budgets 16 --tree-budgets 8 --full-grid \
+  --batch-size 1 --service-max-batch 128 --graph-max-tokens 1024 \
+  --requests-per-batch 8 --repeats 3
+```
+
+This produces a partial recheck table, not a replacement for the complete shared
+table. Graph overrides must cover all planned measurements and fit the proposal
+envelope. Without overrides, capture follows the measured batch/cap envelope.
+The profiler defaults to a single full proposal at the maximum verify cap;
+specify `--proposal-budgets` to calibrate all full proposal sizes in a sweep.
+V2 interpolates batch and context within their measured ranges, clamping outside;
+it preserves the per-request cap during interpolation and rejects cap extrapolation.
+V1 retains nearest batch/context lookup. `profiling.sharing_checks` reports
+the same-cap verify difference between each smaller proposal and the reference;
+a difference above 20% emits a warning. These checks are calibration diagnostics,
+not proof of accuracy at every cap. Use `--full-grid` or additional probes when
+sharing is inaccurate. Inspect raw sample coverage before
+using a table for a new context or concurrency range. Both benchmark and
+profiler support `--dry-run`; suffix reuse remains a later experiment and is
+not included in these three stages.
+
+Stages 2 and 3 use the same `--tree-cut-policy uniform-prefix` policy by default.
+The optional `--tree-cut-policy global` is a separate PSD tree-cut ablation;
+it adds `+global` to result labels and is rejected for native tree methods
+and methods with cutting disabled.
+
+Tree target graphs capture the transformer, logits and auxiliary hidden-state
+outputs. Attention planning, mask packing, acceptance and KV ownership remapping
+remain outside the graph. Each replay refreshes token IDs, depth positions,
+prefix/KV geometry and custom-mask bits. The token grid includes small caps
+1/2/4/8/12 plus powers of two and the full tree budget, multiplied by captured
+batch sizes. A cut rounds up to the next token tier, rather than always executing
+the full proposal. Padding keys use dummy KV slot zero and are invisible to
+live queries, including when padding expands the last real request. PSD gathers
+owned accepted hidden states before the next lane can replay and overwrite
+static outputs. Ragged/global cut uses the same graph family.
+
+Initial eager-target records in `tree_stages_smoke_20261012` must not be mixed
+with graph-enabled throughput or cost measurements. Graphs reduce forward
+launch overhead; planning and tree bookkeeping can still dominate small batches.
+
+The CPU and CUDA correctness tests can be run together:
+
+```bash
+HF_HUB_OFFLINE=1 PYTHONPATH=python .venv/bin/python -m unittest \
+  test.registered.unit.spec.test_block_tree \
+  test.registered.kernel.speculative.test_block_tree_cuda_graph \
+  test.registered.kernel.speculative.test_tree_target_cuda_graph \
+  test.registered.unit.spec.test_native_block_tree \
+  test.registered.unit.spec.test_block_tree_cost \
+  test.registered.unit.spec.test_block_tree_benchmark \
+  test.registered.unit.spec.test_block_tree_profile_reuse \
+  test.registered.unit.spec.test_psd_block_tree
+```
+
+Target-tree graph validation is recorded in
+`results/tree_target_graph_20261013/summary.json`: 117 unit/kernel/regression
+checks passed; 118 TP2 same-input graph/eager forward comparisons had zero
+logit and hidden-state difference. PSD uniform/global cut replayed target graphs,
+and the explicit eager fallback completed with zero graph steps. The 141
+sibling/future perturbation checks also had zero difference on accepted-path
+logits. These are correctness smokes; the sparse cost table and instrumented
+timings do not replace full MATH500/ShareGPT performance calibration. AR token
+identity is still not universal across batch/verify geometries; the summary
+retains the observed divergences.
+
+The initial two-GPU smoke records are in
+`results/tree_stages_smoke_20261012/summary.json`. Both drafters completed native
+and PSD tree execution, including actual pruning and single-request TBO.
+Strict BF16 token identity against native AR is not universal: the existing
+chain PSD control reproduces the early differences seen with tree PSD, and
+native AR itself changes some choices with batch geometry. Same-shape tree
+mask perturbation checks passed, but these checks do not establish full
+bitwise equivalence or a throughput improvement.

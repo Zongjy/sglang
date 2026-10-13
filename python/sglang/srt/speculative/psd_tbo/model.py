@@ -96,11 +96,14 @@ class NativeExecutor:
             "disable_draft_cuda_graph" if draft else "disable_target_cuda_graph",
             False,
         )
+        self.tree_enabled = bool(getattr(args, "tree_budget", 0))
         self.last_graph = False
         self.last_graph_tokens = 0
         # Remote PSD uses compact causal verification with pruning off or auto.
         os.environ["SGLANG_RAGGED_VERIFY_MODE"] = "compact"
-        self.window = args.block_size
+        self.window = (
+            args.tree_budget if self.tree_enabled and not draft else args.block_size
+        )
         self.device = torch.device("cuda", rank)
         torch.cuda.set_device(self.device)
         self.request_count = (
@@ -110,7 +113,9 @@ class NativeExecutor:
         draft_algorithm = getattr(args, "draft_algorithm", "dflash")
         ar_draft = draft_algorithm not in ("dflash", "dspark")
         optimized = os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
-        self.capture_target_features = not (optimized and draft_algorithm == "standalone")
+        self.capture_target_features = not (
+            optimized and draft_algorithm == "standalone"
+        )
         tp = 1 if draft else args.target_tp
         server = ServerArgs(
             model_path=str(resolve_checkpoint(args.model)),
@@ -160,6 +165,8 @@ class NativeExecutor:
             draft_attention_backend="flashinfer" if draft else None,
         )
         self.runner = self.worker.model_runner
+        if self.tree_enabled and not draft:
+            self.runner.tree_verify_budget = int(args.tree_budget)
         if not draft and self.runner.model_config.hf_config.model_type != "qwen3":
             raise ValueError("psd_tbo supports dense Qwen3 only")
         if not draft:
@@ -182,20 +189,20 @@ class NativeExecutor:
             # Same automatic profiling path used by a native target server.
             self.worker.alloc_memory_pool()
         if self.runner.max_running_requests < self.request_count:
-            raise RuntimeError(
-                "local KV budget cannot hold the requested concurrency"
-            )
+            raise RuntimeError("local KV budget cannot hold the requested concurrency")
         print(
-            json.dumps(dict(
-                kv_pool="independent_draft" if draft else "independent_target",
-                draft_algorithm=draft_algorithm,
-                token_budget_source="native_memory_profile",
-                max_total_tokens=None,
-                allocated_tokens=self.runner.max_total_num_tokens,
-                max_running_requests=self.runner.max_running_requests,
-                context_capacity=self.capacity,
-                mem_fraction_static=args.mem_fraction_static,
-            )),
+            json.dumps(
+                dict(
+                    kv_pool="independent_draft" if draft else "independent_target",
+                    draft_algorithm=draft_algorithm,
+                    token_budget_source="native_memory_profile",
+                    max_total_tokens=None,
+                    allocated_tokens=self.runner.max_total_num_tokens,
+                    max_running_requests=self.runner.max_running_requests,
+                    context_capacity=self.capacity,
+                    mem_fraction_static=args.mem_fraction_static,
+                )
+            ),
             flush=True,
         )
         if ar_draft and not draft:
@@ -206,19 +213,26 @@ class NativeExecutor:
             from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
             get_context().override(
-                "sbo_spectre.ar_causal_verify", speculative_algorithm="DFLASH",
+                "sbo_spectre.ar_causal_verify",
+                speculative_algorithm="DFLASH",
                 speculative_num_draft_tokens=self.window,
                 speculative_num_steps=self.window - 1,
             )
             self.runner.spec_algorithm = SpeculativeAlgorithm.DFLASH
             if draft_algorithm == "eagle3":
-                cfg = json.loads((resolve_checkpoint(args.draft_model) / "config.json").read_text())
+                cfg = json.loads(
+                    (resolve_checkpoint(args.draft_model) / "config.json").read_text()
+                )
                 eagle_cfg = cfg.get("eagle_config") or {}
                 if not eagle_cfg.get("use_aux_hidden_state", True):
-                    raise ValueError("remote SBO-spectre requires EAGLE3 auxiliary features")
+                    raise ValueError(
+                        "remote SBO-spectre requires EAGLE3 auxiliary features"
+                    )
                 aux = self.runner.spec_aux_config
                 aux.eagle_use_aux_hidden_state = True
-                aux.eagle_aux_hidden_state_layer_ids = eagle_cfg.get("eagle_aux_hidden_state_layer_ids")
+                aux.eagle_aux_hidden_state_layer_ids = eagle_cfg.get(
+                    "eagle_aux_hidden_state_layer_ids"
+                )
         self.worker.init_attention_backends()
         if getattr(args, "execution_mode", "psd_tbo") in ("sbo_suffix", "sbo_spectre"):
             from .cuda_graph import enlarge_prefill_plan_workspace
@@ -315,7 +329,16 @@ class NativeExecutor:
         return rows, positions, locations
 
     def forward(
-        self, *, ids, starts, counts, tokens, prefill=False, draft=False, embeds=None
+        self,
+        *,
+        ids,
+        starts,
+        counts,
+        tokens,
+        prefill=False,
+        draft=False,
+        embeds=None,
+        tree=None,
     ):
         from sglang.srt.model_executor.forward_batch_info import (
             CaptureHiddenMode,
@@ -327,6 +350,11 @@ class NativeExecutor:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         rows, positions, locations = self.geometry(ids, starts, counts)
+        custom_mask = None
+        if tree is not None:
+            from .tree_execution import tree_attention_geometry
+
+            custom_mask, positions = tree_attention_geometry(tree, starts, counts)
         seq = [s + n for s, n in zip(starts, counts)] if prefill else starts
         # DFlash's uniform FlashInfer graph planner consumes final KV lengths
         # on the host, while generate_attn_arg_prefill adds the window to the
@@ -340,7 +368,7 @@ class NativeExecutor:
             else CaptureHiddenMode.FULL
         )
         layout = None
-        if not prefill and not draft:
+        if not prefill and not draft and tree is None:
             layout = RaggedVerifyLayout.from_verify_lens(
                 verify_lens_cpu=counts,
                 device=self.device,
@@ -361,9 +389,12 @@ class NativeExecutor:
                 draft_token_num=(
                     getattr(self, "query_token_num", self.window)
                     if draft
-                    else self.window
+                    else (max(counts) if tree is not None else self.window)
                 ),
                 ragged_verify_layout=layout,
+                custom_mask=custom_mask,
+                is_tree=tree is not None,
+                topk=2 if tree is not None else 1,
                 capture_hidden_mode=capture,
             )
         )
@@ -403,9 +434,21 @@ class NativeExecutor:
                 device=self.device,
                 dtype=torch.int32,
             )
+        if tree is not None:
+            from sglang.srt.speculative.block_tree_graph import prepare_tree_graph_batch
+
+            if not prepare_tree_graph_batch(
+                batch, self.runner.decode_cuda_graph_runner, counts
+            ):
+                batch.spec_info.ragged_verify_layout = (
+                    RaggedVerifyLayout.from_verify_lens(
+                        verify_lens_cpu=counts, device=self.device, grid=[sum(counts)]
+                    )
+                )
+            layout = batch.spec_info.ragged_verify_layout
         result = self.runner.forward(batch)
         self.last_graph = result.can_run_graph
-        self.last_graph_tokens = len(tokens)
+        self.last_graph_tokens = len(batch.input_ids)
         if self.graph_enabled and not prefill and not result.can_run_graph:
             raise RuntimeError(
                 "PSD decode CUDA Graph was enabled but this batch did not replay"
@@ -644,6 +687,7 @@ class RemoteDSparkDraftExecutor(RemoteDraftExecutor):
             resolve_runtime_config,
         )
         from sglang.srt.speculative.spec_tp_sync import SpecTpSync
+
         from .cuda_graph import ContextKVGraphs
 
         self.model = self.runner.model
@@ -670,18 +714,31 @@ class RemoteDSparkDraftExecutor(RemoteDraftExecutor):
             ),
             lm_head=RemoteLMHead(self.head),
         )
-        self.draft_head = DeepSpecDraftHead(
-            self.model,
-            self.window,
-            args.microbatch,
-            self.device,
-            SpecTpSync(get_tp_group()),
-        )
+        if self.tree_enabled:
+            from .tree_execution import DeepSpecTreeDraftHead
+
+            self.draft_head = DeepSpecTreeDraftHead(
+                self.model,
+                self.window,
+                args.microbatch,
+                self.device,
+                args,
+            )
+        else:
+            self.draft_head = DeepSpecDraftHead(
+                self.model,
+                self.window,
+                args.microbatch,
+                self.device,
+                SpecTpSync(get_tp_group()),
+            )
         self.sbo_spectre_draft = None
         if self.graph_enabled:
             self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
         self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
         self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+        if self.tree_enabled:
+            self.draft_head.init_tree_graphs()
         print(
             json.dumps(
                 dict(
@@ -720,6 +777,19 @@ class RemoteDSparkDraftExecutor(RemoteDraftExecutor):
             tokens=query.flatten(),
             draft=True,
         )
+        if self.tree_enabled:
+            from .tree_execution import tree_metadata
+
+            tree = self.draft_head.propose(
+                bonus,
+                None if self.last_graph else out.hidden_states,
+            )
+            metadata = tree_metadata(tree)
+            return dict(
+                tree=metadata,
+                confidence=metadata["survival"],
+                confidence_source=self.draft_head.confidence_source,
+            ), {"candidates": tree.tokens}
         if self.last_graph:
             proposed, scores = (
                 self.draft_head.proposed[: len(ids)],
@@ -765,8 +835,9 @@ class TargetExecutor(NativeExecutor):
             )
         packet = dict(op="draft", request_ids=ids, starts=[0] * len(ids), counts=counts)
         features = (
-            out.hidden_states.contiguous() if out.hidden_states is not None else
-            tokens.new_empty((sum(counts), 0), dtype=torch.bfloat16)
+            out.hidden_states.contiguous()
+            if out.hidden_states is not None
+            else tokens.new_empty((sum(counts), 0), dtype=torch.bfloat16)
         )
         return dict(
             ids=ids,
@@ -778,7 +849,9 @@ class TargetExecutor(NativeExecutor):
         )
 
     def _clip_keep(self, lane, keep, candidates, *, check_anchor=False):
-        if len(keep) != len(lane["ids"]) or any(not 1 <= k <= self.window for k in keep):
+        if len(keep) != len(lane["ids"]) or any(
+            not 1 <= k <= self.window for k in keep
+        ):
             raise ValueError("invalid remote keep lengths")
         if tuple(candidates.shape) != (len(keep), self.window):
             raise ValueError("invalid remote candidate shape")
@@ -812,11 +885,18 @@ class TargetExecutor(NativeExecutor):
             verify_start_ns=start_ns,
             verify_end_ns=end_ns,
             verify_graph_tokens=self.last_graph_tokens,
+            target_cuda_graph=self.last_graph,
             per_request_commits=commits,
             per_request_keep=keep,
         )
 
-    def verify(self, lane, keep, candidates):
+    def verify(self, lane, keep, candidates, tree_metadata=None):
+        if self.tree_enabled:
+            from .tree_execution import verify_tree
+
+            if tree_metadata is None:
+                raise ValueError("tree verify requires proposal topology metadata")
+            return verify_tree(self, lane, keep, candidates, tree_metadata)
         if not getattr(self, "execution_optimized", False):
             return self._verify_legacy(lane, keep, candidates)
         keep = self._clip_keep(lane, keep, candidates)
@@ -827,8 +907,12 @@ class TargetExecutor(NativeExecutor):
         )
         ar_draft = draft_algorithm(self) not in ("dflash", "dspark")
         commits, generated, bonus, features, inputs = self.verify_workspace.finish(
-            candidates, out.next_token_logits.argmax(-1), lane["bonus"],
-            out.hidden_states, keep, return_input_tokens=ar_draft,
+            candidates,
+            out.next_token_logits.argmax(-1),
+            lane["bonus"],
+            out.hidden_states,
+            keep,
+            return_input_tokens=ar_draft,
         )
         for output, addition in zip(lane["output"], generated):
             output.extend(addition)

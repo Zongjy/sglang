@@ -163,12 +163,18 @@ class TwoMicroBatchScheduler:
         self.pending_lane = None
         self.future = None
         self.turn = 0
-        self.cost = CostModel(profile) if profile else None
+        if profile and getattr(args, "tree_budget", 0):
+            from .tree_execution import TreeCostModel
+
+            self.cost = TreeCostModel(profile)
+        else:
+            self.cost = CostModel(profile) if profile else None
         # The sampler's own stop set, so a PSD request ends where the sglang
         # engine's would; only requests that did not ask for ignore_eos use it.
         self.eos_token_ids = frozenset(executor.runner.model_config.hf_eos_token_id)
         self.pending_had_prefill = False
         self.pending_choices = []
+        self.pending_verifies = []
         self.release_slots = []
         self.stopping = False
         self.confidence_source = None
@@ -179,10 +185,14 @@ class TwoMicroBatchScheduler:
             actual_commits=0,
             verify_positions=0,
             verify_graph_tokens=0,
+            target_cuda_graph_steps=0,
             keep_histogram={},
             cut_steps=0,
             trimmed_verify_positions=0,
             eligible_verify_positions=0,
+            draft_lane_calls={"0": 0, "1": 0},
+            draft_rpc_wall_overlap_steps=0,
+            draft_rpc_wall_overlap_ms=0.0,
         )
 
     def metrics(self):
@@ -193,6 +203,10 @@ class TwoMicroBatchScheduler:
             model=getattr(self.args, "model", None),
             draft_model=getattr(self.args, "draft_model", None),
             block_size=self.args.block_size,
+            tree_budget=getattr(self.args, "tree_budget", 0),
+            tree_policy=getattr(self.args, "tree_policy", None),
+            tree_cut_policy=getattr(self.args, "tree_cut_policy", "uniform-prefix"),
+            overlap_timer="target verify and draft RPC wall interval intersection; includes communication and queueing",
             dcut=getattr(self.args, "dcut", "off"),
             target_tp=getattr(self.args, "target_tp", None),
             draft_tp=1,
@@ -224,6 +238,15 @@ class TwoMicroBatchScheduler:
             response["target_rpc_end_ns"] - response["target_rpc_start_ns"]
         ) / 1e6
         self.stats["draft_rpc_ms"] += draft_ms
+        for begin, end in self.pending_verifies:
+            overlap_ns = max(
+                0,
+                min(end, response["target_rpc_end_ns"])
+                - max(begin, response["target_rpc_start_ns"]),
+            )
+            self.stats["draft_rpc_wall_overlap_steps"] += int(overlap_ns > 0)
+            self.stats["draft_rpc_wall_overlap_ms"] += overlap_ns / 1e6
+        self.pending_verifies = []
         choices, self.pending_choices = self.pending_choices, []
         if (
             self.cost is not None
@@ -266,7 +289,7 @@ class TwoMicroBatchScheduler:
         # Reserve each request's possible lifetime KV, including the verify
         # suffix and NativeExecutor.ensure_capacity's 64-token growth. This
         # host budget does not allocate any device KV before it is needed.
-        tokens = len(request["tokens"]) + request["limit"] + self.args.block_size
+        tokens = len(request["tokens"]) + request["limit"] + self.executor.window
         return ((tokens + 63) // 64) * 64
 
     def can_admit_next(self):
@@ -297,6 +320,7 @@ class TwoMicroBatchScheduler:
                 self.future = self.client.submit(packet, batch["tensors"])
             self.release_slots = []
             self.pending_lane = lane
+            self.stats["draft_lane_calls"][str(lane)] += 1
             self.pending_had_prefill = False
             return True
         return False
@@ -343,7 +367,7 @@ class TwoMicroBatchScheduler:
                     (request["correct"] + count) / count if count else None
                 ),
                 spec_dcut_keep_ratio=(
-                    request["kept"] / (count * self.args.block_size) if count else None
+                    request["kept"] / (count * self.executor.window) if count else None
                 ),
                 finish_reason=(
                     {"type": "length", "length": request["limit"]}
@@ -422,10 +446,30 @@ class TwoMicroBatchScheduler:
             batch["output_limits"] = [
                 self.members[slot]["limit"] for slot in batch["ids"]
             ]
-            limits = [
-                min(self.args.block_size, n - len(output))
+            remaining = [
+                n - len(output)
                 for n, output in zip(batch["output_limits"], batch["output"])
             ]
+            tree_metadata = response.get("tree")
+            if getattr(self.args, "tree_budget", 0):
+                if tree_metadata is None:
+                    raise RuntimeError("tree target received a chain proposal")
+                limits = (
+                    [
+                        1 + sum(d < available for d in depths[1:length])
+                        for depths, length, available in zip(
+                            tree_metadata["depths"],
+                            tree_metadata["node_lens"],
+                            remaining,
+                        )
+                    ]
+                    if self.cost is not None
+                    and getattr(self.args, "tree_cut_policy", "uniform-prefix")
+                    == "global"
+                    else list(tree_metadata["node_lens"])
+                )
+            else:
+                limits = [min(self.args.block_size, n) for n in remaining]
             decision = None
             context = sum(batch["prefix"]) / len(batch["ids"])
             if self.cost is not None:
@@ -435,18 +479,47 @@ class TwoMicroBatchScheduler:
                         if self.pending_lane is not None
                         else None
                     )
-                    decision = self.cost.select(
-                        response["confidence"],
-                        limits,
-                        context,
-                        peer,
-                        self.args.auto_overlap_margin,
-                    )
+                    if tree_metadata is not None:
+                        decision = self.cost.select_tree(
+                            tree_metadata,
+                            remaining,
+                            context,
+                            peer,
+                            self.args.auto_overlap_margin,
+                            policy=getattr(
+                                self.args, "tree_cut_policy", "uniform-prefix"
+                            ),
+                        )
+                    else:
+                        decision = self.cost.select(
+                            response["confidence"],
+                            limits,
+                            context,
+                            peer,
+                            self.args.auto_overlap_margin,
+                        )
                 decision = shared(decision, self.rank)
                 keep = decision["keep"]
             else:
-                keep = [self.args.block_size] * len(batch["ids"])
-            result = self.executor.verify(batch, keep, candidates)
+                keep = (
+                    list(tree_metadata["node_lens"])
+                    if tree_metadata is not None
+                    else [self.args.block_size] * len(batch["ids"])
+                )
+            if tree_metadata is not None:
+                if decision is not None:
+                    tree_metadata = dict(
+                        tree_metadata, selected_nodes=decision["selected_nodes"]
+                    )
+                result = self.executor.verify(
+                    batch, keep, candidates, tree_metadata=tree_metadata
+                )
+            else:
+                result = self.executor.verify(batch, keep, candidates)
+            if self.pending_lane is not None and self.pending_lane != lane:
+                self.pending_verifies.append(
+                    (result["verify_start_ns"], result["verify_end_ns"])
+                )
             self.confidence_source = response.get(
                 "confidence_source", self.confidence_source
             )
@@ -460,6 +533,9 @@ class TwoMicroBatchScheduler:
                 key = str(kept)
                 histogram[key] = histogram.get(key, 0) + 1
             self.stats["steps"] += 1
+            self.stats["target_cuda_graph_steps"] += int(
+                result.get("target_cuda_graph", False)
+            )
             self.stats["verify_wall_ms"] += result.get("verify_wall_ms", 0.0)
             self.stats["verify_positions"] += sum(result["per_request_keep"])
             self.stats["actual_commits"] += sum(result["per_request_commits"])

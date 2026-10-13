@@ -229,6 +229,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ):
         super().__init__(model_runner)
         self.record_nolora_graph = record_nolora_graph
+        from sglang.srt.speculative.block_tree_graph import target_tree_budget
+
+        self.tree_verify_budget = target_tree_budget(model_runner)
+        self.tree_verify_mode = self.tree_verify_budget > 0
+        if self.tree_verify_mode:
+            speculative_num_draft_tokens = self.tree_verify_budget
+            if (
+                "flashinfer"
+                not in type(attn_backend or model_runner.attn_backend).__name__.lower()
+                or get_parallel().enable_dp_attention
+                or self.pp_size != 1
+                or model_runner.lora_manager is not None
+                or get_exec().overlap.enable_two_batch_overlap
+            ):
+                raise ValueError(
+                    "tree target graphs require full-attention FlashInfer, TP only, without LoRA or internal two-batch overlap"
+                )
 
         # In-graph metadata prep: shared buffers -> in-graph private data
         self.in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
@@ -314,7 +331,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
 
         self.ragged_verify_mode = (
-            ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
+            (
+                self.tree_verify_mode
+                or ragged_verify_compact_graphs_enabled(
+                    self.model_runner.spec_algorithm
+                )
+            )
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
@@ -345,6 +367,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
+        if self.tree_verify_mode:
+            logger.info(
+                "Tree target graph geometry: proposal=%d, max_requests=%d, "
+                "max_verify_tokens=%d, logits_buffer_rows=%d",
+                self.tree_verify_budget,
+                self.max_bs,
+                self.max_num_token,
+                self.model_runner.graph_shared_output.max_rows,
+            )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
 
         # Init PDMux if needed
@@ -512,6 +543,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.shared_read_done_event = read_done
 
     def _build_ragged_verify_token_buckets(self) -> list[int]:
+        if self.tree_verify_mode:
+            from sglang.srt.speculative.block_tree_graph import (
+                target_tree_graph_max_tokens,
+                tree_token_buckets,
+            )
+
+            return tree_token_buckets(
+                self.capture_bs,
+                self.captured_req_width,
+                max_tokens=target_tree_graph_max_tokens(self.model_runner, self.max_bs),
+            )
         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
         assert buckets and buckets[0] > 0, f"{buckets=}"
         return buckets
@@ -633,6 +675,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return max(request_counts)
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if bool(getattr(forward_batch.spec_info, "is_tree", False)) != bool(
+            getattr(self, "tree_verify_mode", False)
+        ):
+            return False
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
             return False
@@ -1058,6 +1104,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # backend's `ForwardMetadata.out_cache_loc_full_physical` (-> KVWriteLoc.full_loc).
 
     def _capture_one_stream(self, stream_idx: Optional[int] = None) -> None:
+        if self.tree_verify_mode:
+            if envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get():
+                raise ValueError("tree graphs require compact capture layouts")
+            for count in reversed(self.capture_num_tokens):
+                self.capture_one_shape(
+                    self._ragged_capture_slots(count),
+                    self.model_runner.model.forward,
+                    stream_idx,
+                    num_tokens=count,
+                )
+            return
         avail_mem = get_available_gpu_memory(
             self.model_runner.device,
             self.model_runner.gpu_id,
@@ -1531,7 +1588,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 draft_token_num=self.captured_req_width,
                 custom_mask=(
                     None
-                    if (self.model_runner.is_draft_worker or not build_custom_mask)
+                    if (
+                        self.model_runner.is_draft_worker
+                        or (not build_custom_mask and not self.tree_verify_mode)
+                    )
                     else self.buffers.custom_mask
                 ),
                 capture_hidden_mode=(
@@ -1540,6 +1600,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     else CaptureHiddenMode.FULL
                 ),
                 ragged_verify_layout=self._capture_ragged_verify_layout(num_tokens),
+                is_tree=self.tree_verify_mode,
             )
 
         elif self.model_runner.spec_algorithm.is_ngram():

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Launch static DeepSpec b8 and profile its SPS table for compact scheduling.
+"""Launch DeepSpec b8 and profile its SPS table for compact scheduling.
 
 b8 means seven draft positions plus the anchor. The DSPARK execution path supports
 DSpark and DeepSpec DFlash (markov_rank=0) checkpoints via --draft-model. A table
 is bound to its target/draft models, TP layout and context length; it must be
 profiled again when these change. --dry-run only prints commands.
+--2d profiles a compact DSpark request-count x verify-budget grid and fits an
+additive cost model; no existing SPS table is needed. Without --2d, use the
+static one-dimensional sweep. Two-dimensional sampling requires a DSpark
+checkpoint with its trained confidence head.
 The native profiler records the batches that fit the server's KV capacity;
 inspect its manifest/rounds before using the table at larger concurrency.
 """
@@ -34,11 +38,25 @@ def batch_sizes(value):
     return values
 
 
+def budget_fractions(value):
+    try:
+        values = sorted({float(item) for item in value.split(",")})
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated fractions") from exc
+    if not values or any(not math.isfinite(item) or not 0 < item <= 1 for item in values):
+        raise argparse.ArgumentTypeError("budget fractions must be finite and in (0, 1]")
+    return values
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-model", default="Qwen/Qwen3-8B")
     parser.add_argument("--draft-model", default="deepseek-ai/dspark_qwen3_8b_block7")
     parser.add_argument("--gpus", default="0,1")
+    parser.add_argument("--2d", dest="two_dimensional", action="store_true",
+                        help="Profile a compact request-count x budget grid without an existing SPS table")
+    parser.add_argument("--fracs", type=budget_fractions,
+                        help="Comma-separated extra-token budget fractions; implies --2d (default: 0.125,0.25,0.5,0.75,1)")
     parser.add_argument("--batch-size", type=batch_sizes, default=batch_sizes("1,2,4,8,16,32,64,128"),
                         help="Comma-separated running-request counts; max sets server and graph capacity")
     parser.add_argument("--input-len", type=int, default=2048)
@@ -58,6 +76,9 @@ def parse_args(argv=None):
                         help="New SPS JSON path; default includes draft, target, b8, TP, context and a unique UTC timestamp")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    args.two_dimensional = args.two_dimensional or args.fracs is not None
+    if args.two_dimensional and args.fracs is None:
+        args.fracs = budget_fractions("0.125,0.25,0.5,0.75,1")
     if any(value < 1 for value in (args.input_len, args.min_steady_steps, args.repeats,
                                   args.startup_timeout, args.case_timeout)):
         parser.error("length, step/repeat counts and timeouts must be positive")
@@ -76,7 +97,8 @@ def parse_args(argv=None):
         draft = re.sub(r"[^a-z0-9]+", "_", args.draft_model.rstrip("/").rsplit("/", 1)[-1].lower()).strip("_")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         args.output = launch.BENCH / "results" / (
-            f"{draft}_{model}_b8_tp{len(devices)}_ctx{args.input_len}_sps_{stamp}.json"
+            f"{draft}_{model}_b8_tp{len(devices)}_ctx{args.input_len}_sps_"
+            f"{'2d_' if args.two_dimensional else ''}{stamp}.json"
         )
     args.output = args.output.expanduser().resolve()
     if args.output.suffix != ".json":
@@ -100,11 +122,13 @@ def build_plan(args):
             "--speculative-draft-model-path", args.draft_model,
             "--speculative-dspark-block-size", "7",
             "--speculative-num-draft-tokens", "8",
+            # SPS rounds must admit the full requested batch, including tail slots.
+            "--min-free-slots-delay", "1",
             "--context-length", str(args.input_len + max_tokens + 8 + 256),
         ),
         # fetch_server_context in the native profiler requires all three.
         env=(
-            ("SGLANG_RAGGED_VERIFY_MODE", "static"),
+            ("SGLANG_RAGGED_VERIFY_MODE", "compact" if args.two_dimensional else "static"),
             ("SGLANG_SIMULATE_ACC_LEN", "1"),
             ("SGLANG_DSPARK_ENABLE_SPS_RECORD", "1"),
         ),
@@ -123,6 +147,7 @@ def build_plan(args):
             args.python_bin, "-m", "sglang.benchmark.dspark_sps_profiler", "all",
             "--base-url", launch.base_url(settings),
             "--batch-size", *(str(size) for size in args.batch_size),
+            *(("--fracs", *(str(frac) for frac in args.fracs)) if args.two_dimensional else ()),
             "--input-len", str(args.input_len), "--temperature", "0",
             "--min-steady-steps", str(args.min_steady_steps),
             "--min-steady-seconds", str(args.min_steady_seconds),
@@ -156,7 +181,8 @@ def main():
     plan = launch.commands(method, settings, max(args.batch_size), directory=work)
     print(f"Output: {args.output}", flush=True)
     print(f"Table binding: target={args.target_model}, draft={args.draft_model}, "
-          f"verify_window=8, TP={len(args.gpus.split(','))}, context={args.input_len}", flush=True)
+          f"verify_window=8, TP={len(args.gpus.split(','))}, context={args.input_len}, "
+          f"mode={'compact/2d' if args.two_dimensional else 'static/1d'}", flush=True)
     print(f"Logs: {work} (client.log contains profiler output)", flush=True)
     for command in (*plan, profiler):
         print(f"cd {command.cwd} && {launch.format_command(command)}", flush=True)
@@ -185,7 +211,7 @@ def main():
         speculative_algorithm="DSPARK",
         speculative_dspark_block_size=7,
         verify_num_draft_tokens=8,
-        ragged_verify_mode="static",
+        ragged_verify_mode="compact" if args.two_dimensional else "static",
     )
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 

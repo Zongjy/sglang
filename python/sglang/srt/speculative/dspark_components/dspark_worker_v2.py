@@ -210,6 +210,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.speculative_num_draft_tokens = self.verify_num_draft_tokens
         self._mask_token_id = runtime_config.mask_token_id
 
+        self._tree_decoder = None
+        if get_spec().speculative_tree_budget:
+            from sglang.srt.speculative.dspark_components.dspark_tree import (
+                BlockTreeDecoder,
+            )
+
+            self._tree_decoder = BlockTreeDecoder(self)
+
         parallel = get_parallel()
         self._tp_sync = SpecTpSync(
             parallel.attn_tp_group
@@ -308,6 +316,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._verify_planner.is_compact_mode
             and self._decode_graph_allowed
             and is_cuda()
+            and self._tree_decoder is None
         ):
             self._verify_epilogue = DsparkVerifyEpilogue(
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
@@ -466,8 +475,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            if self._tree_decoder is not None:
+                self._tree_decoder.init_tree_graphs()
 
     def _maybe_build_draft_sampler(self, *, available_memory_gb: float):
+        if self._tree_decoder is not None:
+            # The tree consumes backbone logits, so skip the unused chain head.
+            return None
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
             gamma=self.gamma,
@@ -500,6 +514,15 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def clear_info_records(self) -> None:
         self._observers.clear_info_records()
+
+    def validate_tree_profile_case(self, config) -> None:
+        if self._tree_decoder is None:
+            raise ValueError("tree profile controls require a native tree decoder")
+        self._tree_decoder.validate_profile_case(config)
+
+    def set_tree_profile_case(self, config) -> None:
+        self.validate_tree_profile_case(config)
+        self._tree_decoder.set_profile_case(config)
 
     def block_accept_estimate_log_suffix(self) -> Optional[str]:
         return self._observers.block_accept_estimate_log_suffix()
@@ -658,6 +681,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _forward_decode(
         self, batch: ScheduleBatch, on_publish, grammar_barrier=None
     ) -> GenerationBatchResult:
+        if self._tree_decoder is not None and not batch.forward_mode.is_idle():
+            return self._tree_decoder.decode(batch, on_publish=on_publish)
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
         draft_input = batch.spec_info

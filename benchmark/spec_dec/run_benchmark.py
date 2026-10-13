@@ -14,6 +14,7 @@ sharing `--output-root`; the collector reads the whole root either way.
 import argparse
 import csv
 import json
+import math
 import os
 import subprocess
 import sys
@@ -96,6 +97,38 @@ def parse_args(argv=None):
         type=Path,
         help="Optional DSpark confidence calibration table",
     )
+    what.add_argument(
+        "--tree-budgets",
+        type=int_tuple,
+        default=(8, 16, 32),
+        help="Root-inclusive node budgets; each expands into a distinct method",
+    )
+    what.add_argument("--tree-branch-cap", type=int, default=4)
+    what.add_argument(
+        "--tree-policy",
+        choices=("best-first", "chain-preserving"),
+        default="best-first",
+    )
+    what.add_argument(
+        "--tree-cut-policy",
+        choices=("uniform-prefix", "global"),
+        default="uniform-prefix",
+        help="Uniform prefix for stages 2/3; global is a separate PSD tree-cut ablation",
+    )
+    what.add_argument("--tree-calibration-a", type=float, default=1.0)
+    what.add_argument("--tree-calibration-b", type=float, default=0.0)
+    what.add_argument(
+        "--tree-build-cuda-graph",
+        action="store_true",
+        help="Capture tree shaping; target tree verification uses decode CUDA Graphs by default",
+    )
+    what.add_argument(
+        "--tree-cost-table",
+        type=Path,
+        help="Native tree profile for a single drafter; rejects legacy chain tables",
+    )
+    what.add_argument("--dflash-tree-cost-table", type=Path)
+    what.add_argument("--dspark-tree-cost-table", type=Path)
 
     where = parser.add_argument_group("where the engines run")
     where.add_argument(
@@ -154,6 +187,14 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     args.methods = split(args.methods)
     args.datasets = split(args.datasets)
+    if not args.concurrency or any(c < 1 for c in args.concurrency):
+        parser.error("concurrency must contain positive integers")
+    if (
+        not math.isfinite(args.tree_calibration_a)
+        or args.tree_calibration_a <= 0
+        or not math.isfinite(args.tree_calibration_b)
+    ):
+        parser.error("tree calibration requires finite a > 0 and finite b")
     return args
 
 
@@ -170,6 +211,17 @@ def method_options(args):
         dspark_model=args.dspark_model,
         dspark_sps_table=args.dspark_sps_table,
         dspark_confidence_sts=args.dspark_confidence_sts,
+        tree_budgets=args.tree_budgets,
+        tree_branch_cap=args.tree_branch_cap,
+        tree_policy=args.tree_policy,
+        tree_cut_policy=args.tree_cut_policy,
+        tree_calibration_a=args.tree_calibration_a,
+        tree_calibration_b=args.tree_calibration_b,
+        tree_build_cuda_graph=args.tree_build_cuda_graph,
+        dflash_tree_cost_table=args.dflash_tree_cost_table or args.tree_cost_table,
+        dspark_tree_cost_table=args.dspark_tree_cost_table or args.tree_cost_table,
+        target_model=args.target_model,
+        target_tp=len(args.gpus.split(",")),
     )
 
 

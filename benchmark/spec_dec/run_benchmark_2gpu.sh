@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seven DeepSpec methods by default, two GPU layouts, one output root.
+# Equal total GPU budgets: native TP2 versus PSD target TP1 + draft GPU1.
 #
 # sglang families use target TP 2 on GPUs 0,1.
 # PSD families use a TP 1 target on GPU 0 and a drafter on GPU 1.
@@ -11,16 +11,29 @@
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh dflash-tbo-cut dspark-tbo-cut
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh --methods dflash-tbo-cut,dspark-tbo-cut --dry-run
+# Native chain cut needs --dflash-sps-table / --dspark-sps-table.
+# Native tree cut needs --dflash-tree-cost-table / --dspark-tree-cost-table.
+# Tree defaults: budgets 8,16,32; branch cap 4; best-first; uniform-prefix cut.
+# Target verify graphs are on; add --tree-build-cuda-graph for tree shaping.
+# Cost tables must match the proposal budgets and tree-build graph setting.
 SGLANG_METHODS=(
   ar
   dflash
   dflash-cut
   dspark
   dspark-cut
+  dflash-tree
+  dspark-tree
+  dflash-tree-cut
+  dspark-tree-cut
 )
 PSD_METHODS=(
   dflash-tbo-cut
   dspark-tbo-cut
+  dflash-tree-tbo
+  dspark-tree-tbo
+  dflash-tree-tbo-cut
+  dspark-tree-tbo-cut
 )
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -32,7 +45,7 @@ export PYTHONUNBUFFERED=1
 
 is_family() {
   case "$1" in
-    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tbo-cut|dspark-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
+    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
       return 0
       ;;
   esac
@@ -53,7 +66,11 @@ while [[ $# -gt 0 ]]; do
       selected+=("${parts[@]}")
       shift
       ;;
-    --dry-run|--resume|--no-plot|--disable-target-cuda-graph|--disable-draft-cuda-graph)
+    --gpus|--draft-gpus|--gpus=*|--draft-gpus=*)
+      echo "this wrapper fixes two total GPUs: native 0,1; PSD target 0 plus draft 1; use run_benchmark.py for another equal-budget layout" >&2
+      exit 1
+      ;;
+    --dry-run|--resume|--no-plot|--disable-target-cuda-graph|--disable-draft-cuda-graph|--tree-build-cuda-graph)
       forward+=("$1")
       shift
       ;;
@@ -85,10 +102,10 @@ psd=()
 for method in "${selected[@]}"; do
   [[ -z "$method" ]] && continue
   case "$method" in
-    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut)
+    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut)
       sglang+=("$method")
       ;;
-    dflash-tbo-cut|dspark-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
+    dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
       psd+=("$method")
       ;;
     *)

@@ -8,7 +8,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=["target", "draft"], required=True)
     parser.add_argument(
-        "--execution-mode", choices=["psd_tbo", "sbo_suffix", "sbo_spectre"], default="psd_tbo"
+        "--execution-mode",
+        choices=["psd_tbo", "sbo_suffix", "sbo_spectre"],
+        default="psd_tbo",
     )
     parser.add_argument("--host", required=True, help="target's RDMA address")
     parser.add_argument("--port", type=int, default=32580)
@@ -23,6 +25,27 @@ def parse_args():
         default="dflash",
     )
     parser.add_argument("--block-size", type=int)
+    parser.add_argument(
+        "--tree-budget",
+        type=int,
+        default=0,
+        help="root-inclusive tree verify nodes; 0 keeps chain drafting",
+    )
+    parser.add_argument("--tree-branch-cap", type=int, default=None)
+    parser.add_argument(
+        "--tree-policy",
+        choices=["best-first", "chain-preserving"],
+        default="best-first",
+    )
+    parser.add_argument("--tree-preserve-chain", action="store_true")
+    parser.add_argument("--tree-build-cuda-graph", action="store_true")
+    parser.add_argument(
+        "--tree-cut-policy",
+        choices=["uniform-prefix", "global"],
+        default="uniform-prefix",
+    )
+    parser.add_argument("--tree-calibration-a", type=float, default=1.0)
+    parser.add_argument("--tree-calibration-b", type=float, default=0.0)
     parser.add_argument("--max-running-requests", type=int, required=True)
     parser.add_argument("--dcut", choices=["off", "auto"])
     parser.add_argument("--context-capacity", type=int, required=True)
@@ -87,7 +110,9 @@ def parse_args():
         else (
             16
             if args.draft_algorithm == "dflash"
-            else 8 if args.draft_algorithm == "dspark" else 4
+            else 8
+            if args.draft_algorithm == "dspark"
+            else 4
         )
     )
     if args.draft_algorithm == "dspark" and args.execution_mode != "psd_tbo":
@@ -96,6 +121,38 @@ def parse_args():
         args.execution_mode != "sbo_spectre" or args.dcut not in (None, "off")
     ):
         parser.error("AR drafters currently support SBO-spectre with --dcut off only")
+    if args.tree_preserve_chain:
+        args.tree_policy = "chain-preserving"
+    if args.tree_budget:
+        import math
+
+        if (
+            args.tree_budget < 1
+            or args.draft_algorithm != "dspark"
+            or args.execution_mode != "psd_tbo"
+        ):
+            parser.error(
+                "tree requires --draft-algorithm dspark and --execution-mode psd_tbo; budget includes root"
+            )
+        if args.tree_branch_cap is not None and args.tree_branch_cap < 1:
+            parser.error("tree branch cap must be positive")
+        if (
+            not math.isfinite(args.tree_calibration_a)
+            or args.tree_calibration_a <= 0
+            or not math.isfinite(args.tree_calibration_b)
+        ):
+            parser.error("tree calibration requires finite a > 0 and finite b")
+        if (
+            args.tree_policy == "chain-preserving"
+            and args.tree_budget < args.block_size
+        ):
+            parser.error(
+                "chain-preserving tree budget must cover the checkpoint chain including root"
+            )
+        if args.context_capacity <= args.tree_budget:
+            parser.error("context capacity must exceed the root-inclusive tree budget")
+    elif args.tree_budget < 0:
+        parser.error("tree budget must be nonnegative")
     args.dcut = args.dcut or ("auto" if args.execution_mode == "sbo_suffix" else "off")
     if args.execution_mode == "sbo_suffix" and args.dcut != "auto":
         parser.error("SBO-suffix requires --dcut auto")

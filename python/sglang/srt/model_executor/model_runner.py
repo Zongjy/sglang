@@ -839,6 +839,16 @@ class ModelRunner:
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
         draft_token_counts = [max_speculative_num_draft_tokens()]
+        from sglang.srt.speculative.block_tree_graph import (
+            target_tree_budget,
+            target_tree_graph_max_tokens,
+        )
+
+        if tree_budget := target_tree_budget(self):
+            # Target tree logits follow the post-cut query envelope. Draft
+            # runners retain their own checkpoint-depth sizing below.
+            capture_bs, _ = get_batch_sizes_to_capture(self, tree_budget)
+            return target_tree_graph_max_tokens(self, max(capture_bs))
         if spec.speculative_adaptive:
             draft_token_counts.extend(
                 steps + 1

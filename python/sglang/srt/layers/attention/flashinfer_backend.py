@@ -1257,6 +1257,8 @@ class FlashInferAttnBackend(AttentionBackend):
         layout = getattr(spec_info, "ragged_verify_layout", None)
         # Several token tiers can have the same number of request slots.
         # Each needs its own capture-stable wrapper and host plan state.
+        if getattr(spec_info, "is_tree", False):
+            return ("tree", layout.graph_num_tokens if layout is not None else bs)
         return ("ragged", layout.graph_num_tokens) if layout is not None else bs
 
     def _prepare_cuda_graph_metadata(

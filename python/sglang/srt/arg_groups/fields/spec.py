@@ -114,6 +114,52 @@ class Spec(msgspec.Struct):
         "constant-SPS table: the budget degenerates to verify-all (zero throughput "
         "gain by itself).",
     ] = None
+    speculative_tree_budget: A[
+        int,
+        "DeepSpec block-tree verification node budget including the anchor. "
+        "0 keeps chain decoding; independent of checkpoint draft depth.",
+    ] = 0
+    speculative_tree_branch_cap: A[
+        int, "Maximum children per parent in greedy block-tree drafting."
+    ] = 4
+    speculative_tree_policy: A[
+        str,
+        Arg(
+            help="Block-tree expansion policy.",
+            choices=["best-first", "chain-preserving"],
+        ),
+    ] = "best-first"
+    speculative_tree_calibration_a: A[
+        float, "Slope of the block-tree edge acceptance Platt calibration."
+    ] = 1.0
+    speculative_tree_calibration_b: A[
+        float, "Intercept of the block-tree edge acceptance Platt calibration."
+    ] = 0.0
+    speculative_tree_cut_mode: A[
+        str,
+        Arg(help="Block-tree budget selection.", choices=["off", "auto"]),
+    ] = "off"
+    speculative_tree_cost_table_path: A[
+        Optional[str], "Tree-specific measured native cost table for tree cut."
+    ] = None
+    speculative_tree_profile: A[
+        bool, "Log synchronized block-tree stage timings for offline cost profiling."
+    ] = False
+    speculative_tree_verify_cap: A[
+        int,
+        "Fixed root-inclusive verify cap for tree ablations/profiling; 0 uses the full tree.",
+    ] = 0
+    speculative_tree_graph_max_tokens: A[
+        int,
+        "Maximum total query tokens captured by native tree target verify CUDA graphs. "
+        "0 uses max graph batch size times the fixed verify cap, or the full proposal "
+        "when no fixed cap is set. Profiling sets this from all planned windows. "
+        "Automatic tree cut restricts choices to the captured token range.",
+    ] = 0
+    speculative_tree_build_cuda_graph: A[
+        bool,
+        "Capture the tensor-only block-tree builder independently of the backbone.",
+    ] = False
     speculative_dspark_confidence_sts_path: A[
         Optional[str],
         "DSPARK only. Optional path to a per-position STS (sequential temperature "

@@ -33,8 +33,18 @@ FAMILIES = (
     "dflash-cut",
     "dspark",
     "dspark-cut",
+    "dflash-tbo",
+    "dspark-tbo",
     "dflash-tbo-cut",
     "dspark-tbo-cut",
+    "dflash-tree",
+    "dspark-tree",
+    "dflash-tree-cut",
+    "dspark-tree-cut",
+    "dflash-tree-tbo",
+    "dspark-tree-tbo",
+    "dflash-tree-tbo-cut",
+    "dspark-tree-tbo-cut",
     "sbo_spectre-standalone",
     "sbo_spectre-eagle3",
 )
@@ -82,6 +92,17 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     dspark_model: str = "deepseek-ai/dspark_qwen3_8b_block7"
     dspark_sps_table: Path | None = None
     dspark_confidence_sts: Path | None = None
+    tree_budgets: tuple[int, ...] = (8, 16, 32)
+    tree_branch_cap: int = 4
+    tree_policy: str = "best-first"
+    tree_cut_policy: str = "uniform-prefix"
+    tree_calibration_a: float = 1.0
+    tree_calibration_b: float = 0.0
+    tree_build_cuda_graph: bool = False
+    dflash_tree_cost_table: Path | None = None
+    dspark_tree_cost_table: Path | None = None
+    target_model: str = "Qwen/Qwen3-8B"
+    target_tp: int = 2
 
 
 def _prompts(path, conversation_only=False):
@@ -139,9 +160,9 @@ def _draft_tokens(family, options):
         return options.standalone_draft_tokens
     if family in ("eagle3", "sbo_spectre-eagle3"):
         return options.eagle3_draft_tokens
-    if family in ("dflash", "dflash-cut", "dflash-tbo-cut"):
+    if family.startswith("dflash"):
         return options.dflash_draft_tokens
-    if family in ("dspark", "dspark-cut", "dspark-tbo-cut"):
+    if family.startswith("dspark"):
         return options.dspark_draft_tokens
     raise ValueError(f"unknown method family: {family}")
 
@@ -217,9 +238,136 @@ def _sglang_args(family, options):
     return args
 
 
+def _tree_methods(family, options):
+    """Expand root-inclusive tree budgets into distinct, resumable points."""
+    model_kind = family.split("-", 1)[0]
+    remote = "-tbo" in family
+    cut = family.endswith("-cut")
+    tokens = _draft_tokens(family, options)
+    model = options.dflash_model if model_kind == "dflash" else options.dspark_model
+    if not options.tree_budgets or len(set(options.tree_budgets)) != len(
+        options.tree_budgets
+    ):
+        raise ValueError("tree budgets must be nonempty and unique")
+    if any(budget < 2 for budget in options.tree_budgets):
+        raise ValueError("tree budgets include the root and must be >= 2")
+    if any(budget < tokens for budget in options.tree_budgets):
+        raise ValueError(
+            "native proposal tree budgets must cover draft depth + anchor; "
+            "use the profiler's fixed verify cap to measure smaller verification windows"
+        )
+    if options.tree_branch_cap < 1 or options.tree_policy not in (
+        "best-first",
+        "chain-preserving",
+    ):
+        raise ValueError("invalid tree branch cap or policy")
+    if options.tree_cut_policy not in ("uniform-prefix", "global"):
+        raise ValueError("invalid tree cut policy")
+    if options.tree_cut_policy == "global" and not (remote and cut):
+        raise ValueError(
+            "global tree cut policy is only supported by PSD tree-cut methods"
+        )
+    table_path = None
+    if cut and not remote:
+        table = (
+            options.dflash_tree_cost_table
+            if model_kind == "dflash"
+            else options.dspark_tree_cost_table
+        )
+        table_path = _tree_cost_table(table, family, options, model, tokens)
+    for budget in options.tree_budgets:
+        label = f"{model_kind}+tree{budget}+{options.tree_policy}+k{options.tree_branch_cap}+verifygraph"
+        if options.tree_build_cuda_graph:
+            label += "+buildgraph"
+        if options.tree_calibration_a != 1.0 or options.tree_calibration_b != 0.0:
+            label += (
+                f"+cal{options.tree_calibration_a:g}_{options.tree_calibration_b:g}"
+            )
+        label += ("+tbo" if remote else "") + ("+cut" if cut else "")
+        if options.tree_cut_policy == "global":
+            label += "+global"
+        prefix = "--tree-" if remote else "--speculative-tree-"
+        tree_args = (
+            prefix + "budget",
+            str(budget),
+            prefix + "branch-cap",
+            str(options.tree_branch_cap),
+            prefix + "policy",
+            options.tree_policy,
+            prefix + "calibration-a",
+            str(options.tree_calibration_a),
+            prefix + "calibration-b",
+            str(options.tree_calibration_b),
+        )
+        if options.tree_build_cuda_graph:
+            tree_args += (prefix + "build-cuda-graph",)
+        if remote:
+            args = tree_args + (
+                "--dcut",
+                "auto" if cut else "off",
+                "--tree-cut-policy",
+                options.tree_cut_policy,
+            )
+        else:
+            args = (
+                _sglang_args(model_kind, options)
+                + tree_args
+                + (
+                    "--speculative-tree-cut-mode",
+                    "auto" if cut else "off",
+                    "--attention-backend",
+                    "flashinfer",
+                )
+            )
+            if table_path:
+                args += ("--speculative-tree-cost-table-path", table_path)
+        yield Method(
+            name=label,
+            engine="psd" if remote else "sglang",
+            execution_mode="psd_tbo" if remote else None,
+            draft_algorithm="dspark",
+            draft_model=model,
+            draft_tokens=tokens,
+            # Tree verification owns its physical cap and ancestor mask; this
+            # chain-only layout setting also satisfies the DFlash planner guard.
+            args=args,
+            env=() if remote else (("SGLANG_RAGGED_VERIFY_MODE", "static"),),
+        )
+
+
+def _tree_cost_table(table, family, options, draft_model, tokens):
+    """Tree profiles are a separate schema; chain SPS tables are never reused."""
+    if table is None or not table.is_file():
+        raise ValueError(
+            f"{family} requires a tree cost table; use --{family.split('-')[0]}-tree-cost-table"
+        )
+    from sglang.srt.speculative.block_tree_cost import load_tree_cost_table
+
+    expected = {
+        "model": options.target_model,
+        "draft_model": draft_model,
+        "gamma": tokens - 1,
+        "target_tp": options.target_tp,
+        "executor": "native",
+        "policy": options.tree_policy,
+        "branch_cap": options.tree_branch_cap,
+        "calibration_a": options.tree_calibration_a,
+        "calibration_b": options.tree_calibration_b,
+        "backend": "flashinfer",
+        "root_inclusive": True,
+        "tree_build_cuda_graph": options.tree_build_cuda_graph,
+        "target_verify": "custom_mask_cuda_graph_v1",
+    }
+    for budget in options.tree_budgets:
+        load_tree_cost_table(
+            table, expected_metadata={**expected, "tree_budget": budget}
+        )
+    return str(table.resolve())
+
+
 def _method(family, options):
-    if family in ("dflash-tbo-cut", "dspark-tbo-cut"):
-        model_kind = family.removesuffix("-tbo-cut")
+    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut"):
+        model_kind = family.split("-", 1)[0]
         tokens = _draft_tokens(family, options)
         if tokens < 2:
             raise ValueError(
@@ -235,7 +383,7 @@ def _method(family, options):
                 options.dflash_model if model_kind == "dflash" else options.dspark_model
             ),
             draft_tokens=tokens,
-            args=("--dcut", "auto"),
+            args=("--dcut", "auto" if family.endswith("-cut") else "off"),
         )
     if family in ("sbo_spectre-standalone", "sbo_spectre-eagle3"):
         algorithm = family.removeprefix("sbo_spectre-")
@@ -285,7 +433,12 @@ def methods(names, options):
     unknown = [name for name in names if name not in FAMILIES]
     if unknown:
         raise ValueError(f"unknown method family: {', '.join(unknown)}")
-    table = [_method(family, options) for family in names]
+    table = []
+    for family in names:
+        if "-tree" in family:
+            table.extend(_tree_methods(family, options))
+        else:
+            table.append(_method(family, options))
     labels = [method.name for method in table]
     if len(set(labels)) != len(labels):
         raise ValueError(f"duplicate method labels: {sorted(labels)}")

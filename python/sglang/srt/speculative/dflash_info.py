@@ -49,6 +49,9 @@ class DFlashVerifyInput(SpecInput):
     # Committed/live lengths before the verify caller temporarily expands
     # batch.seq_lens_cpu to the target-attention KV lengths.
     live_seq_lens_cpu: Optional[torch.Tensor] = None
+    # Tree masks require a separate graph family; chain captures are incompatible
+    # even when the live node count happens to equal the captured chain width.
+    is_tree: bool = False
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
@@ -169,22 +172,31 @@ class DFlashVerifyInput(SpecInput):
             # device-to-device refresh copy.
             kv_indices = kv_indices_buf
         else:
-            kv_indices = torch.empty(
+            kv_indices = (torch.zeros if self.is_tree else torch.empty)(
                 paged_kernel_lens_sum + kv_indices_extra,
                 dtype=torch.int32,
                 device=device,
             )
+        read_lens = paged_kernel_lens
+        if self.is_tree and self.ragged_verify_layout is not None:
+            live = self.ragged_verify_layout.verify_lens
+            live = torch.nn.functional.pad(live, (0, bs - live.numel()))
+            # The full indptr includes padded query/KV rows, but only prefix +
+            # live tree nodes own real allocations. Leave all extra indices 0.
+            read_lens = paged_kernel_lens - verify_lens + live
+            if kv_indices_buf is not None:
+                kv_indices.zero_()
         create_flashinfer_kv_indices_triton[(bs,)](
             req_to_token,
             req_pool_indices,
-            paged_kernel_lens,
+            read_lens,
             cum_kv_seq_len,
             kv_start_idx,
             kv_indices,
             req_to_token.size(1),
         )
         mask = self.custom_mask
-        if mask is not None:
+        if mask is not None and not self.is_tree:
             mask_numel = (
                 paged_kernel_lens_sum * self.draft_token_num
                 + (self.draft_token_num**2) * bs

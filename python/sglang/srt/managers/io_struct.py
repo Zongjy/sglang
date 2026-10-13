@@ -2113,8 +2113,8 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    # Scheduler knobs plus the validated, idle-only block-tree profile command.
+    server_args: Dict[str, Union[int, float, None, Dict[str, Union[str, int]]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):

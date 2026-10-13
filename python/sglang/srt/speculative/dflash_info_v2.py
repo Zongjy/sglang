@@ -139,7 +139,10 @@ class DFlashDraftInputV2(SpecInput):
         nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
 
         # For DFLASH, each decode step needs a fixed-size verify block.
-        block_size = int(get_spec().speculative_num_draft_tokens)
+        block_size = max(
+            int(get_spec().speculative_num_draft_tokens),
+            int(get_spec().speculative_tree_budget),
+        )
         if block_size <= 0:
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."

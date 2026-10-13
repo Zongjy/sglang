@@ -25,6 +25,60 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _validate_block_tree(cfg) -> None:
+    budget = int(cfg.speculative_tree_budget)
+    if budget < 0 or budget == 1:
+        raise ValueError(
+            "--speculative-tree-budget must be 0 (chain) or >= 2 including anchor"
+        )
+    if cfg.speculative_tree_branch_cap < 1:
+        raise ValueError("--speculative-tree-branch-cap must be positive")
+    if (
+        not math.isfinite(cfg.speculative_tree_calibration_a)
+        or cfg.speculative_tree_calibration_a <= 0
+    ):
+        raise ValueError("--speculative-tree-calibration-a must be finite and positive")
+    if not math.isfinite(cfg.speculative_tree_calibration_b):
+        raise ValueError("--speculative-tree-calibration-b must be finite")
+    if cfg.speculative_tree_graph_max_tokens < 0:
+        raise ValueError("--speculative-tree-graph-max-tokens must be nonnegative")
+    if not budget:
+        if (
+            cfg.speculative_tree_cut_mode != "off"
+            or cfg.speculative_tree_profile
+            or cfg.speculative_tree_verify_cap
+            or cfg.speculative_tree_graph_max_tokens
+        ):
+            raise ValueError("tree cut/profiling requires --speculative-tree-budget")
+        return
+    if cfg.speculative_algorithm != "DSPARK":
+        raise ValueError(
+            "block trees require DSPARK (DeepSpec DFlash rank-zero or DSpark checkpoint)"
+        )
+    if (
+        cfg.speculative_dflash_dcut_mode != "off"
+        or cfg.speculative_dspark_sps_table_path
+    ):
+        raise ValueError(
+            "tree verification needs its own cost table; disable chain cut/SPS flags"
+        )
+    if (
+        cfg.speculative_tree_cut_mode == "auto"
+        and not cfg.speculative_tree_cost_table_path
+    ):
+        raise ValueError(
+            "tree cut requires --speculative-tree-cost-table-path profiled for this tree executor"
+        )
+    if not 0 <= cfg.speculative_tree_verify_cap <= budget:
+        raise ValueError(
+            "--speculative-tree-verify-cap must be between 0 and tree budget"
+        )
+    if cfg.speculative_tree_verify_cap and cfg.speculative_tree_cut_mode != "off":
+        raise ValueError(
+            "fixed tree verify cap and automatic tree cut are mutually exclusive"
+        )
+
+
 def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.device != "cpu" or cfg.disable_overlap_schedule:
@@ -151,6 +205,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             )
 
     _validate_dflash_draft_request_ratio(cfg)
+    _validate_block_tree(cfg)
     if cfg.speculative_dflash_dcut_mode != "off":
         _validate_dflash_dcut(cfg)
 

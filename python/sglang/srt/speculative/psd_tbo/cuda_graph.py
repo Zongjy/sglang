@@ -8,9 +8,7 @@ import torch.nn.functional as F
 
 def batch_buckets(count):
     """Power-of-two batch sizes up to `count`, plus `count` itself."""
-    return sorted(
-        {count} | {2**i for i in range(count.bit_length()) if 2**i <= count}
-    )
+    return sorted({count} | {2**i for i in range(count.bit_length()) if 2**i <= count})
 
 
 def capture_cuda_buckets(device, grid, make_state):
@@ -82,7 +80,13 @@ def execution_config(args):
             else "gpu_commit"
         ),
         target_verify=(
-            "eager"
+            (
+                "tree_custom_mask_eager"
+                if getattr(args, "disable_target_cuda_graph", False)
+                else "tree_custom_mask_cuda_graph"
+            )
+            if getattr(args, "tree_budget", 0)
+            else "eager"
             if getattr(args, "disable_target_cuda_graph", False)
             else "cuda_graph"
         ),
@@ -105,6 +109,14 @@ def execution_config(args):
             )
         ),
         prefill="eager",
+        tree_budget=getattr(args, "tree_budget", 0),
+        tree_policy=getattr(args, "tree_policy", None),
+        tree_branch_cap=getattr(args, "tree_branch_cap", None),
+        tree_shaping=(
+            "cuda_graph" if getattr(args, "tree_build_cuda_graph", False) else "eager"
+        )
+        if getattr(args, "tree_budget", 0)
+        else None,
     )
 
 
@@ -114,15 +126,17 @@ def install_target_graph_runner(runner, *, capture_features):
     The factory is local to this ModelRunner, including independent TP ranks;
     no process-global SGLang graph implementation is patched.
     """
+    from sglang.srt.environ import envs
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
     from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
         DecodeCudaGraphRunner,
     )
-    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
-    from sglang.srt.environ import envs
 
     class PSDVerifyCudaGraphRunner(DecodeCudaGraphRunner):
         def _build_ragged_verify_token_buckets(self):
             original = super()._build_ragged_verify_token_buckets()
+            if self.tree_verify_mode:
+                return original
             if (
                 envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get()
                 or self.attention_graph_variants is not None
@@ -135,12 +149,18 @@ def install_target_graph_runner(runner, *, capture_features):
 
         def _capture_one_stream(self, stream_idx=None):
             super()._capture_one_stream(stream_idx)
+            if self.tree_verify_mode:
+                return
             if not self.ragged_verify_mode:
                 return
             original = {bs * self.captured_req_width for bs in self.capture_bs}
             for count in sorted(set(self.capture_num_tokens) - original, reverse=True):
                 self.capture_one_shape(
-                    max(1, (count + self.captured_req_width - 1) // self.captured_req_width),
+                    max(
+                        1,
+                        (count + self.captured_req_width - 1)
+                        // self.captured_req_width,
+                    ),
                     self.model_runner.model.forward,
                     stream_idx,
                     num_tokens=count,

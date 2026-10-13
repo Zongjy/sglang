@@ -66,6 +66,21 @@ def parse_labels(items):
 def style_for(label):
     if label in STYLES:
         return STYLES[label]
+    parts = label.split("+")
+    budget = next(
+        (int(p[4:]) for p in parts if p.startswith("tree") and p[4:].isdigit()),
+        None,
+    )
+    if parts[0] in ("dflash", "dspark") and (budget or parts[1:] == ["tbo"]):
+        style = dict(STYLES[parts[0]])
+        cut, parallel = "cut" in parts, "tbo" in parts
+        style["linestyle"] = (
+            ":" if cut and parallel else "--" if cut else "-." if parallel else "-"
+        )
+        style["marker"] = {8: "o", 16: "s", 32: "D"}.get(budget, "P")
+        if cut:
+            style["markerfacecolor"] = "none"
+        return style
     raise SystemExit(f"unknown plot label: {label}")
 
 
@@ -99,7 +114,7 @@ def gpu_count(args, dataset, label, row):
     if dataset and (root / dataset).is_dir():
         root /= dataset
     method_dirs = [root / label, *sorted(root.glob(f"*/{label}"))]
-    remote_draft = "+tbo+" in label or "SBO-spectre" in label
+    remote_draft = "tbo" in label.split("+") or "SBO-spectre" in label
     for method_dir in method_dirs:
         commands = sorted(method_dir.glob(f"c{row['max_concurrency']}_*/command.sh"))
         if not commands:
@@ -111,6 +126,25 @@ def gpu_count(args, dataset, label, row):
                 config["draft_gpus"].split(",")
             )
         command = shlex.split(commands[0].read_text())
+        if remote_draft:
+            participants = {}
+            for word in command:
+                if not word.startswith("{"):
+                    continue
+                try:
+                    saved = json.loads(word)
+                    argv = saved["command"]
+                    role = argv[argv.index("--role") + 1]
+                    if role == "target":
+                        participants[role] = int(argv[argv.index("--target-tp") + 1])
+                    elif role == "draft":
+                        participants[role] = len(
+                            saved["env"]["CUDA_VISIBLE_DEVICES"].split(",")
+                        )
+                except (ValueError, KeyError, TypeError):
+                    continue
+            if "target" in participants and "draft" in participants:
+                return positive_int(participants["target"] + participants["draft"])
         for flag in ("--tensor-parallel-size", "--tp-size"):
             if flag in command:
                 return positive_int(command[command.index(flag) + 1])
@@ -293,7 +327,7 @@ def plot_throughput_per_gpu(args, datasets, labels):
         if sources == {"max_concurrency"}
         else f"B = {batch_values} (batch_size when supplied, otherwise request concurrency cap)"
     )
-    if any("+tbo+" in label for label in labels):
+    if any("tbo" in label.split("+") for label in labels):
         batch_note += "; TBO: two microbatches, each up to B/2"
     fig.text(0.5, 0.04, batch_note, ha="center", fontsize=8)
     fig.text(

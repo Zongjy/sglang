@@ -5077,6 +5077,7 @@ class Scheduler(
                 "speculative_accept_threshold_acc",
                 "dspark_force_budget_frac",
                 "dspark_clear_info_records",
+                "block_tree_profile",
             ]
         )
 
@@ -5084,6 +5085,13 @@ class Scheduler(
         for k, v in server_args_dict.items():
             if k not in args_allow_update:
                 logging.warning(f"Updating {k} is not supported.")
+                if_success = False
+                break
+            elif k != "block_tree_profile" and (
+                (v is None and k != "dspark_force_budget_frac")
+                or (v is not None and not isinstance(v, (int, float)))
+            ):
+                logging.warning("Updating %s requires a numeric value.", k)
                 if_success = False
                 break
             elif k == "pp_max_micro_batch_size" and (
@@ -5107,6 +5115,21 @@ class Scheduler(
                     logging.warning(
                         f"dspark_force_budget_frac must be in (0, 1] or null, got {v}."
                     )
+                    if_success = False
+                    break
+            elif k == "block_tree_profile":
+                if not self.is_fully_idle() or not hasattr(
+                    self.draft_worker, "validate_tree_profile_case"
+                ):
+                    logging.warning(
+                        "tree profile controls require an idle native tree worker"
+                    )
+                    if_success = False
+                    break
+                try:
+                    self.draft_worker.validate_tree_profile_case(v)
+                except (TypeError, ValueError) as error:
+                    logging.warning("Invalid tree profile control: %s", error)
                     if_success = False
                     break
             elif k == "dspark_clear_info_records":
@@ -5142,6 +5165,10 @@ class Scheduler(
                 )
             if remaining.pop("dspark_clear_info_records", None):
                 self.draft_worker.clear_info_records()
+            if "block_tree_profile" in remaining:
+                self.draft_worker.set_tree_profile_case(
+                    remaining.pop("block_tree_profile")
+                )
             if remaining:
                 get_context().override(source="update_server_args", **remaining)
             logger.info(f"Config updated via context override: {remaining}")

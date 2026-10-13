@@ -19,6 +19,10 @@ def fitting_sizes(sizes, context, window, capacity):
 
 
 def calibrate(executor, client, args, rank, shared):
+    if getattr(args, "tree_budget", 0):
+        from .tree_execution import calibrate_tree
+
+        return calibrate_tree(executor, client, args, rank, shared)
     sbo_spectre = args.execution_mode == "sbo_spectre"
     ar_draft = getattr(args, "draft_algorithm", "dflash") not in ("dflash", "dspark")
     draft_width = args.block_size + (args.block_size if sbo_spectre else 0)
@@ -78,7 +82,9 @@ def calibrate(executor, client, args, rank, shared):
         {1, args.block_size} | {k for k in [2, 4, 8, 12] if k <= args.block_size}
     )
     if sbo_spectre:
-        profile["draft_semantics"] = "ar_rollforward" if ar_draft else "featureless_anchor_rollforward"
+        profile["draft_semantics"] = (
+            "ar_rollforward" if ar_draft else "featureless_anchor_rollforward"
+        )
         profile["draft_algorithm"] = getattr(args, "draft_algorithm", "dflash")
         profile["draft_query_width"] = draft_width
     commit_lengths = sorted(
@@ -126,7 +132,9 @@ def calibrate(executor, client, args, rank, shared):
                 response, values = submit(packet, batch["tensors"]).result()
                 payload = values["candidates"].cpu().tolist()
             token_list = shared(payload, rank)
-            features = batch["tensors"]["features"].view(len(ids), context, batch["tensors"]["features"].shape[-1])
+            features = batch["tensors"]["features"].view(
+                len(ids), context, batch["tensors"]["features"].shape[-1]
+            )
             tails.append(features[:, -args.block_size :].clone())
             bonuses.append(batch["bonus"].clone())
             candidates.append(
@@ -149,7 +157,11 @@ def calibrate(executor, client, args, rank, shared):
                     bonus=bonus[:bs].contiguous(),
                 )
                 if ar_draft:
-                    tensors["tokens"] = torch.tensor(prompt[-committed:] * bs, device=executor.device, dtype=torch.int64)
+                    tensors["tokens"] = torch.tensor(
+                        prompt[-committed:] * bs,
+                        device=executor.device,
+                        dtype=torch.int64,
+                    )
                 packet = dict(
                     op="draft",
                     request_ids=ids,

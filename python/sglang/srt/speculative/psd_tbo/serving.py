@@ -127,7 +127,7 @@ class Frontend:
                 not tokens
                 or len(tokens)
                 + limit
-                + self.args.block_size
+                + max(self.args.block_size, getattr(self.args, "tree_budget", 0))
                 + (
                     self.args.block_size
                     if self.args.execution_mode == "sbo_spectre"
