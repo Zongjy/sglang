@@ -18,7 +18,9 @@ REPO = BENCH.parents[1]
 
 DATASETS = dict(
     sharegpt="sharegpt.jsonl",
+    cnn="CNNDM.jsonl",
     math500="math500.jsonl",
+    humaneval="humaneval.jsonl",
 )
 
 # Fixed-length decode, as in SBO-spectre (arXiv:2605.08151 E.1): every request emits
@@ -45,6 +47,7 @@ FAMILIES = (
     "dspark-tree-tbo",
     "dflash-tree-tbo-cut",
     "dspark-tree-tbo-cut",
+    "sbo_suffix",
     "sbo_spectre-standalone",
     "sbo_spectre-eagle3",
 )
@@ -88,6 +91,8 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     dflash_draft_tokens: int = 8
     dflash_model: str = "deepseek-ai/dflash_qwen3_8b_block7"
     dflash_sps_table: Path | None = None
+    dflash_online_calibration: bool = False
+    cut_metrics: bool = False
     dspark_draft_tokens: int = 8
     dspark_model: str = "deepseek-ai/dspark_qwen3_8b_block7"
     dspark_sps_table: Path | None = None
@@ -160,7 +165,7 @@ def _draft_tokens(family, options):
         return options.standalone_draft_tokens
     if family in ("eagle3", "sbo_spectre-eagle3"):
         return options.eagle3_draft_tokens
-    if family.startswith("dflash"):
+    if family.startswith("dflash") or family == "sbo_suffix":
         return options.dflash_draft_tokens
     if family.startswith("dspark"):
         return options.dspark_draft_tokens
@@ -216,6 +221,8 @@ def _sglang_args(family, options):
         "--speculative-num-draft-tokens",
         str(tokens),
     )
+    if options.cut_metrics and family in ("dflash-cut", "dspark-cut"):
+        args += ("--speculative-cut-metrics",)
     if family == "dflash-cut":
         args += (
             "--speculative-dflash-dcut-mode",
@@ -223,6 +230,8 @@ def _sglang_args(family, options):
             "--speculative-dflash-dcut-sps-table-path",
             _sps_table(options.dflash_sps_table, family, "--dflash-sps-table"),
         )
+        if options.dflash_online_calibration:
+            args += ("--speculative-dflash-dcut-online-calibration",)
     elif family == "dspark-cut":
         args += (
             "--speculative-dspark-sps-table-path",
@@ -385,6 +394,17 @@ def _method(family, options):
             draft_tokens=tokens,
             args=("--dcut", "auto" if family.endswith("-cut") else "off"),
         )
+    if family == "sbo_suffix":
+        # SBO-suffix owns its auto cut and per-step cap; the worker rejects other modes.
+        return Method(
+            name="DFlash+SBO-suffix+Cut-auto",
+            engine="psd",
+            execution_mode="sbo_suffix",
+            draft_algorithm="dflash",
+            draft_model=options.dflash_model,
+            draft_tokens=_draft_tokens(family, options),
+            args=("--dcut", "auto"),
+        )
     if family in ("sbo_spectre-standalone", "sbo_spectre-eagle3"):
         algorithm = family.removeprefix("sbo_spectre-")
         return Method(
@@ -412,7 +432,12 @@ def _method(family, options):
         else:
             algorithm, draft_model = family, None
         return Method(
-            name=_PLAIN_STEMS[family],
+            name=_PLAIN_STEMS[family]
+            + (
+                "+online"
+                if family == "dflash-cut" and options.dflash_online_calibration
+                else ""
+            ),
             engine="sglang",
             draft_algorithm=algorithm,
             draft_model=draft_model,
@@ -430,6 +455,10 @@ def _method(family, options):
 
 def methods(names, options):
     """Build one Method per family, rejecting obsolete names and duplicate labels."""
+    if options.dflash_online_calibration and "dflash-cut" not in names:
+        raise ValueError(
+            "--dflash-online-calibration requires native chain --methods dflash-cut"
+        )
     unknown = [name for name in names if name not in FAMILIES]
     if unknown:
         raise ValueError(f"unknown method family: {', '.join(unknown)}")

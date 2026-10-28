@@ -337,6 +337,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
+        if self._simulate_acc_len > 0 and (
+            get_spec().speculative_dflash_dcut_online_calibration
+            or get_spec().speculative_cut_metrics
+        ):
+            raise ValueError(
+                "Online calibration requires real acceptance labels; disable simulated acceptance"
+            )
         if (
             self._simulate_acc_len > 0
             and self._simulate_acc_len != 1.0
@@ -508,6 +515,29 @@ class DSparkWorkerV2(BaseSpecWorker):
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
         self._forced_budget_frac = frac
         self._verify_planner.set_forced_budget_frac(frac)
+
+    def dump_cut_metrics(self):
+        return self._verify_planner.dump_cut_metrics()
+
+    def reset_cut_metrics(self):
+        planner = self._verify_planner
+        metrics = (
+            planner._dcut_planner.metrics
+            if planner._dcut_planner is not None else planner._cut_metrics
+        )
+        if metrics is not None:
+            metrics.reset()
+
+    def dump_online_calibration(self):
+        planner = self._verify_planner._dcut_planner
+        calibrator = planner.calibrator if planner is not None else None
+        if calibrator is None:
+            return None
+        return {
+            "decode_steps": calibrator.steps, "refits": calibrator.refits,
+            "slope": calibrator.slope.item(),
+            "position_bias": calibrator.intercepts.tolist(),
+        }
 
     def dump_info_records(self) -> Optional[dict]:
         return self._observers.dump_info_records()
@@ -721,6 +751,20 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         sampling_info = batch.sampling_info
+        if (
+            sampling_info is not None
+            and not sampling_info.is_all_greedy
+            and not self._verify_planner.uses_dflash_dcut
+            and self._verify_planner.schedules_verify_budget
+        ):
+            # Native head uses only previous-token embeddings; its global budget
+            # is lagged even without overlap. Custom heads may use the current
+            # sampled token, which cannot gate its own admission losslessly.
+            if getattr(self.draft_model, "compute_confidence", None) is not None:
+                raise ValueError(
+                    "Sampling cut with a custom confidence hook requires an audited "
+                    "causal feature; use greedy or disable cut for this checkpoint"
+                )
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -743,7 +787,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 confidence_tap=proposal.confidence_tap,
                 base_logits=draft_block.corrected_logits,
+                temperatures=draft_block.temperatures,
+                greedy_mask=draft_block.greedy_mask,
             )
+
+        confidence = self._verify_planner.calibrate_confidence(confidence)
 
         verify_token_budget = self._verify_planner.resolve_verify_token_budget(
             draft_input=draft_input,
@@ -843,6 +891,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
         )
+        self._verify_planner.observe_acceptance(accept.correct_len, layout)
         if batch.return_logprob:
             compute_spec_logprobs(
                 batch,

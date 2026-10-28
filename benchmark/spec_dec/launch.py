@@ -81,6 +81,11 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     disable_target_cuda_graph: bool = False
     disable_draft_cuda_graph: bool = False
     hf_hub_offline: str = "1"
+    temperature: float = 0.0
+    top_p: float = 1.0
+    warmup_requests: int = 4
+    warmup_max_tokens: int = 32
+    warmup_concurrency: int = 1
 
 
 class Command(msgspec.Struct, frozen=True, kw_only=True):
@@ -169,7 +174,7 @@ def _context_capacity(settings, method=None):
         probe = 2 * settings.draft_tokens * settings.quality_steps
     return (
         settings.prompt_max_tokens
-        + max(32, settings.max_tokens, probe)
+        + max(settings.warmup_max_tokens, settings.max_tokens, probe)
         + (method.draft_tokens if method and method.draft_tokens else settings.draft_tokens)
         + 256
     )
@@ -397,7 +402,13 @@ def format_command(command):
     return shlex.join([*(f"{k}={v}" for k, v in env), *command.argv])
 
 
-def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=True):
+def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=True,
+                   num_requests=None):
+    load_point = (
+        sweep.load_point(concurrency)
+        if num_requests is None
+        else f"{concurrency}:{max(1, concurrency // 2)}:{num_requests}"
+    )
     argv = (
         settings.python_bin,
         str(BENCH / "benchmark_client.py"),
@@ -411,13 +422,22 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         "--tokenizer",
         settings.target_model,
         "--load-points",
-        sweep.load_point(concurrency),
+        load_point,
         "--max-tokens",
         str(settings.max_tokens),
         "--prompt-max-tokens",
         str(settings.prompt_max_tokens),
         "--temperature",
-        "0",
+        str(settings.temperature),
+        "--top-p",
+        str(settings.top_p),
+        "--warmup-requests",
+        str(settings.warmup_requests),
+        "--warmup-max-tokens",
+        str(settings.warmup_max_tokens),
+        "--warmup-concurrency",
+        str(settings.warmup_concurrency or concurrency),
+        *(("--reset-cut-metrics",) if "--speculative-cut-metrics" in method.args else ()),
         "--seed",
         "1",
         "--request-timeout-s",

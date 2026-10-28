@@ -11,29 +11,22 @@
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh dflash-tbo-cut dspark-tbo-cut
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh --methods dflash-tbo-cut,dspark-tbo-cut --dry-run
+# Defaults: native dflash/dspark (+cut), PSD TBO cut and PSD SBO-suffix.
 # Native chain cut needs --dflash-sps-table / --dspark-sps-table.
-# Native tree cut needs --dflash-tree-cost-table / --dspark-tree-cost-table.
-# Tree defaults: budgets 8,16,32; branch cap 4; best-first; uniform-prefix cut.
-# Target verify graphs are on; add --tree-build-cuda-graph for tree shaping.
-# Cost tables must match the proposal budgets and tree-build graph setting.
+# Add --dflash-online-calibration for native dflash-cut+online (same load/cost table).
+# Tree families remain selectable by name; they need a tree cost table and are
+# outside the default cut/TBO/SBO-suffix matrix.
 SGLANG_METHODS=(
   ar
   dflash
   dflash-cut
   dspark
   dspark-cut
-  dflash-tree
-  dspark-tree
-  dflash-tree-cut
-  dspark-tree-cut
 )
 PSD_METHODS=(
   dflash-tbo-cut
   dspark-tbo-cut
-  dflash-tree-tbo
-  dspark-tree-tbo
-  dflash-tree-tbo-cut
-  dspark-tree-tbo-cut
+  sbo_suffix
 )
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -45,7 +38,7 @@ export PYTHONUNBUFFERED=1
 
 is_family() {
   case "$1" in
-    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
+    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_suffix|sbo_spectre-standalone|sbo_spectre-eagle3)
       return 0
       ;;
   esac
@@ -70,7 +63,7 @@ while [[ $# -gt 0 ]]; do
       echo "this wrapper fixes two total GPUs: native 0,1; PSD target 0 plus draft 1; use run_benchmark.py for another equal-budget layout" >&2
       exit 1
       ;;
-    --dry-run|--resume|--no-plot|--disable-target-cuda-graph|--disable-draft-cuda-graph|--tree-build-cuda-graph)
+    --dry-run|--resume|--no-plot|--disable-target-cuda-graph|--disable-draft-cuda-graph|--tree-build-cuda-graph|--dflash-online-calibration|--cut-metrics)
       forward+=("$1")
       shift
       ;;
@@ -96,6 +89,11 @@ done
 if [[ ${#selected[@]} -eq 0 ]]; then
   selected=("${SGLANG_METHODS[@]}" "${PSD_METHODS[@]}")
 fi
+if [[ " ${forward[*]} " == *" --dflash-online-calibration "* &&
+      " ${selected[*]} " != *" dflash-cut "* ]]; then
+  echo "--dflash-online-calibration requires selecting dflash-cut" >&2
+  exit 1
+fi
 
 sglang=()
 psd=()
@@ -105,7 +103,7 @@ for method in "${selected[@]}"; do
     ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut)
       sglang+=("$method")
       ;;
-    dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_spectre-standalone|sbo_spectre-eagle3)
+    dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_suffix|sbo_spectre-standalone|sbo_spectre-eagle3)
       psd+=("$method")
       ;;
     *)
@@ -125,15 +123,24 @@ echo "$ROOT"
 run_group() {
   local methods=$1
   shift
+  local arg
+  local group_forward=()
+  for arg in "${forward[@]}"; do
+    # Calibration belongs to native DFlash, not the separate PSD invocation.
+    if [[ "$arg" == --dflash-online-calibration && ",$methods," != *,dflash-cut,* ]]; then
+      continue
+    fi
+    group_forward+=("$arg")
+  done
   "$PY" - \
     --methods "$methods" \
     --datasets math500,sharegpt \
-    --concurrency 4,8,16,32,64,128 \
+    --concurrency 32,64,128 \
     --max-tokens 1024 \
     --prompt-max-tokens 2048 \
     --output-root "$ROOT" \
     "$@" \
-    "${forward[@]}" <<'PY'
+    "${group_forward[@]}" <<'PY'
 import sys
 
 sys.path.insert(0, "benchmark/spec_dec")

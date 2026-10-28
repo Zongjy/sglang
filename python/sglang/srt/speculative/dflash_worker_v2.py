@@ -201,9 +201,8 @@ class _DflashDraftSampler:
     def sample_gumbel(self, hidden_states, temperatures, gumbel_rows):
         """Replace draft ids with an exact tempered-softmax sample.
 
-        Confidence written by ``__call__`` stays put: max-prob is a property of
-        the raw logits, not of the sampled id. Eager, so a greedy CUDA graph
-        does not have to carry the noise kernels.
+        Raw and calibrated cut both score the tempered distribution; neither
+        uses the sampled id as a feature. Sampling runs outside the greedy graph.
         """
         bs = hidden_states.shape[0] // self.block_size
         gamma = self.block_size - 1
@@ -211,7 +210,7 @@ class _DflashDraftSampler:
             hidden_states,
             temperatures=temperatures,
             gumbel_rows=gumbel_rows,
-            write_confidence=False,
+            write_confidence=isinstance(self.confidence, MaxProbConfidence),
         )
         return self.out[: bs * gamma].view(bs, gamma)
 
@@ -233,9 +232,9 @@ class _DflashDraftSampler:
         gumbel_mask = None
         temp_tok = None
         if gumbel_rows is not None:
-            gumbel_mask = gumbel_rows.to(device=hs.device, dtype=torch.bool).repeat_interleave(
-                gamma
-            )
+            gumbel_mask = gumbel_rows.to(
+                device=hs.device, dtype=torch.bool
+            ).repeat_interleave(gamma)
             temp_tok = (
                 temperatures.to(device=hs.device, dtype=torch.float32)
                 .clamp_min(1e-5)
@@ -253,6 +252,7 @@ class _DflashDraftSampler:
             with_logsumexp=want_lse,
             temperatures=temp_tok,
             gumbel_mask=gumbel_mask,
+            temper_confidence=isinstance(self.confidence, MaxProbConfidence),
         )
         if write_confidence and self.confidence is not None:
             if self.confidence.aux_width == 2:
@@ -367,14 +367,15 @@ def reduce_draft_lm_head(
     temperatures: Optional[torch.Tensor] = None,
     gumbel_mask: Optional[torch.Tensor] = None,
     gumbel_noise: Optional[torch.Tensor] = None,
+    temper_confidence: bool = False,
 ):
     """Argmax (or Gumbel-max) over ``hidden @ weight.T`` without storing it.
 
     Each tile is a GEMM whose logits are reduced before the next tile. Greedy
     rows keep the first maximum, matching ``torch.argmax``. Gumbel rows add
     standard Gumbel noise to ``logits / temperature`` and take that argmax,
-    which is an exact sample from the tempered softmax. Logsumexp is over the
-    raw logits, for max-prob confidence.
+    which is an exact sample from the tempered softmax. Chain-cut confidence
+    uses the tempered distribution on sampling rows, before adding Gumbel noise.
     """
     n, _hidden = hidden.shape
     vocab = int(weight.shape[0])
@@ -418,6 +419,10 @@ def reduce_draft_lm_head(
             step_score = raw_max
         if with_logsumexp:
             logits_f = logits.float()
+            if temper_confidence and gumbel:
+                logits_f = (
+                    logits_f / torch.where(gumbel_mask, temperatures, 1.0)[:, None]
+                )
             tile_amax = logits_f.amax(dim=-1)
             tile_lse = torch.logsumexp(logits_f, dim=-1)
             running_amax = (
@@ -718,6 +723,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_request_ratio=get_spec().speculative_dflash_draft_request_ratio,
                 window=self.block_size,
                 table_path=get_spec().speculative_dflash_dcut_sps_table_path,
+                online_calibration=get_spec().speculative_dflash_dcut_online_calibration,
+                record_metrics=get_spec().speculative_cut_metrics,
+                device=self.device,
             )
             head_path = get_spec().speculative_dflash_dcut_confidence_head
             self._dcut_confidence = (
@@ -729,7 +737,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     dtype=self.model_runner.model.lm_head.weight.dtype,
                 )
                 if head_path
-                else MaxProbConfidence()
+                else MaxProbConfidence(
+                    log_prob=get_spec().speculative_dflash_dcut_online_calibration
+                )
             )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
@@ -2522,6 +2532,26 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def dump_cut_metrics(self):
+        metrics = self._dcut_planner.metrics if self._dcut_planner is not None else None
+        return metrics.export() if metrics is not None else None
+
+    def reset_cut_metrics(self):
+        if self._dcut_planner is not None and self._dcut_planner.metrics is not None:
+            self._dcut_planner.metrics.reset()
+
+    def dump_online_calibration(self):
+        calibrator = (
+            self._dcut_planner.calibrator if self._dcut_planner is not None else None
+        )
+        if calibrator is None:
+            return None
+        return {
+            "decode_steps": calibrator.steps, "refits": calibrator.refits,
+            "slope": calibrator.slope.item(),
+            "position_bias": calibrator.intercepts.tolist(),
+        }
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2985,6 +3015,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     if self._draft_sampler is not None and draft_out.can_run_graph
                     else self._dcut_last_confidence
                 )
+                if gumbel_rows is not None and isinstance(
+                    self._dcut_confidence, MaxProbConfidence
+                ):
+                    confidence = sampler.confidence_out[:draft_bs]
         elif self._dcut_planner is not None:
             # No embedding, draft forward, or draft sampler is run in all-AR mode.
             confidence = torch.empty(
@@ -3018,6 +3052,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_cache_loc = verify_out_cache_loc
         verify_input_ids = draft_tokens.reshape(-1)
         if self._dcut_planner is not None:
+            confidence = self._dcut_planner.calibrate_confidence(confidence)
             layout = self._dcut_planner.plan(
                 confidence=confidence, model_runner=self.model_runner, batch_size=bs
             )
@@ -3153,6 +3188,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             cutoff_verify_lens=layout.verify_lens if layout is not None else None,
         )
+        if self._dcut_planner is not None:
+            self._dcut_planner.observe_acceptance(accept_len, layout.verify_lens)
 
         if SIMULATE_ACC_LEN > 0:
             if SIMULATE_ACC_TOKEN_MODE not in ("fixed", "real-draft-token"):

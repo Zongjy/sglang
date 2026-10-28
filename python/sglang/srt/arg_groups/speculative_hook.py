@@ -206,6 +206,28 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
     _validate_dflash_draft_request_ratio(cfg)
     _validate_block_tree(cfg)
+    if cfg.speculative_cut_metrics:
+        if (
+            cfg.speculative_algorithm not in ("DFLASH", "DSPARK")
+            or cfg.speculative_tree_budget
+        ):
+            raise ValueError(
+                "--speculative-cut-metrics supports DFLASH/DSPARK chain decoding only"
+            )
+        if (
+            cfg.speculative_algorithm == "DFLASH"
+            and cfg.speculative_dflash_dcut_mode != "auto"
+        ):
+            raise ValueError("DFLASH cut metrics require D-Cut auto")
+    if cfg.speculative_dflash_dcut_online_calibration:
+        if cfg.speculative_dflash_dcut_mode != "auto":
+            raise ValueError(
+                "DFlash online calibration requires --speculative-dflash-dcut-mode=auto"
+            )
+        if cfg.speculative_dflash_dcut_confidence_head:
+            raise ValueError(
+                "DFlash online calibration requires logits confidence, not an external head"
+            )
     if cfg.speculative_dflash_dcut_mode != "off":
         _validate_dflash_dcut(cfg)
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import importlib.util
 import json
 import logging
@@ -72,7 +73,7 @@ ROUND_WARMUP_STEPS = 8
 ROUND_STEP_SLACK = 64
 STEP_TIME_FLOOR_SECONDS = 0.02
 WARMUP_ROUND_STEADY_STEPS = 16
-POLL_INTERVAL_SECONDS = 2.0
+POLL_INTERVAL_SECONDS = 0.5
 LOAD_JOIN_TIMEOUT_SECONDS = 60.0
 MATCH_FRACTION_WARN = 0.9
 MATCH_FRACTION_ERROR = 0.5
@@ -80,20 +81,6 @@ PROFILE_SEED = 42
 REQUIRED_SIMULATE_ACC_LEN = 1.0
 RANDOM_TOKEN_LOW = 1000
 RANDOM_TOKEN_HIGH_MARGIN = 1000
-
-STATIC_CONDITIONING_CAVEAT = (
-    "Profiled with SGLANG_RAGGED_VERIFY_MODE=static: a verify step of B tokens "
-    "comes from B/(gamma+1) requests, the fewest possible for that B. A "
-    "compact-mode step with the same B usually spans more requests and reads "
-    "more KV history, so the table slightly over-estimates steps_per_sec and "
-    "the scheduler may admit slightly more than optimal. Much smaller bias "
-    "than the retired non-spec decode proxy, and in the opposite direction."
-)
-CONVERSION_FORMULA = (
-    "batch_tokens = num_running_reqs_per_rank * verify_num_draft_tokens; "
-    "steps_per_sec = 1 / median(server-side step_time over aligned steady steps)"
-)
-
 
 class SpsRow(msgspec.Struct, frozen=True):
     forward_ct: int
@@ -121,6 +108,7 @@ class ServerContext(msgspec.Struct, frozen=True):
     cuda_graph_max_bs: Optional[int]
     skip_max_running_requests_threshold: float
     skip_token_capacity_threshold: float
+    graph_tokens: tuple[int, ...] = ()
 
 
 class RoundSettings(msgspec.Struct, frozen=True):
@@ -130,6 +118,7 @@ class RoundSettings(msgspec.Struct, frozen=True):
     min_steady_seconds: float
     round_timeout_seconds: float
     ramp_token_slack: int = 0
+    top_p: float = 1.0
 
 
 class LoadInfo(msgspec.Struct, frozen=True):
@@ -150,6 +139,7 @@ class RoundOutcome(msgspec.Struct, frozen=True):
     rank_rows: list[list[SpsRow]]
     load_info: LoadInfo
     frac: Optional[float] = None
+    graph_tokens: int = 0
 
 
 def out_paths(*, out: str) -> dict[str, Path]:
@@ -172,6 +162,7 @@ def run_profile(
     repeats: int,
     local_tokenizer_path: Optional[str],
     fracs: Optional[list[float]],
+    verify_caps: Optional[list[int]] = None,
 ) -> None:
     if get_tokenizer is None:
         raise RuntimeError(
@@ -186,12 +177,15 @@ def run_profile(
             "pass --base-url <url> (it never launches a server)."
         )
 
-    offdiag = fracs is not None
+    offdiag = fracs is not None or verify_caps is not None
+    if verify_caps is not None:
+        if fracs is not None or not verify_caps or any(k < 1 for k in verify_caps):
+            raise ValueError("Use positive --verify-caps or --fracs, not both")
     if offdiag:
-        for frac in fracs:
-            if not 0.0 < frac <= 1.0:
+        for frac in fracs or []:
+            if not 0.0 <= frac <= 1.0:
                 raise ValueError(
-                    f"--fracs values must be in (0, 1], got {frac}. The off-diagonal "
+                    f"--fracs values must be in [0, 1], got {frac}. The off-diagonal "
                     "budget pin runs frac * full verify, so frac <= 1.0 keeps M below "
                     "the full uniform tier and inside the captured cuda graphs."
                 )
@@ -212,7 +206,15 @@ def run_profile(
     validate_sweep_against_server(context=context, batch_sizes=batch_sizes)
     rng = random.Random(PROFILE_SEED)
 
-    frac_sweep: list[Optional[float]] = sorted(fracs) if offdiag else [None]
+    cases = profile_cases(
+        context=context, batch_sizes=batch_sizes, fracs=fracs, verify_caps=verify_caps
+    )
+    logger.info(
+        "Profile plan: %s distinct (batch, graph) cases x %s repeat(s)",
+        len(cases),
+        repeats,
+    )
+    frac_sweep = [case[1] for case in cases]
 
     run_warmup_round(
         context=context,
@@ -224,43 +226,52 @@ def run_profile(
     )
 
     rounds: list[RoundOutcome] = []
+    skipped: list[dict] = []
     for repeat in range(max(1, repeats)):
-        for batch_size_per_rank in batch_sizes:
-            for frac in frac_sweep:
-                outcome = run_one_round(
-                    context=context,
-                    vocab_size=vocab_size,
-                    batch_size_per_rank=batch_size_per_rank,
-                    settings=settings,
-                    rng=rng,
-                    frac=frac,
+        for batch_size_per_rank, frac, _graph in cases:
+            outcome = run_one_round(
+                context=context,
+                vocab_size=vocab_size,
+                batch_size_per_rank=batch_size_per_rank,
+                settings=settings,
+                rng=rng,
+                frac=frac,
+            )
+            if outcome is None:
+                logger.warning(
+                    "Skipping profile cell B=%s, frac=%s: exceeds KV capacity; "
+                    "reduce --input-len or the requested batch size",
+                    batch_size_per_rank,
+                    frac,
                 )
-                if outcome is None:
-                    continue
-                logger.info(
-                    "Round bs=%s (per-rank %s, frac=%s, batch_tokens=%s) "
-                    "repeat=%s/%s: steps_per_sec=%.3f over %s steady steps "
-                    "(match_fraction=%.2f, wall=%.1fs, per-rank median "
-                    "step_time=%s)",
-                    outcome.batch_size,
-                    outcome.batch_size_per_rank,
-                    outcome.frac,
-                    outcome.batch_tokens,
-                    repeat + 1,
-                    max(1, repeats),
-                    outcome.steps_per_sec,
-                    outcome.num_steady_steps,
-                    outcome.match_fraction,
-                    outcome.load_info.wall_seconds,
-                    ["%.4f" % value for value in outcome.per_rank_median_step_time],
+                skipped.append(
+                    {"batch": batch_size_per_rank, "frac": frac, "repeat": repeat}
                 )
-                append_round_files(
-                    records_path=paths["records"],
-                    rounds_path=paths["rounds"],
-                    outcome=outcome,
-                    repeat=repeat,
-                )
-                rounds.append(outcome)
+                continue
+            logger.info(
+                "Round bs=%s (per-rank %s, frac=%s, batch_tokens=%s) "
+                "repeat=%s/%s: steps_per_sec=%.3f over %s steady steps "
+                "(match_fraction=%.2f, wall=%.1fs, per-rank median "
+                "step_time=%s)",
+                outcome.batch_size,
+                outcome.batch_size_per_rank,
+                outcome.frac,
+                outcome.batch_tokens,
+                repeat + 1,
+                max(1, repeats),
+                outcome.steps_per_sec,
+                outcome.num_steady_steps,
+                outcome.match_fraction,
+                outcome.load_info.wall_seconds,
+                ["%.4f" % value for value in outcome.per_rank_median_step_time],
+            )
+            append_round_files(
+                records_path=paths["records"],
+                rounds_path=paths["rounds"],
+                outcome=outcome,
+                repeat=repeat,
+            )
+            rounds.append(outcome)
 
     if not rounds:
         raise RuntimeError(
@@ -280,6 +291,16 @@ def run_profile(
         rounds=rounds,
         fracs=fracs,
     )
+    manifest = json.loads(paths["manifest"].read_text())
+    manifest.update(
+        planned_cases=[{"batch": b, "frac": f, "graph_tokens": g} for b, f, g in cases],
+        skipped_cases=skipped,
+        graph_tokens=list(context.graph_tokens),
+        verify_caps=verify_caps,
+        cost_axis="executed graph tokens",
+        acceptance_mode="real" if not context.simulate_acc_len else "simulated",
+    )
+    paths["manifest"].write_text(json.dumps(manifest, indent=2) + "\n")
     logger.info(
         "Collected %s rounds; wrote %s, %s and %s",
         len(rounds),
@@ -349,6 +370,7 @@ def profile_all(
     local_tokenizer_path: Optional[str],
     fracs: Optional[list[float]],
     plot: bool,
+    verify_caps: Optional[list[int]] = None,
 ) -> None:
     run_profile(
         base_url=base_url,
@@ -358,6 +380,7 @@ def profile_all(
         repeats=repeats,
         local_tokenizer_path=local_tokenizer_path,
         fracs=fracs,
+        verify_caps=verify_caps,
     )
     fit_profile(
         out=out,
@@ -379,7 +402,7 @@ def summaries_to_cells(*, summaries: list[dict]) -> list[dict]:
     return [
         {
             "bs": summary["batch_size_per_rank"],
-            "M": summary["batch_tokens"],
+            "M": summary.get("graph_tokens") or summary["batch_tokens"],
             "T": 1.0 / summary["steps_per_sec"],
             "frac": summary.get("frac"),
         }
@@ -455,11 +478,11 @@ def fetch_server_context(
                 f"component(s) {sorted(missing)}; launch with "
                 f"{INFO_RECORD_ENABLE_HINT}."
             )
-        if payload.get("simulate_acc_len") != REQUIRED_SIMULATE_ACC_LEN:
+        if payload.get("simulate_acc_len") not in (None, 0, REQUIRED_SIMULATE_ACC_LEN):
             raise ValueError(
                 f"DP rank {rank_index} reports simulate_acc_len="
                 f"{payload.get('simulate_acc_len')!r}, but SPS profiling "
-                f"requires exactly SGLANG_SIMULATE_ACC_LEN="
+                f"supports real acceptance or legacy SGLANG_SIMULATE_ACC_LEN="
                 f"{REQUIRED_SIMULATE_ACC_LEN} (spec fully ineffective: every "
                 "step advances every request by exactly the bonus token, so "
                 "the per-step KV conditioning is deterministic instead of "
@@ -507,10 +530,14 @@ def fetch_server_context(
         tp_size=int(info.get("tp_size", 1) or 1),
         dp_size=dp_size,
         verify_num_draft_tokens=verify_num_draft_tokens.pop(),
-        simulate_acc_len=REQUIRED_SIMULATE_ACC_LEN,
+        simulate_acc_len=float(sps_payloads[0].get("simulate_acc_len") or 0),
         cuda_graph_max_bs=cuda_graph_max_bs,
         skip_max_running_requests_threshold=skip_max_running,
         skip_token_capacity_threshold=skip_token_capacity,
+        graph_tokens=tuple(
+            int(b) * int(sps_payloads[0]["verify_num_draft_tokens"])
+            for b in internal_state["cuda_graph_config"]["decode"]["bs"]
+        ),
     )
 
 
@@ -554,6 +581,41 @@ def validate_sweep_against_server(
         )
 
 
+def profile_cases(*, context, batch_sizes, fracs=None, verify_caps=None):
+    """Cover low/high cost and intermediate powers of two; deduplicate graphs.
+
+    Default caps are anchor-inclusive average lengths, not extra-token fractions.
+    Fill each selected graph, since nonnegative survival makes its unused space
+    free in the planner's objective. Explicit legacy fractions retain their M.
+    """
+    cases = []
+    window = context.verify_num_draft_tokens
+    grid = context.graph_tokens
+    for b in batch_sizes:
+        if fracs is None and verify_caps is None:
+            cases.append((b, None, b * window))
+            continue
+        seen = set()
+        candidates = (
+            [b + int(f * b * (window - 1)) for f in sorted(fracs)]
+            if fracs is not None
+            else [min(b * window, b * k) for k in sorted(set(verify_caps))]
+        )
+        for m in candidates:
+            g = grid[bisect.bisect_left(grid, m)] if grid else m
+            if g in seen:
+                continue
+            seen.add(g)
+            if fracs is None:
+                m = min(g, b * window)
+            budget = m - b
+            fraction = budget / (b * (window - 1))
+            if 0 < fraction < 1:
+                fraction = math.nextafter(fraction, 1.0)  # preserve int(frac * full)
+            cases.append((b, fraction, g))
+    return cases
+
+
 def build_request_count_sweep(max_num_reqs: int) -> list[int]:
     if max_num_reqs < 1:
         raise ValueError(f"max_num_reqs must be >= 1, got {max_num_reqs}.")
@@ -573,16 +635,19 @@ def build_request_count_sweep(max_num_reqs: int) -> list[int]:
     return sweep
 
 
-def round_max_new_tokens(*, settings: RoundSettings) -> int:
-    # simulate_acc_len is pinned to exactly 1.0 (enforced in
-    # fetch_server_context), so every step commits exactly the bonus token
-    # per request.
-    commit_tokens_per_step = 1
+def round_max_new_tokens(*, settings: RoundSettings, verify_window: int = 1) -> int:
+    # A real-acceptance step may commit the whole window. Legacy simulated
+    # runs pass verify_window=1 because only their bonus token advances.
+    commit_tokens_per_step = verify_window
     steady_steps_budget = max(
         settings.min_steady_steps,
         math.ceil(settings.min_steady_seconds / STEP_TIME_FLOOR_SECONDS),
     )
-    total_steps = ROUND_WARMUP_STEPS + steady_steps_budget + ROUND_STEP_SLACK
+    total_steps = (
+        ROUND_WARMUP_STEPS
+        + steady_steps_budget
+        + (16 if verify_window > 1 else ROUND_STEP_SLACK)
+    )
     return total_steps * commit_tokens_per_step + settings.ramp_token_slack
 
 
@@ -598,6 +663,7 @@ def run_warmup_round(
     warmup_settings = RoundSettings(
         input_len=settings.input_len,
         temperature=settings.temperature,
+        top_p=settings.top_p,
         min_steady_steps=WARMUP_ROUND_STEADY_STEPS,
         min_steady_seconds=0.0,
         round_timeout_seconds=settings.round_timeout_seconds,
@@ -626,7 +692,12 @@ def run_one_round(
     frac: Optional[float] = None,
 ) -> Optional[RoundOutcome]:
     batch_size = batch_size_per_rank * context.dp_size
-    max_new_tokens = round_max_new_tokens(settings=settings)
+    max_new_tokens = round_max_new_tokens(
+        settings=settings,
+        verify_window=(
+            context.verify_num_draft_tokens if not context.simulate_acc_len else 1
+        ),
+    )
     if should_skip_due_to_max_running_requests(
         batch_size, context.skip_max_running_requests_threshold
     ) or should_skip_due_to_token_capacity(
@@ -653,6 +724,7 @@ def run_one_round(
         input_len=settings.input_len,
         max_new_tokens=max_new_tokens,
         temperature=settings.temperature,
+        top_p=settings.top_p,
         vocab_size=vocab_size,
         rng=rng,
     )
@@ -718,6 +790,7 @@ def start_load(
     temperature: float,
     vocab_size: int,
     rng: random.Random,
+    top_p: float = 1.0,
 ) -> threading.Thread:
     token_high = vocab_size - RANDOM_TOKEN_HIGH_MARGIN
     if token_high <= RANDOM_TOKEN_LOW:
@@ -730,6 +803,8 @@ def start_load(
         "input_ids": input_ids,
         "sampling_params": {
             "temperature": temperature,
+            "top_p": top_p,
+            "top_k": -1,
             "max_new_tokens": max_new_tokens,
             "ignore_eos": True,
         },
@@ -993,6 +1068,7 @@ def postprocess_round(
             )
     else:
         batch_tokens = expected_tokens
+        graph_tier = max(aligned_verify_tokens)
 
     return RoundOutcome(
         batch_size=batch_size,
@@ -1005,6 +1081,7 @@ def postprocess_round(
         rank_rows=rank_rows,
         load_info=load_info,
         frac=frac,
+        graph_tokens=graph_tier,
     )
 
 
@@ -1147,7 +1224,21 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
         raise RuntimeError(
             f"Off-diagonal fit needs at least 4 cells, got {len(cells)}."
         )
+    # Median repeated measurements of the same physical (B, graph) point.
+    grouped = {}
+    for c in cells:
+        grouped.setdefault((c["bs"], c["M"]), []).append(c["T"])
+    cells = [
+        {"bs": b, "M": m, "T": statistics.median(times)}
+        for (b, m), times in sorted(grouped.items())
+    ]
     bias, alpha, theta, _rel, _stats = ols_resid_backfit(cells)
+    logger.info(
+        "Graph-aware fit: median relative error %.2f%%, max %.2f%%, RMS %.3f ms",
+        statistics.median(_rel),
+        max(_rel),
+        _stats["rms_ms"],
+    )
     bs_probes = sorted(alpha)
     m_probes = sorted(theta)
     return SpsAdditiveCostTable(
@@ -1159,9 +1250,9 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
     )
 
 
-def ols_resid_backfit(cells: list, mbin_w: int = 64):
+def ols_resid_backfit(cells: list, mbin_w: Optional[int] = None):
     def mbin(m):
-        return round(m / mbin_w) * mbin_w
+        return round(m / mbin_w) * mbin_w if mbin_w else int(m)
 
     bslist = sorted({c["bs"] for c in cells})
     mbins = sorted({mbin(c["M"]) for c in cells})
@@ -1218,6 +1309,7 @@ def round_summary_dict(*, outcome: RoundOutcome, repeat: int) -> dict:
         "batch_size_per_rank": outcome.batch_size_per_rank,
         "frac": outcome.frac,
         "batch_tokens": outcome.batch_tokens,
+        "graph_tokens": outcome.graph_tokens,
         "steps_per_sec": outcome.steps_per_sec,
         "num_steady_steps": outcome.num_steady_steps,
         "match_fraction": outcome.match_fraction,
@@ -1282,8 +1374,8 @@ def write_manifest(
         "seed": PROFILE_SEED,
         "timestamp": time.time(),
         "timestamp_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
-        "conversion_formula": CONVERSION_FORMULA,
-        "static_conditioning_caveat": STATIC_CONDITIONING_CAVEAT,
+        "conversion_formula": "T(B,G): G is executed CUDA Graph tokens; timing is median steady whole-step wall time",
+        "conditioning_caveat": "Context grows during real acceptance; profile is conditioned on input_len and the sampled steady window. Not isolated target-verify timing.",
         "records_jsonl": records_path.name,
         "rounds_jsonl": rounds_path.name,
         "round_summaries": [
@@ -1370,6 +1462,12 @@ def add_out_arg(parser: argparse.ArgumentParser) -> None:
 
 def add_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--verify-caps",
+        type=int,
+        nargs="+",
+        help="Anchor-inclusive average caps; deduplicate executed graphs per batch",
+    )
+    parser.add_argument(
         "--base-url",
         type=str,
         default="",
@@ -1418,6 +1516,7 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
         help="Sampling temperature for the load requests; default 1.0 to hit "
         "the same accept/sampling kernels as real serving.",
     )
+    parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument(
         "--min-steady-steps",
         type=int,
@@ -1491,9 +1590,12 @@ def add_fit_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run_settings(*, args: argparse.Namespace) -> RoundSettings:
+    if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
+        raise ValueError("--top-p must be in (0, 1]")
     return RoundSettings(
         input_len=args.input_len,
         temperature=args.temperature,
+        top_p=args.top_p,
         min_steady_steps=args.min_steady_steps,
         min_steady_seconds=args.min_steady_seconds,
         round_timeout_seconds=args.round_timeout,
@@ -1549,6 +1651,7 @@ def cli_main() -> None:
             repeats=args.repeats,
             local_tokenizer_path=args.local_tokenizer_path,
             fracs=args.fracs,
+            verify_caps=args.verify_caps,
         )
     elif args.command == "fit":
         fit_profile(
@@ -1568,6 +1671,7 @@ def cli_main() -> None:
             self_check=args.self_check,
             local_tokenizer_path=args.local_tokenizer_path,
             fracs=args.fracs,
+            verify_caps=args.verify_caps,
             plot=args.plot,
         )
 

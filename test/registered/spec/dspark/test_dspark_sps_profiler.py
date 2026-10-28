@@ -276,3 +276,44 @@ class TestMinSteadySteps(CustomTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGraphAwareProfile(CustomTestCase):
+    def test_caps_deduplicate_graphs_and_preserve_exact_integer_budget(self):
+        from sglang.benchmark.dspark_sps_profiler import profile_cases
+
+        context = make_context(
+            verify_num_draft_tokens=16, graph_tokens=(16, 32, 48, 64)
+        )
+        cases = profile_cases(
+            context=context, batch_sizes=[1, 2, 4], verify_caps=[1, 2, 4, 8, 16]
+        )
+        self.assertEqual(len(cases), 6)
+        self.assertEqual(len({(b, g) for b, _, g in cases}), len(cases))
+        for b, frac, graph in cases:
+            self.assertEqual(b + int(frac * b * 15), graph)
+
+    def test_fit_uses_recorded_graph_not_logical_tokens_or_64_bins(self):
+        rounds = []
+        for b in [1, 2, 4]:
+            for logical, graph in [(b, 16), (17, 32), (33, 48)]:
+                t = 0.01 + 0.001 * b + 0.0002 * graph
+                rounds.append(
+                    dict(
+                        batch_size_per_rank=b,
+                        batch_tokens=logical,
+                        graph_tokens=graph,
+                        steps_per_sec=1 / t,
+                        frac=0.5,
+                    )
+                )
+        table = build_table_from_summaries(
+            summaries=rounds, max_batch_tokens=None, offdiag=True
+        )
+        self.assertEqual(table.m_probes, [16, 32, 48])
+        for b in [1, 2, 4]:
+            for g in [16, 32, 48]:
+                self.assertAlmostEqual(
+                    table.step_time(num_reqs=b, budget=g - b),
+                    0.01 + 0.001 * b + 0.0002 * g,
+                )

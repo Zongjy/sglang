@@ -47,15 +47,20 @@ class MaxProbConfidence:
 
     aux_width = 2
 
+    def __init__(self, *, log_prob=False):
+        # Online calibration consumes log(q_max), avoiding an exp/log round trip.
+        self.log_prob = log_prob
+
     def local(self, hs, logits):
         logits = logits.float()
         return torch.stack((logits.amax(-1), torch.logsumexp(logits, -1))).flatten()
 
     def finalize(self, aux, n):
         shards = aux.view(-1, 2, n)
-        return torch.exp(
-            shards[:, 0].amax(0) - torch.logsumexp(shards[:, 1], dim=0)
-        ).clamp_(0, 1)
+        log_prob = shards[:, 0].amax(0) - torch.logsumexp(shards[:, 1], dim=0)
+        return (
+            log_prob.clamp_max(0) if self.log_prob else torch.exp(log_prob).clamp_(0, 1)
+        )
 
 
 class DSparkHeadConfidence:
@@ -146,7 +151,17 @@ def plan_partial_draft_layout(*, bs, draft_bs, window, model_runner, device):
 
 
 class DFlashDcutPlanner:
-    def __init__(self, *, mode, window, table_path=None, draft_request_ratio=1.0):
+    def __init__(
+        self,
+        *,
+        mode,
+        window,
+        table_path=None,
+        draft_request_ratio=1.0,
+        online_calibration=False,
+        record_metrics=False,
+        device=None,
+    ):
         if mode != "auto":
             raise ValueError("D-Cut planner requires auto mode; off skips pruning")
         self.mode = mode
@@ -178,6 +193,42 @@ class DFlashDcutPlanner:
         self._staged_draft_bs = None
         self._staged_confidence = None
         self._staged_event = None
+        self.calibrator = None
+        self.forced_budget_frac = None
+        self.metrics = None
+        self._metric_pending = None
+        if record_metrics:
+            from sglang.srt.speculative.cut_metrics import CutMetrics
+
+            self.metrics = CutMetrics(
+                window - 1,
+                device,
+                sources=("raw", "calibrated") if online_calibration else ("raw",),
+                raw_log=online_calibration,
+            )
+        if online_calibration:
+            from sglang.srt.speculative.online_acceptance_calibration import (
+                OnlineAcceptanceCalibrator,
+            )
+
+            self.calibrator = OnlineAcceptanceCalibrator(window - 1, device)
+
+    def calibrate_confidence(self, confidence):
+        prediction = (
+            self.calibrator.predict(confidence)
+            if self.calibrator is not None
+            else confidence
+        )
+        if self.metrics is not None:
+            self._metric_pending = (confidence, prediction)
+        return prediction
+
+    def observe_acceptance(self, correct, verify_lens):
+        if self.metrics is not None and self._metric_pending is not None:
+            self.metrics.observe(*self._metric_pending, correct, verify_lens)
+            self._metric_pending = None
+        if self.calibrator is not None:
+            self.calibrator.observe(correct, verify_lens)
 
     def _cost_table_for_graph(self, bs, grid, draft_bs=None):
         """Price candidate budgets at their executed graph size, before argmax.
@@ -267,6 +318,10 @@ class DFlashDcutPlanner:
         grid = ragged_capture_num_tokens(model_runner=model_runner)
         if draft_bs == 0:
             budget = 0
+        elif self.forced_budget_frac is not None:
+            # Native SPS profiling pins the extra-token budget independently of
+            # predictions, then measures this same compact verify/commit path.
+            budget = int(self.forced_budget_frac * draft_bs * (self.window - 1))
         else:
             # Token ids are chosen with this step's confidence either way.
             # Only the budget integer lags, and only while the batch size stays

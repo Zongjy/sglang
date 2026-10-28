@@ -1,6 +1,6 @@
 """Run every (dataset, method, concurrency) point and collect them into one CSV.
 
-    python run_benchmark.py --methods dflash,dspark --datasets math500 --concurrency 4,8
+    python run_benchmark.py --methods dflash,dspark --datasets math500 --concurrency 32,64,128
 
 The work is split three ways: `sweep` says what to measure, `launch` runs one
 point, and this file walks the points, records failures and summarizes them.
@@ -54,9 +54,16 @@ def parse_args(argv=None):
     )
     what.add_argument("--datasets", default="sharegpt,math500")
     what.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="0 for greedy; positive for sampling on supported methods; use a matching cost profile",
+    )
+    what.add_argument("--top-p", type=float, default=1.0)
+    what.add_argument(
         "--concurrency",
         type=lambda text: [int(value) for value in text.split(",")],
-        default="4,8,16,32,64,128",
+        default="32,64,128",
     )
     what.add_argument("--standalone-draft-tokens", type=int, default=4)
     what.add_argument("--eagle3-draft-tokens", type=int, default=4)
@@ -76,6 +83,17 @@ def parse_args(argv=None):
         "--dflash-sps-table",
         type=Path,
         help="Profiled target/DFlash SPS table; required for dflash-cut",
+    )
+    what.add_argument(
+        "--cut-metrics",
+        action="store_true",
+        help="Record chain cut AUC/ECE/log-loss in cut_metrics.json; optional overhead",
+    )
+    what.add_argument(
+        "--dflash-online-calibration",
+        action="store_true",
+        help="Enable vLLM-style online logits calibration for native chain dflash-cut; "
+        "label results dflash-cut+online to keep the baseline separate",
     )
     what.add_argument(
         "--dspark-model",
@@ -159,6 +177,11 @@ def parse_args(argv=None):
     limits.add_argument("--case-timeout", type=int, default=3600)
     limits.add_argument("--request-timeout-s", type=float, default=1800)
     limits.add_argument("--cooldown-s", type=float, default=10)
+    limits.add_argument("--warmup-requests", type=int, default=4,
+                        help="Additional dataset entries for untimed warmup; 0 disables")
+    limits.add_argument("--warmup-max-tokens", type=int, default=32)
+    limits.add_argument("--warmup-concurrency", type=int, default=1,
+                        help="Concurrent warmup requests; 0 uses the measured concurrency")
     limits.add_argument(
         "--auto-profile-contexts", type=int_tuple, default=(128, 512, 2048)
     )
@@ -187,6 +210,12 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     args.methods = split(args.methods)
     args.datasets = split(args.datasets)
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be finite and nonnegative")
+    if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
+    if args.warmup_requests < 0 or args.warmup_concurrency < 0 or args.warmup_max_tokens < 1:
+        parser.error("warmup requests/concurrency must be nonnegative and tokens positive")
     if not args.concurrency or any(c < 1 for c in args.concurrency):
         parser.error("concurrency must contain positive integers")
     if (
@@ -207,6 +236,8 @@ def method_options(args):
         dflash_draft_tokens=args.dflash_draft_tokens,
         dflash_model=args.dflash_model,
         dflash_sps_table=args.dflash_sps_table,
+        dflash_online_calibration=args.dflash_online_calibration,
+        cut_metrics=args.cut_metrics,
         dspark_draft_tokens=args.dspark_draft_tokens,
         dspark_model=args.dspark_model,
         dspark_sps_table=args.dspark_sps_table,
@@ -256,13 +287,18 @@ def launcher_for(args, options):
         disable_target_cuda_graph=args.disable_target_cuda_graph,
         disable_draft_cuda_graph=args.disable_draft_cuda_graph,
         hf_hub_offline=args.hf_hub_offline,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        warmup_requests=args.warmup_requests,
+        warmup_max_tokens=args.warmup_max_tokens,
+        warmup_concurrency=args.warmup_concurrency,
     )
 
 
 def build_run(args):
     """Resolve the datasets, then freeze everything the point loop needs."""
     options = method_options(args)
-    needed = max(sweep.request_count(c) for c in args.concurrency)
+    needed = max(sweep.request_count(c) for c in args.concurrency) + args.warmup_requests
     root = args.output_root or sweep.default_root(args.target_model)
     datasets = {
         name: prepare_dataset(args, root, name, needed, dry_run=args.dry_run)
@@ -331,6 +367,19 @@ def capture_dspark_info(url, directory):
     (directory / "dspark_server_info.json").write_text(
         json.dumps(payload, indent=2) + "\n"
     )
+    metrics = [
+        s["cut_metrics"]
+        for s in payload.get("internal_states", [])
+        if s.get("cut_metrics")
+    ]
+    if metrics:
+        (directory / "cut_metrics.json").write_text(
+            json.dumps({
+                "per_dp_rank": metrics,
+                "includes_warmup": any(m.get("includes_warmup", True) for m in metrics),
+            }, indent=2)
+            + "\n"
+        )
 
 
 def print_plan(run, points):

@@ -129,6 +129,30 @@ def _for_each_impl(test_method):
 
 
 class TestComputeVerifyTokenBudget(CustomTestCase):
+    def test_graph_rounded_cost_matches_exhaustive_scalar_oracle(self):
+        survival = torch.tensor([[0.99, 0.6, 0.2], [0.8, 0.4, 0.1]])
+        table = SpsAdditiveCostTable(
+            bias_seconds=0.01,
+            bs_probes=[1, 2],
+            alpha_seconds=[0.0, 0.001],
+            m_probes=[4, 8],
+            theta_seconds=[0.0, 0.008],
+        )
+        ordered = sorted(survival.flatten().tolist(), reverse=True)
+        values = [
+            (2 + sum(ordered[:k]))
+            / table.step_time(num_reqs=2, budget=(4 if 2 + k <= 4 else 8) - 2)
+            for k in range(7)
+        ]
+        decision = compute_verify_token_budget(
+            history_survival_probs=survival,
+            sps_table=table,
+            cfg=DSparkScheduleConfig(gamma=3),
+            graph_tokens=[4, 8],
+        )
+        self.assertEqual(decision.budget, max(range(7), key=values.__getitem__))
+        self.assertAlmostEqual(decision.predicted_theta, max(values), places=5)
+
     def test_budget_argmax_matches_bruteforce_scan_across_sps_cliffs(self):
         torch.manual_seed(1)
         cfg = DSparkScheduleConfig(gamma=7)

@@ -94,6 +94,21 @@ class DSparkVerifyPlanner:
         )
         self._dcut_planner = None
         self._dcut_confidence = None
+        self._cut_metrics = None
+        self._metric_pending = None
+        if (
+            get_spec().speculative_cut_metrics
+            and get_spec().speculative_dflash_dcut_mode == "off"
+        ):
+            if self._independent_draft or getattr(
+                self.draft_model, "confidence_head", None
+            ) is None:
+                raise ValueError(
+                    "Cut metrics require DFlash D-Cut auto or a DSpark confidence head"
+                )
+            from sglang.srt.speculative.cut_metrics import CutMetrics
+
+            self._cut_metrics = CutMetrics(gamma, device, sources=("confidence_head",))
         dcut_mode = get_spec().speculative_dflash_dcut_mode
         if dcut_mode != "off" and not self._independent_draft:
             raise ValueError(
@@ -195,8 +210,13 @@ class DSparkVerifyPlanner:
                     mode=dcut_mode,
                     window=self.verify_num_draft_tokens,
                     table_path=get_spec().speculative_dflash_dcut_sps_table_path,
+                    online_calibration=get_spec().speculative_dflash_dcut_online_calibration,
+                    record_metrics=get_spec().speculative_cut_metrics,
+                    device=device,
                 )
-                self._dcut_confidence = MaxProbConfidence()
+                self._dcut_confidence = MaxProbConfidence(
+                    log_prob=get_spec().speculative_dflash_dcut_online_calibration
+                )
                 self._is_verify_all = False
                 if tp_rank == 0:
                     logger.info(
@@ -336,6 +356,8 @@ class DSparkVerifyPlanner:
         draft_tokens: torch.Tensor,
         confidence_tap: Optional[torch.Tensor] = None,
         base_logits: Optional[torch.Tensor] = None,
+        temperatures: Optional[torch.Tensor] = None,
+        greedy_mask: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         if self._dcut_planner is not None:
             if base_logits is None:
@@ -349,10 +371,17 @@ class DSparkVerifyPlanner:
             # vocabulary. Reuse those logits, in both eager and captured proposal,
             # without a second LM-head projection or a host synchronization.
             logits = base_logits.reshape(bs * self.gamma, -1)
-            aux = self._dcut_confidence.local(None, logits)
-            return self._dcut_confidence.finalize(aux, bs * self.gamma).view(
-                bs, self.gamma
+            from sglang.srt.speculative.draft_distribution_confidence import (
+                max_probability,
             )
+
+            return max_probability(
+                logits,
+                gamma=self.gamma,
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                log_prob=self._dcut_confidence.log_prob,
+            ).view(bs, self.gamma)
         if self._confidence_head is None:
             return None
         compute_confidence_hook = getattr(self.draft_model, "compute_confidence", None)
@@ -375,6 +404,35 @@ class DSparkVerifyPlanner:
             markov_head=self.draft_model.markov_head,
             gamma=self.gamma,
         )
+
+    def calibrate_confidence(self, confidence):
+        if self._dcut_planner is not None:
+            return self._dcut_planner.calibrate_confidence(confidence)
+        if self._cut_metrics is not None and confidence is not None:
+            self._metric_pending = confidence
+        return confidence
+
+    def observe_acceptance(self, correct, layout):
+        if self._dcut_planner is not None:
+            self._dcut_planner.observe_acceptance(correct, layout.verify_lens)
+        elif self._cut_metrics is not None and self._metric_pending is not None:
+            lens = (
+                layout.verify_lens
+                if layout is not None
+                else torch.full_like(correct, self.verify_num_draft_tokens)
+            )
+            self._cut_metrics.observe(
+                self._metric_pending, self._metric_pending, correct, lens
+            )
+            self._metric_pending = None
+
+    def dump_cut_metrics(self):
+        metrics = (
+            self._dcut_planner.metrics
+            if self._dcut_planner is not None
+            else self._cut_metrics
+        )
+        return metrics.export() if metrics is not None else None
 
     def prepare_verify_budget(
         self, batch: ScheduleBatch, future_map: FutureMap
@@ -431,6 +489,8 @@ class DSparkVerifyPlanner:
     def set_forced_budget_frac(self, frac) -> None:
         if self._budget_planner is not None:
             self._budget_planner.forced_budget_frac = frac
+        if self._dcut_planner is not None:
+            self._dcut_planner.forced_budget_frac = frac
 
     def compute_budget_sync(
         self,
@@ -1043,6 +1103,7 @@ def compute_verify_token_budget(
     sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
     cfg: DSparkScheduleConfig,
     num_anchor_requests: Optional[int] = None,
+    graph_tokens: Optional[list[int]] = None,
 ) -> VerifyBudgetDecision:
     # Some requests may contribute an anchor without any draft candidates.
     num_requests = history_survival_probs.shape[0]
@@ -1067,12 +1128,14 @@ def compute_verify_token_budget(
             table=sps_table,
             num_requests=int(num_requests),
             num_budgets=int(tau_star.numel()),
+            graph_tokens=graph_tokens,
         )
         theta = tau_star / step_time
         idx = int(torch.argmax(theta))
         predicted_step_seconds = float(step_time[idx])
     else:
         batch_tokens = num_requests + torch.arange(tau_star.numel(), dtype=torch.int64)
+        batch_tokens = _executed_tokens(batch_tokens, graph_tokens)
         sps = _lookup_sps_tensor(sps_table=sps_table, batch_tokens=batch_tokens)
         theta = tau_star * sps
         idx = int(torch.argmax(theta))
@@ -1095,17 +1158,32 @@ def _lookup_sps_tensor(
     return sps[idx]
 
 
+def _executed_tokens(tokens: torch.Tensor, graph_tokens: Optional[list[int]]):
+    if not graph_tokens:
+        return tokens
+    grid = torch.tensor(graph_tokens, dtype=tokens.dtype, device=tokens.device)
+    indices = torch.bucketize(tokens, grid).clamp_(max=grid.numel() - 1)
+    # Beyond the largest capture, execution falls back to eager mode.
+    return torch.where(tokens <= grid[-1], grid[indices], tokens)
+
+
 def _additive_step_time_tensor(
-    *, table: SpsAdditiveCostTable, num_requests: int, num_budgets: int
+    *,
+    table: SpsAdditiveCostTable,
+    num_requests: int,
+    num_budgets: int,
+    graph_tokens: Optional[list[int]] = None,
 ) -> torch.Tensor:
     floor = table.bias_seconds + _interp_clamped(
         table.bs_probes, table.alpha_seconds, float(num_requests)
     )
     m_probes = torch.tensor(table.m_probes, dtype=torch.float64)
     theta_vals = torch.tensor(table.theta_seconds, dtype=torch.float64)
-    m = (num_requests + torch.arange(num_budgets, dtype=torch.float64)).clamp_(
-        min=float(table.m_probes[0]), max=float(table.m_probes[-1])
-    )
+    m = _executed_tokens(
+        num_requests + torch.arange(num_budgets, dtype=torch.float64), graph_tokens
+    ).clamp_(min=float(table.m_probes[0]), max=float(table.m_probes[-1]))
+    if m_probes.numel() == 1:
+        return torch.full_like(m, floor + float(theta_vals[0]))
     hi = torch.bucketize(m, m_probes, right=True).clamp_(1, m_probes.numel() - 1)
     lo = hi - 1
     span = (m_probes[hi] - m_probes[lo]).clamp_(min=1e-9)
@@ -1165,6 +1243,11 @@ class HostConfidenceBudgetPlanner:
             history_survival_probs=survival,
             sps_table=self.sps_table,
             cfg=self.cfg,
+            graph_tokens=(
+                ragged_capture_num_tokens(model_runner=self._model_runner)
+                if self._model_runner is not None
+                else None
+            ),
         )
         self.last_decision = decision
         return decision.budget

@@ -222,6 +222,8 @@ class DsparkDraftSampler:
                 draft_tokens=draft_tokens,
                 confidence_tap=confidence_tap,
                 base_logits=base_logits,
+                temperatures=self.temperatures[:bs] if self.folded_sampling else None,
+                greedy_mask=self.greedy_mask[:bs] if self.folded_sampling else None,
             )
             self.confidence_out[:bs].copy_(confidence)
 

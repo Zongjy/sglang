@@ -775,6 +775,17 @@ class ModelConfig:
 
         from sglang.srt.configs.dots3 import Dots3Config
 
+        if (
+            is_draft_model
+            and self.speculative_algorithm == "DSPARK"
+            and self.hf_config.architectures[0] == "DFlashDraftModel"
+        ):
+            # ZLab's block includes the anchor query, whose logits are skipped.
+            # Reuse the independent DSpark adapter without changing the weights.
+            self.hf_config.sample_from_anchor = False
+            self.hf_config.dspark_block_size = self.hf_config.block_size - 1
+            self.hf_config.architectures[0] = "DSparkDraftModel"
+
         if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
             self.hf_config.architectures[0] = (
                 self.hf_text_config.configure_draft_model()

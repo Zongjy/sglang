@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Launch DeepSpec b8 and profile its SPS table for compact scheduling.
+"""Profile chain SD costs using the DSPARK execution path (TP layout unchanged).
 
-b8 means seven draft positions plus the anchor. The DSPARK execution path supports
-DSpark and DeepSpec DFlash (markov_rank=0) checkpoints via --draft-model. A table
-is bound to its target/draft models, TP layout and context length; it must be
-profiled again when these change. --dry-run only prints commands.
---2d profiles a compact DSpark request-count x verify-budget grid and fits an
-additive cost model; no existing SPS table is needed. Without --2d, use the
-static one-dimensional sweep. Two-dimensional sampling requires a DSpark
-checkpoint with its trained confidence head.
-The native profiler records the batches that fit the server's KV capacity;
-inspect its manifest/rounds before using the table at larger concurrency.
+Supports DSpark and independent DFlash checkpoints, including ZLab W16.
+--draft-tokens includes the anchor. --2d scans request counts and extra-token
+budgets on one server, then fits the native additive cost model. Use --draft-kind
+dflash for logits-based D-Cut; its bootstrap table is only used to start the
+server and is bypassed by forced budgets during measurement. Default caps cover
+low/full verification and powers of two, deduplicated by executed graph.
+Real acceptance preserves the serving kernels; temperature 0
+profiles greedy, positive temperature profiles sampling. Legacy --fracs supported.
 """
 
 from __future__ import annotations
@@ -43,8 +41,8 @@ def budget_fractions(value):
         values = sorted({float(item) for item in value.split(",")})
     except ValueError as exc:
         raise argparse.ArgumentTypeError("expected comma-separated fractions") from exc
-    if not values or any(not math.isfinite(item) or not 0 < item <= 1 for item in values):
-        raise argparse.ArgumentTypeError("budget fractions must be finite and in (0, 1]")
+    if not values or any(not math.isfinite(item) or not 0 <= item <= 1 for item in values):
+        raise argparse.ArgumentTypeError("budget fractions must be finite and in [0, 1]")
     return values
 
 
@@ -52,16 +50,22 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-model", default="Qwen/Qwen3-8B")
     parser.add_argument("--draft-model", default="deepseek-ai/dspark_qwen3_8b_block7")
+    parser.add_argument("--draft-kind", choices=("dspark", "dflash"), default="dspark")
+    parser.add_argument("--draft-tokens", type=int, default=8,
+                        help="Verify window including the anchor; use 16 for ZLab b16")
     parser.add_argument("--gpus", default="0,1")
     parser.add_argument("--2d", dest="two_dimensional", action="store_true",
                         help="Profile a compact request-count x budget grid without an existing SPS table")
     parser.add_argument("--fracs", type=budget_fractions,
-                        help="Comma-separated extra-token budget fractions; implies --2d (default: 0.125,0.25,0.5,0.75,1)")
-    parser.add_argument("--batch-size", type=batch_sizes, default=batch_sizes("1,2,4,8,16,32,64,128"),
+                        help="Optional legacy extra-token fractions; implies --2d; duplicate graphs are skipped")
+    parser.add_argument("--verify-caps", type=batch_sizes, help="Average anchor-inclusive caps; default powers of two up to window; deduplicated by graph")
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--batch-size", type=batch_sizes, default=batch_sizes("32,64,128"),
                         help="Comma-separated running-request counts; max sets server and graph capacity")
-    parser.add_argument("--input-len", type=int, default=2048)
+    parser.add_argument("--input-len", type=int, default=1024)
     parser.add_argument("--min-steady-steps", type=int, default=32)
-    parser.add_argument("--min-steady-seconds", type=float, default=10.0)
+    parser.add_argument("--min-steady-seconds", type=float, default=1.0)
     parser.add_argument("--round-timeout", type=float, default=300.0)
     parser.add_argument("--ramp-token-slack", type=int, default=0)
     parser.add_argument("--repeats", type=int, default=1)
@@ -73,12 +77,20 @@ def parse_args(argv=None):
     parser.add_argument("--sglang-bin", default=str(launch.REPO / ".venv/bin/sglang"))
     parser.add_argument("--hf-hub-offline", choices=("0", "1"), default="1")
     parser.add_argument("--output", type=Path,
-                        help="New SPS JSON path; default includes draft, target, b8, TP, context and a unique UTC timestamp")
+                        help="New SPS JSON path; default includes draft, target, window, TP, context and a unique UTC timestamp")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    args.two_dimensional = args.two_dimensional or args.fracs is not None
-    if args.two_dimensional and args.fracs is None:
-        args.fracs = budget_fractions("0.125,0.25,0.5,0.75,1")
+    if args.draft_tokens < 2:
+        parser.error("--draft-tokens must be >= 2")
+    if args.fracs is not None and args.verify_caps is not None:
+        parser.error("--fracs and --verify-caps are mutually exclusive")
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be finite and nonnegative")
+    if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
+    args.two_dimensional = args.two_dimensional or args.fracs is not None or args.verify_caps is not None
+    if args.two_dimensional and args.fracs is None and args.verify_caps is None:
+        args.verify_caps = sorted({1, args.draft_tokens, *[2**k for k in range(1, 16) if 2**k < args.draft_tokens]})
     if any(value < 1 for value in (args.input_len, args.min_steady_steps, args.repeats,
                                   args.startup_timeout, args.case_timeout)):
         parser.error("length, step/repeat counts and timeouts must be positive")
@@ -97,7 +109,7 @@ def parse_args(argv=None):
         draft = re.sub(r"[^a-z0-9]+", "_", args.draft_model.rstrip("/").rsplit("/", 1)[-1].lower()).strip("_")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         args.output = launch.BENCH / "results" / (
-            f"{draft}_{model}_b8_tp{len(devices)}_ctx{args.input_len}_sps_"
+            f"{draft}_{model}_b{args.draft_tokens}_tp{len(devices)}_ctx{args.input_len}_sps_"
             f"{'2d_' if args.two_dimensional else ''}{stamp}.json"
         )
     args.output = args.output.expanduser().resolve()
@@ -108,33 +120,37 @@ def parse_args(argv=None):
 
 def build_plan(args):
     # Keep the native profiler's request budget in sync with round_max_new_tokens:
-    # 8 warmup steps + max(steps, ceil(seconds / 0.02)) + 64 slack steps.
-    max_tokens = 8 + max(args.min_steady_steps, math.ceil(args.min_steady_seconds / 0.02)) + 64
+    # 8 warmup steps + max(steps, ceil(seconds / 0.02)) + 16 slack steps.
+    max_tokens = (8 + max(args.min_steady_steps, math.ceil(args.min_steady_seconds / 0.02)) + 16) * args.draft_tokens
     max_tokens += args.ramp_token_slack
     method = sweep.Method(
         name="DeepSpec-SPS-profile",
         engine="sglang",
-        draft_algorithm="dspark",
+        draft_algorithm=args.draft_kind,
         draft_model=args.draft_model,
-        draft_tokens=8,
+        draft_tokens=args.draft_tokens,
         args=(
             "--speculative-algorithm", "DSPARK",
             "--speculative-draft-model-path", args.draft_model,
-            "--speculative-dspark-block-size", "7",
-            "--speculative-num-draft-tokens", "8",
+            "--speculative-dspark-block-size", str(args.draft_tokens - 1),
+            "--speculative-num-draft-tokens", str(args.draft_tokens),
             # SPS rounds must admit the full requested batch, including tail slots.
             "--min-free-slots-delay", "1",
-            "--context-length", str(args.input_len + max_tokens + 8 + 256),
-        ),
+            "--context-length", str(args.input_len + max_tokens + args.draft_tokens + 256),
+        ) + ((
+            "--speculative-dflash-dcut-mode", "auto",
+            "--speculative-dflash-dcut-sps-table-path",
+            str(args.output.with_suffix(".profile") / "bootstrap_sps.json"),
+        ) if args.draft_kind == "dflash" and args.two_dimensional else ()),
         # fetch_server_context in the native profiler requires all three.
         env=(
             ("SGLANG_RAGGED_VERIFY_MODE", "compact" if args.two_dimensional else "static"),
-            ("SGLANG_SIMULATE_ACC_LEN", "1"),
+            ("SGLANG_SIMULATE_ACC_LEN", "0"),
             ("SGLANG_DSPARK_ENABLE_SPS_RECORD", "1"),
         ),
     )
     settings = launch.LaunchSettings(
-        target_model=args.target_model, draft_model=args.draft_model, draft_tokens=8,
+        target_model=args.target_model, draft_model=args.draft_model, draft_tokens=args.draft_tokens,
         max_tokens=max_tokens, prompt_max_tokens=args.input_len, gpus=args.gpus,
         python_bin=args.python_bin, sglang_bin=args.sglang_bin, http_port=args.port,
         mem_fraction_static=args.mem_fraction_static, startup_timeout=args.startup_timeout,
@@ -147,8 +163,10 @@ def build_plan(args):
             args.python_bin, "-m", "sglang.benchmark.dspark_sps_profiler", "all",
             "--base-url", launch.base_url(settings),
             "--batch-size", *(str(size) for size in args.batch_size),
-            *(("--fracs", *(str(frac) for frac in args.fracs)) if args.two_dimensional else ()),
-            "--input-len", str(args.input_len), "--temperature", "0",
+            *(("--fracs", *(str(frac) for frac in args.fracs)) if args.fracs is not None else ()),
+            *(("--verify-caps", *(str(cap) for cap in args.verify_caps)) if args.verify_caps is not None else ()),
+            "--input-len", str(args.input_len), "--temperature", str(args.temperature),
+            "--top-p", str(args.top_p),
             "--min-steady-steps", str(args.min_steady_steps),
             "--min-steady-seconds", str(args.min_steady_seconds),
             "--round-timeout", str(args.round_timeout),
@@ -181,7 +199,7 @@ def main():
     plan = launch.commands(method, settings, max(args.batch_size), directory=work)
     print(f"Output: {args.output}", flush=True)
     print(f"Table binding: target={args.target_model}, draft={args.draft_model}, "
-          f"verify_window=8, TP={len(args.gpus.split(','))}, context={args.input_len}, "
+          f"verify_window={args.draft_tokens}, TP={len(args.gpus.split(','))}, context={args.input_len}, "
           f"mode={'compact/2d' if args.two_dimensional else 'static/1d'}", flush=True)
     print(f"Logs: {work} (client.log contains profiler output)", flush=True)
     for command in (*plan, profiler):
@@ -195,6 +213,13 @@ def main():
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", args.port))
     work.mkdir(parents=True, exist_ok=False)
+    if args.draft_kind == "dflash" and args.two_dimensional:
+        # A positive placeholder lets D-Cut initialize. Every measured round
+        # supplies a forced budget; this is never the resulting cost table.
+        (work / "bootstrap_sps.json").write_text(json.dumps({
+            "bias_seconds": 1.0, "bs_probes": [1], "alpha_seconds": [0.0],
+            "m_probes": [1], "theta_seconds": [0.0],
+        }) + "\n")
     (work / "profiler-command.sh").write_text(launch.format_command(profiler) + "\n")
     metadata = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     (work / "args.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -209,8 +234,9 @@ def main():
         target_model=args.target_model,
         draft_model=args.draft_model,
         speculative_algorithm="DSPARK",
-        speculative_dspark_block_size=7,
-        verify_num_draft_tokens=8,
+        draft_kind=args.draft_kind,
+        speculative_dspark_block_size=args.draft_tokens - 1,
+        verify_num_draft_tokens=args.draft_tokens,
         ragged_verify_mode="compact" if args.two_dimensional else "static",
     )
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")

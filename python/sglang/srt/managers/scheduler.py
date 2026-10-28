@@ -5059,8 +5059,20 @@ class Scheduler(
             if info_record is not None:
                 ret["dspark_info_record"] = info_record
 
+        if self.draft_worker is not None and hasattr(
+            self.draft_worker, "dump_cut_metrics"
+        ):
+            cut_metrics = self.draft_worker.dump_cut_metrics()
+            if cut_metrics is not None:
+                ret["cut_metrics"] = cut_metrics
+
         if envs.SGLANG_EXPOSE_OWN_ENV_VARS.get():
             ret["env_vars"] = exportable_env_vars()
+
+        if self.draft_worker is not None and hasattr(
+            self.draft_worker, "dump_online_calibration"
+        ):
+            ret["online_acceptance_calibration"] = self.draft_worker.dump_online_calibration()
 
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
@@ -5078,6 +5090,7 @@ class Scheduler(
                 "dspark_force_budget_frac",
                 "dspark_clear_info_records",
                 "block_tree_profile",
+                "speculative_reset_cut_metrics",
             ]
         )
 
@@ -5102,6 +5115,13 @@ class Scheduler(
                 )
                 if_success = False
                 break
+            elif k == "speculative_reset_cut_metrics":
+                if v != 1 or not self.is_fully_idle() or not hasattr(
+                    self.draft_worker, "reset_cut_metrics"
+                ):
+                    logging.warning("Cut metrics reset requires an idle cut worker and value 1.")
+                    if_success = False
+                    break
             elif k == "dspark_force_budget_frac":
                 if not self.spec_algorithm.is_dspark() or not hasattr(
                     self.draft_worker, "set_dspark_forced_budget_frac"
@@ -5111,9 +5131,9 @@ class Scheduler(
                     )
                     if_success = False
                     break
-                if v is not None and not (0.0 < float(v) <= 1.0):
+                if v is not None and not (0.0 <= float(v) <= 1.0):
                     logging.warning(
-                        f"dspark_force_budget_frac must be in (0, 1] or null, got {v}."
+                        f"dspark_force_budget_frac must be in [0, 1] or null, got {v}."
                     )
                     if_success = False
                     break
@@ -5158,6 +5178,8 @@ class Scheduler(
             # DSpark control keys are worker commands, not server args; route
             # them to the draft worker and keep them out of the override.
             remaining = dict(server_args_dict)
+            if remaining.pop("speculative_reset_cut_metrics", None):
+                self.draft_worker.reset_cut_metrics()
             frac = remaining.pop("dspark_force_budget_frac", None)
             if "dspark_force_budget_frac" in server_args_dict:
                 self.draft_worker.set_dspark_forced_budget_frac(

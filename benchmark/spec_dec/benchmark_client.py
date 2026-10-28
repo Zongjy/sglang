@@ -3,7 +3,7 @@
 
 Requests arrive according to a Poisson process and are admitted through a
 client-side FIFO concurrency cap. Prompts come from converted ShareGPT JSONL,
-are truncated by tokenizer length, and use greedy decoding: fixed-length by
+are truncated by tokenizer length, and use configurable sampling: fixed-length by
 default, or stopping at EOS with `--no-ignore-eos`.
 """
 from __future__ import annotations
@@ -239,7 +239,7 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     dispatch = started - benchmark_started
     error = None
     try:
-        payload = {"text": prompt, "sampling_params": {"temperature": config.temperature, "max_new_tokens": config.max_tokens, "ignore_eos": config.ignore_eos}, "stream": True}
+        payload = {"text": prompt, "sampling_params": {"temperature": config.temperature, "top_p": config.top_p, "top_k": -1, "max_new_tokens": config.max_tokens, "ignore_eos": config.ignore_eos}, "stream": True}
         async with client.stream("POST", "/generate", json=payload) as response:
             response.raise_for_status()
             async for raw in iter_sse_data(response):
@@ -317,22 +317,90 @@ async def run_point(config, point, prompts):
     return results, summary
 
 
-async def warmup(config, prompt):
-    async with httpx.AsyncClient(base_url=config.url, timeout=httpx.Timeout(config.request_timeout_s)) as client:
-        for _ in range(4):
-            response = await client.post("/generate", json={"text": prompt, "sampling_params": {"temperature": 0, "max_new_tokens": 32, "ignore_eos": True}})
+async def warmup(config, point, prompts, output):
+    """Learn on warmup labels, then reset only measurement counters."""
+    concurrency = min(
+        config.warmup_concurrency or point.max_concurrency,
+        point.max_concurrency,
+        max(1, len(prompts)),
+    )
+    report = {
+        "requests": len(prompts), "max_tokens": config.warmup_max_tokens,
+        "concurrency": concurrency, "temperature": config.temperature,
+        "top_p": config.top_p, "top_k": -1, "metrics_reset": False,
+    }
+    started = time.perf_counter()
+    async with httpx.AsyncClient(
+        base_url=config.url, timeout=httpx.Timeout(config.request_timeout_s),
+        limits=httpx.Limits(max_connections=concurrency),
+    ) as client:
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def generate(prompt):
+            async with semaphore:
+                response = await client.post("/generate", json={
+                    "text": prompt, "stream": False,
+                    "sampling_params": {
+                        "temperature": config.temperature, "top_p": config.top_p,
+                        "top_k": -1,
+                        "max_new_tokens": config.warmup_max_tokens, "ignore_eos": True,
+                    },
+                })
+                response.raise_for_status()
+                meta = response.json().get("meta_info", {})
+                if meta.get("completion_tokens") != config.warmup_max_tokens:
+                    raise RuntimeError(f"Incomplete warmup request: {meta}")
+
+        await asyncio.gather(*(generate(prompt) for prompt in prompts))
+        report["wall_seconds"] = time.perf_counter() - started
+        # Keep fitted coefficients and pending fit statistics. Only metrics are
+        # cleared, on an idle server, before the measured request clock starts.
+        if config.reset_cut_metrics:
+            for attempt in range(50):
+                response = await client.post("/set_internal_state", json={
+                    "server_args": {"speculative_reset_cut_metrics": 1},
+                })
+                response.raise_for_status()
+                replies = response.json()
+                replies = replies if isinstance(replies, list) else [replies]
+                if replies and all(
+                    (r.get("updated") if isinstance(r, dict) else r) is True
+                    for r in replies
+                ):
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                raise RuntimeError("Server refused to reset cut metrics after warmup")
+            report["metrics_reset"] = True
+            response = await client.get("/server_info")
             response.raise_for_status()
+            states = response.json().get("internal_states", [])
+            collectors = [s["cut_metrics"] for s in states if s.get("cut_metrics")]
+            if not collectors or any(
+                m["decode_steps"] != 0 or m.get("includes_warmup", True)
+                for m in collectors
+            ):
+                raise RuntimeError("Cut metrics reset was not reflected by server_info")
+            report["online_calibration"] = [
+                s["online_acceptance_calibration"]
+                for s in states if s.get("online_acceptance_calibration")
+            ]
+    (output / f"warmup_c{point.max_concurrency}.json").write_text(
+        json.dumps(report, indent=2) + "\n"
+    )
+    print("Warmup: " + json.dumps(report), flush=True)
     await asyncio.sleep(config.cooldown_s)
 
 
 async def main_async(config):
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(config.tokenizer, revision=config.tokenizer_revision, trust_remote_code=True)
-    prompts = load_prompts(Path(config.dataset), max(p.num_requests for p in config.points), config.prompt_max_tokens, tokenizer)
+    measured_count = max(p.num_requests for p in config.points)
+    prompts = load_prompts(Path(config.dataset), measured_count + config.warmup_requests, config.prompt_max_tokens, tokenizer)
     output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
-    await warmup(config, prompts[0])
     summaries = []
     for point in config.points:
+        await warmup(config, point, prompts[measured_count:], output)
         results, summary = await run_point(config, point, prompts)
         summaries.append(summary)
         with (output / f"{config.label}_c{point.max_concurrency}.jsonl").open("w") as handle:
@@ -361,11 +429,22 @@ def main():
     )
     parser.add_argument("--prompt-max-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--warmup-requests", type=int, default=4)
+    parser.add_argument("--warmup-max-tokens", type=int, default=32)
+    parser.add_argument("--warmup-concurrency", type=int, default=1)
+    parser.add_argument("--reset-cut-metrics", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--request-timeout-s", type=float, default=1800.0)
     parser.add_argument("--cooldown-s", type=float, default=10.0)
     parser.add_argument("--output-dir", default=str(ROOT / "results"))
     config = parser.parse_args(); config.points = parse_load_points(config.load_points)
+    if not math.isfinite(config.temperature) or config.temperature < 0:
+        parser.error("--temperature must be finite and nonnegative")
+    if not math.isfinite(config.top_p) or not 0 < config.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
+    if config.warmup_requests < 0 or config.warmup_concurrency < 0 or config.warmup_max_tokens < 1:
+        parser.error("invalid warmup request/concurrency/token counts")
     summaries = asyncio.run(main_async(config))
     incomplete = [item for item in summaries if item.completed != item.num_requests]
     if incomplete:

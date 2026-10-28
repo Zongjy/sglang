@@ -98,6 +98,18 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Legacy DFLASH only: optional safetensors confidence head trained on this drafter; default and DeepSpec DFlash D-Cut use softmax maximum probability.",
     ] = None
+    speculative_dflash_dcut_online_calibration: A[
+        bool,
+        "Online calibration of DFlash logits for chain D-Cut (DFLASH or DSPARK). "
+        "Uses a shared slope and per-position biases, refit every 100 decode steps "
+        "from actual verification labels; does not update model weights. "
+        "Requires D-Cut auto and logits confidence; disabled by default.",
+    ] = False
+    speculative_cut_metrics: A[
+        bool,
+        "Collect bounded GPU histograms for chain-cut ROC-AUC (approximate), ECE and log-loss. "
+        "Export via /server_info; disabled by default. DFLASH/DSPARK chain only.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
