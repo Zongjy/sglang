@@ -19,6 +19,20 @@ def fitting_sizes(sizes, context, window, capacity):
 
 
 def calibrate(executor, client, args, rank, shared):
+    if getattr(args, "cost_profile", None):
+        from pathlib import Path
+
+        profile = json.loads(Path(args.cost_profile).read_text())
+        expected = dict(target_model=args.model, draft_model=args.draft_model,
+                        draft_algorithm=args.draft_algorithm, block_size=args.block_size,
+                        target_tp=args.target_tp, execution_mode=args.execution_mode,
+                        microbatch=args.microbatch, context_capacity=args.context_capacity,
+                        verify_graph_tokens=executor.verify_graph_grid())
+        for key, value in expected.items():
+            if profile.get(key) != value:
+                raise ValueError(f"cost profile {key} mismatch: {profile.get(key)!r} != {value!r}")
+        CostModel(profile)
+        return profile
     if getattr(args, "tree_budget", 0):
         from .tree_execution import calibrate_tree
 
@@ -56,6 +70,10 @@ def calibrate(executor, client, args, rank, shared):
         draft_model=getattr(args, "draft_model", None),
         draft_algorithm=getattr(args, "draft_algorithm", "dflash"),
         block_size=args.block_size,
+        target_tp=args.target_tp,
+        execution_mode=args.execution_mode,
+        microbatch=args.microbatch,
+        context_capacity=args.context_capacity,
         verify=[],
         draft=[],
         overlap_draft=[],

@@ -9,7 +9,7 @@ def parse_args():
     parser.add_argument("--role", choices=["target", "draft"], required=True)
     parser.add_argument(
         "--execution-mode",
-        choices=["psd_tbo", "sbo_suffix", "sbo_spectre"],
+        choices=["psd_tbo", "psd_serial", "sbo_suffix", "sbo_spectre"],
         default="psd_tbo",
     )
     parser.add_argument("--host", required=True, help="target's RDMA address")
@@ -48,6 +48,11 @@ def parse_args():
     parser.add_argument("--tree-calibration-b", type=float, default=0.0)
     parser.add_argument("--max-running-requests", type=int, required=True)
     parser.add_argument("--dcut", choices=["off", "auto"])
+    parser.add_argument("--online-calibration", action="store_true",
+                        help="online calibration of chain CUT acceptance probabilities")
+    parser.add_argument("--cost-profile", help="reuse a matching remote CUT cost profile")
+    parser.add_argument("--tbo-cut-objective", choices=["period"],
+                        help="Compatibility flag: chain TBO CUT defaults to G/max(V,D) with TBO contention costs")
     parser.add_argument("--context-capacity", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--mem-fraction-static", type=float, default=0.7)
@@ -115,8 +120,8 @@ def parse_args():
             else 4
         )
     )
-    if args.draft_algorithm == "dspark" and args.execution_mode != "psd_tbo":
-        parser.error("DeepSpec remote block drafters currently support psd_tbo only")
+    if args.draft_algorithm == "dspark" and args.execution_mode not in ("psd_tbo", "psd_serial"):
+        parser.error("DeepSpec remote block drafters support psd_tbo and psd_serial")
     if args.draft_algorithm not in ("dflash", "dspark") and (
         args.execution_mode != "sbo_spectre" or args.dcut not in (None, "off")
     ):
@@ -154,6 +159,20 @@ def parse_args():
     elif args.tree_budget < 0:
         parser.error("tree budget must be nonnegative")
     args.dcut = args.dcut or ("auto" if args.execution_mode == "sbo_suffix" else "off")
+    if args.tbo_cut_objective == "period" and (
+        args.execution_mode != "psd_tbo" or args.dcut != "auto" or args.tree_budget
+    ):
+        parser.error("TBO period objective requires chain psd_tbo with --dcut auto")
+    if args.execution_mode == "psd_tbo" and args.dcut == "auto" and not args.tree_budget:
+        args.tbo_cut_objective = "period"
+    if args.online_calibration and (
+        args.execution_mode not in ("psd_tbo", "psd_serial")
+        or args.dcut != "auto" or args.tree_budget
+    ):
+        parser.error("online calibration requires chain psd_tbo/psd_serial with --dcut auto")
+    if args.cost_profile and (args.execution_mode not in ("psd_tbo", "psd_serial")
+                             or args.dcut != "auto" or args.tree_budget):
+        parser.error("cost-profile requires chain psd_tbo/psd_serial with --dcut auto")
     if args.execution_mode == "sbo_suffix" and args.dcut != "auto":
         parser.error("SBO-suffix requires --dcut auto")
     if args.execution_mode == "sbo_spectre":
@@ -184,7 +203,7 @@ def parse_args():
         parser.error("invalid SBO-suffix quality probe configuration")
     args.microbatch = (
         args.max_running_requests
-        if args.execution_mode in ("sbo_suffix", "sbo_spectre")
+        if args.execution_mode in ("psd_serial", "sbo_suffix", "sbo_spectre")
         else (args.max_running_requests + 1) // 2
     )
     return args

@@ -38,6 +38,10 @@ FAMILIES = (
     "dflash-tbo",
     "dspark-tbo",
     "dflash-tbo-cut",
+    "dflash-tbo-cut-online",
+    "dflash-serial",
+    "dflash-serial-cut",
+    "dflash-serial-cut-online",
     "dspark-tbo-cut",
     "dflash-tree",
     "dspark-tree",
@@ -92,6 +96,7 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     dflash_model: str = "deepseek-ai/dflash_qwen3_8b_block7"
     dflash_sps_table: Path | None = None
     dflash_online_calibration: bool = False
+    tbo_cut_objective: str | None = None
     cut_metrics: bool = False
     dspark_draft_tokens: int = 8
     dspark_model: str = "deepseek-ai/dspark_qwen3_8b_block7"
@@ -127,29 +132,34 @@ def _prompts(path, conversation_only=False):
     return rows
 
 
-def prepare(name, source, destination, count, *, dry_run=False):
-    """ShareGPT is long enough to use as-is; the other domains are cycled."""
+def prepare(name, source, destination, count, *, dry_run=False, warmup_count=0):
+    """Reserve the final source rows for warmup before cycling measured prompts."""
     rows = _prompts(source, conversation_only=name == "sharegpt")
+    measured_count = count - warmup_count
+    if measured_count < 1 or not 0 <= warmup_count < len(rows):
+        raise ValueError(f"{name}: need measured prompts and {warmup_count} separate warmup prompts")
+    pool = rows[:-warmup_count] if warmup_count else rows
     if name == "sharegpt":
-        if len(rows) < count:
+        if len(pool) < measured_count:
             raise ValueError(f"ShareGPT needs {count} prompts, found {len(rows)}")
-        return source
     print(
-        f"{name}: {len(rows)} source prompts; first {count} requests cycle in source order",
+        f"{name}: {measured_count} measured requests from {len(pool)} prompts; "
+        f"{warmup_count} held-out warmup prompts",
         flush=True,
     )
     if not dry_run:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("w") as handle:
             for i in range(count):
+                index = i % len(pool) if i < measured_count else len(pool) + i - measured_count
                 # Adapt only the client-facing schema; keep the original prompt text.
                 handle.write(
                     json.dumps(
                         dict(
                             category="conversation",
                             source_dataset=name,
-                            source_index=i % len(rows),
-                            turns=[rows[i % len(rows)]],
+                            source_index=index,
+                            turns=[rows[index]],
                         ),
                         ensure_ascii=False,
                     )
@@ -375,24 +385,35 @@ def _tree_cost_table(table, family, options, draft_model, tokens):
 
 
 def _method(family, options):
-    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut"):
+    explicit_online = family in ("dflash-serial-cut-online", "dflash-tbo-cut-online")
+    if explicit_online:
+        family = family.removesuffix("-online")
+    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut", "dflash-serial", "dflash-serial-cut"):
         model_kind = family.split("-", 1)[0]
         tokens = _draft_tokens(family, options)
         if tokens < 2:
             raise ValueError(
                 f"--{model_kind}-draft-tokens must be >= 2 (draft positions + anchor)"
             )
+        online = (explicit_online or options.dflash_online_calibration) and family in (
+            "dflash-tbo-cut", "dflash-serial-cut"
+        )
+        period = family in (
+            "dflash-tbo-cut", "dspark-tbo-cut"
+        )
         return Method(
-            name=family.replace("-", "+"),
+            name=family.replace("-", "+") + ("+online" if online else ""),
             engine="psd",
-            execution_mode="psd_tbo",
+            execution_mode="psd_serial" if family.startswith("dflash-serial") else "psd_tbo",
             # The checkpoint selects rank0 logits or the trained confidence head.
             draft_algorithm="dspark",
             draft_model=(
                 options.dflash_model if model_kind == "dflash" else options.dspark_model
             ),
             draft_tokens=tokens,
-            args=("--dcut", "auto" if family.endswith("-cut") else "off"),
+            args=("--dcut", "auto" if family.endswith("-cut") else "off")
+                 + (("--online-calibration",) if online else ())
+                 + (("--tbo-cut-objective", "period") if period else ()) ,
         )
     if family == "sbo_suffix":
         # SBO-suffix owns its auto cut and per-step cap; the worker rejects other modes.
@@ -455,10 +476,17 @@ def _method(family, options):
 
 def methods(names, options):
     """Build one Method per family, rejecting obsolete names and duplicate labels."""
-    if options.dflash_online_calibration and "dflash-cut" not in names:
-        raise ValueError(
-            "--dflash-online-calibration requires native chain --methods dflash-cut"
-        )
+    base_names = {name.removesuffix("-online") for name in names}
+    if options.dflash_online_calibration and not base_names.intersection(
+        {"dflash-cut", "dflash-tbo-cut", "dflash-serial-cut"}
+    ):
+        raise ValueError("--dflash-online-calibration requires a DFlash chain CUT method")
+    if options.tbo_cut_objective not in (None, "period"):
+        raise ValueError("TBO CUT now uses the period objective; overlap is retired")
+    if options.tbo_cut_objective == "period" and not base_names.intersection(
+        {"dflash-tbo-cut", "dspark-tbo-cut"}
+    ):
+        raise ValueError("--tbo-cut-objective period requires a remote chain TBO CUT method")
     unknown = [name for name in names if name not in FAMILIES]
     if unknown:
         raise ValueError(f"unknown method family: {', '.join(unknown)}")
@@ -515,8 +543,33 @@ def summary_path(directory, method):
 
 
 def done(directory, method):
-    """A point is finished when its client summary or a FAILED marker is present."""
-    return summary_path(directory, method).is_file() or (directory / "FAILED").is_file()
+    """Resume only successful measurements, never a failed or partial point."""
+    path = summary_path(directory, method)
+    if not path.is_file() or (directory / "FAILED").exists():
+        return False
+    try:
+        rows = json.loads(path.read_text())
+        return bool(rows) and all(
+            row.get("num_requests", 0) > 0
+            and row.get("completed") == row["num_requests"] for row in rows
+        )
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def check_existing_objective(directory, method):
+    """Do not overwrite or resume legacy TBO results under the standard label."""
+    if "--tbo-cut-objective" not in method.args or not done(directory, method):
+        return
+    try:
+        actual = json.loads((directory / "engine_diagnostics.json").read_text()).get("cut_objective")
+    except (OSError, ValueError, AttributeError):
+        actual = None
+    if actual != "tbo_period":
+        raise ValueError(
+            f"{directory}: existing CUT objective is {actual!r}, not tbo_period; "
+            "use a new --output-root to preserve the old experiment"
+        )
 
 
 def default_root(target_model, now=None):

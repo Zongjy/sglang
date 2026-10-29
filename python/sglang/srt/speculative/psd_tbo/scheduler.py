@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from .calibration import calibrate
+from .acceptance_trace import AcceptanceTrace
 from .cuda_graph import execution_config
 from .dcut import CostModel
 from .model import TargetExecutor
@@ -31,6 +32,11 @@ def apply_controls(scheduler, messages):
             scheduler.emit(
                 dict(type="metrics", nonce=message["nonce"], values=scheduler.metrics())
             )
+        elif kind == "reset_metrics":
+            scheduler.emit(dict(
+                type="metrics", nonce=message["nonce"],
+                values=dict(updated=scheduler.reset_metrics()),
+            ))
         else:
             raise ValueError(f"unknown engine command: {kind}")
 
@@ -145,10 +151,13 @@ class TwoMicroBatchScheduler:
             rank,
             events,
         )
-        self.batches = [None, None]
-        self.ready = [None, None]
-        split = (executor.request_count + 1) // 2
-        self.free = [list(range(split)), list(range(split, executor.request_count))]
+        self.serial = getattr(args, "execution_mode", "psd_tbo") == "psd_serial"
+        lane_count = 1 if self.serial else 2
+        self.batches = [None] * lane_count
+        self.ready = [None] * lane_count
+        split = (executor.request_count + lane_count - 1) // lane_count
+        self.free = [list(range(i * split, min((i + 1) * split, executor.request_count)))
+                     for i in range(lane_count)]
         self.members = {}
         allocator = getattr(executor.runner, "token_to_kv_pool_allocator", None)
         self.kv_token_capacity = (
@@ -178,8 +187,39 @@ class TwoMicroBatchScheduler:
         self.release_slots = []
         self.stopping = False
         self.confidence_source = None
+        self.online_calibrator = None
+        if rank == 0 and getattr(args, "online_calibration", False):
+            from .online_calibration import OnlineAcceptanceCalibrator
+
+            self.online_calibrator = OnlineAcceptanceCalibrator(args.block_size - 1)
+        self.reset_metrics()
+        self.includes_warmup = True
+        self.acceptance_trace = AcceptanceTrace.from_environment(rank, args)
+
+    def reset_metrics(self):
+        """Clear counters only after draining; preserve learned cost scales and KV pools."""
+        if (self.members or self.waiting or self.future is not None
+                or self.pending_lane is not None or any(b is not None for b in self.batches)
+                or any(b is not None for b in self.ready)):
+            return False
+        if getattr(self, "online_calibrator", None) is not None:
+            self.online_calibrator.reset_metrics()
         self.stats = dict(
+            cut_select_wall_ms=0.0,
+            objective_comparison_steps=0,
+            objective_changed_budget_steps=0,
+            period_budget_delta=0,
+            period_model_gain_sum=0.0,
+            selected_verify_below_draft_steps=0,
+            lane_stats={str(i): dict(verify_steps=0, request_rounds=0, commits=0,
+                                    verify_ms=0.0, draft_rpc_ms=0.0, draft_calls=0)
+                        for i in range(len(self.batches))},
+            predicted_commits=0.0,
+            predicted_verify_ms=0.0,
+            verify_prediction_abs_error_ms=0.0,
+            cut_reason_histogram={},
             steps=0,
+            request_verify_rounds=0,
             verify_wall_ms=0.0,
             draft_rpc_ms=0.0,
             actual_commits=0,
@@ -190,15 +230,53 @@ class TwoMicroBatchScheduler:
             cut_steps=0,
             trimmed_verify_positions=0,
             eligible_verify_positions=0,
-            draft_lane_calls={"0": 0, "1": 0},
+            draft_lane_calls={str(i): 0 for i in range(len(self.batches))},
             draft_rpc_wall_overlap_steps=0,
             draft_rpc_wall_overlap_ms=0.0,
+            verify_batch_histogram={},
+            active_seconds_by_count={},
+            kv_admission_blocked_checks=0,
         )
+        self.activity_time = time.monotonic()
+        self.peak_active_requests = 0
+        self.peak_kv_reserved_tokens = 0
+        self.includes_warmup = False
+        return True
+
+    def record_activity(self):
+        now = time.monotonic()
+        if self.members:
+            key = str(len(self.members))
+            histogram = self.stats["active_seconds_by_count"]
+            histogram[key] = histogram.get(key, 0.0) + now - self.activity_time
+        self.activity_time = now
+
+    def lane_order(self):
+        return [(self.turn + i) % len(self.batches) for i in range(len(self.batches))]
 
     def metrics(self):
+        if self.acceptance_trace is not None:
+            self.acceptance_trace.flush()
+        self.record_activity()
+        activity = self.stats["active_seconds_by_count"]
+        busy_seconds = sum(activity.values())
         return dict(
             self.stats,
-            execution_mode="psd_tbo",
+            lane_count=len(self.batches),
+            cut_objective=("off" if getattr(self.args, "dcut", "off") != "auto"
+                           else "tree_overlap" if getattr(self.args, "tree_budget", 0)
+                           else "serial_sum" if self.serial else "tbo_period"),
+            busy_seconds=busy_seconds,
+            mean_active_requests_while_busy=(
+                sum(int(n) * seconds for n, seconds in activity.items()) / busy_seconds
+                if busy_seconds else None
+            ),
+            includes_warmup=self.includes_warmup,
+            mean_verify_batch_size=(
+                self.stats["request_verify_rounds"] / self.stats["steps"]
+                if self.stats["steps"] else None
+            ),
+            execution_mode=self.args.execution_mode,
             execution=execution_config(self.args),
             model=getattr(self.args, "model", None),
             draft_model=getattr(self.args, "draft_model", None),
@@ -211,6 +289,8 @@ class TwoMicroBatchScheduler:
             target_tp=getattr(self.args, "target_tp", None),
             draft_tp=1,
             confidence_source=self.confidence_source,
+            online_calibration=(self.online_calibrator.metrics()
+                                if self.online_calibrator is not None else dict(enabled=False)),
             cost_profile=self.cost.profile if self.cost is not None else None,
             keep_histogram=dict(self.stats["keep_histogram"]),
             kv_token_capacity=self.kv_token_capacity,
@@ -238,6 +318,9 @@ class TwoMicroBatchScheduler:
             response["target_rpc_end_ns"] - response["target_rpc_start_ns"]
         ) / 1e6
         self.stats["draft_rpc_ms"] += draft_ms
+        lane_stats = self.stats["lane_stats"][str(lane)]
+        lane_stats["draft_rpc_ms"] += draft_ms
+        lane_stats["draft_calls"] += 1
         for begin, end in self.pending_verifies:
             overlap_ns = max(
                 0,
@@ -303,12 +386,15 @@ class TwoMicroBatchScheduler:
                 f"request requires {reservation} KV tokens but target capacity "
                 f"is {self.kv_token_capacity} tokens"
             )
-        return self.kv_reserved_tokens + reservation <= self.kv_token_capacity
+        fits = self.kv_reserved_tokens + reservation <= self.kv_token_capacity
+        if not fits:
+            self.stats["kv_admission_blocked_checks"] += 1
+        return fits
 
     def dispatch(self):
         if self.pending_lane is not None:
             return False
-        for lane in (self.turn, 1 - self.turn):
+        for lane in self.lane_order():
             batch = self.batches[lane]
             if batch is None or self.ready[lane] is not None:
                 continue
@@ -329,6 +415,7 @@ class TwoMicroBatchScheduler:
         batch = self.batches[lane]
         if batch is None:
             return
+        self.record_activity()
         keep = []
         for i, slot in enumerate(batch["ids"]):
             request = self.members[slot]
@@ -366,6 +453,7 @@ class TwoMicroBatchScheduler:
                 spec_accept_length=(
                     (request["correct"] + count) / count if count else None
                 ),
+                spec_cap_length=request["kept"] / count if count else None,
                 spec_dcut_keep_ratio=(
                     request["kept"] / (count * self.executor.window) if count else None
                 ),
@@ -393,7 +481,7 @@ class TwoMicroBatchScheduler:
         self.cancelled.intersection_update(r["rid"] for r in self.members.values())
         choices = [
             lane
-            for lane in range(2)
+            for lane in range(len(self.batches))
             if self.free[lane]
             and lane != self.pending_lane
             and self.ready[lane] is None
@@ -403,6 +491,7 @@ class TwoMicroBatchScheduler:
         lane = max(choices, key=lambda x: len(self.free[x]))
         requests, slots = [], []
         prefill_tokens = 0
+        self.record_activity()
         while self.free[lane] and self.waiting:
             if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > 8192:
                 break
@@ -438,7 +527,7 @@ class TwoMicroBatchScheduler:
         return True
 
     def verify(self):
-        for lane in (self.turn, 1 - self.turn):
+        for lane in self.lane_order():
             if self.ready[lane] is None:
                 continue
             batch = self.batches[lane]
@@ -472,10 +561,13 @@ class TwoMicroBatchScheduler:
                 limits = [min(self.args.block_size, n) for n in remaining]
             decision = None
             context = sum(batch["prefix"]) / len(batch["ids"])
+            select_start = time.perf_counter()
             if self.cost is not None:
                 if self.rank == 0:
                     peer = (
-                        self.draft_geometry(self.pending_lane)
+                        self.draft_geometry(lane)
+                        if self.serial
+                        else self.draft_geometry(self.pending_lane)
                         if self.pending_lane is not None
                         else None
                     )
@@ -491,15 +583,32 @@ class TwoMicroBatchScheduler:
                             ),
                         )
                     else:
+                        confidence = response["confidence"]
+                        if self.online_calibrator is not None:
+                            confidence = self.online_calibrator.predict(confidence)
                         decision = self.cost.select(
-                            response["confidence"],
+                            confidence,
                             limits,
                             context,
                             peer,
                             self.args.auto_overlap_margin,
+                            objective="serial" if self.serial else "tbo_period",
                         )
                 decision = shared(decision, self.rank)
                 keep = decision["keep"]
+                self.stats["cut_select_wall_ms"] += (time.perf_counter() - select_start) * 1000
+                self.stats["predicted_commits"] += decision["expected_mat"] * len(batch["ids"])
+                self.stats["predicted_verify_ms"] += decision["estimated_verify_ms"]
+                if "hard_budget" in decision:
+                    self.stats["objective_comparison_steps"] += 1
+                    self.stats["objective_changed_budget_steps"] += int(
+                        decision["hard_budget"] != decision["period_budget"])
+                    self.stats["period_budget_delta"] += decision["period_budget"] - decision["hard_budget"]
+                    self.stats["period_model_gain_sum"] += decision["period_model_gain"]
+                self.stats["selected_verify_below_draft_steps"] += int(
+                    decision["estimated_verify_ms"] < decision["estimated_draft_ms"])
+                reasons = self.stats["cut_reason_histogram"]
+                reasons[decision["reason"]] = reasons.get(decision["reason"], 0) + 1
             else:
                 keep = (
                     list(tree_metadata["node_lens"])
@@ -516,6 +625,11 @@ class TwoMicroBatchScheduler:
                 )
             else:
                 result = self.executor.verify(batch, keep, candidates)
+            if self.online_calibrator is not None:
+                self.online_calibrator.observe(result["per_request_commits"], result["per_request_keep"])
+            if decision is not None:
+                self.stats["verify_prediction_abs_error_ms"] += abs(
+                    decision["estimated_verify_ms"] - result["verify_wall_ms"])
             if self.pending_lane is not None and self.pending_lane != lane:
                 self.pending_verifies.append(
                     (result["verify_start_ns"], result["verify_end_ns"])
@@ -533,12 +647,21 @@ class TwoMicroBatchScheduler:
                 key = str(kept)
                 histogram[key] = histogram.get(key, 0) + 1
             self.stats["steps"] += 1
+            histogram = self.stats["verify_batch_histogram"]
+            key = str(len(batch["ids"]))
+            histogram[key] = histogram.get(key, 0) + 1
+            self.stats["request_verify_rounds"] += len(batch["ids"])
             self.stats["target_cuda_graph_steps"] += int(
                 result.get("target_cuda_graph", False)
             )
             self.stats["verify_wall_ms"] += result.get("verify_wall_ms", 0.0)
             self.stats["verify_positions"] += sum(result["per_request_keep"])
             self.stats["actual_commits"] += sum(result["per_request_commits"])
+            lane_stats = self.stats["lane_stats"][str(lane)]
+            lane_stats["verify_steps"] += 1
+            lane_stats["request_rounds"] += len(batch["ids"])
+            lane_stats["commits"] += sum(result["per_request_commits"])
+            lane_stats["verify_ms"] += result.get("verify_wall_ms", 0.0)
             self.stats["verify_graph_tokens"] += result.get(
                 "verify_graph_tokens", sum(result["per_request_keep"])
             )
@@ -557,6 +680,8 @@ class TwoMicroBatchScheduler:
                 request["verify_ct"] += 1
                 request["correct"] += n - 1
                 request["kept"] += kept
+            if self.acceptance_trace is not None:
+                self.acceptance_trace.record(self, lane, batch, response, result)
             stop_at_eos(
                 self.members,
                 batch,
@@ -568,7 +693,7 @@ class TwoMicroBatchScheduler:
             self.emit_tokens(lane)
             self.ready[lane] = None
             self.release_finished(lane)
-            self.turn = 1 - lane
+            self.turn = (lane + 1) % len(self.batches)
             return True
         return False
 
@@ -645,7 +770,7 @@ def engine_main(rank, args, commands, events):
                         break
                 if scheduler.future is not None and scheduler.future.done():
                     response, tensors = scheduler.future.result()
-                    if args.target_tp == 1 and args.execution_mode == "psd_tbo":
+                    if args.target_tp == 1 and args.execution_mode in ("psd_tbo", "psd_serial"):
                         payload = response, tensors["candidates"]
                     else:
                         payload = response, tensors["candidates"].cpu().tolist()

@@ -86,18 +86,27 @@ class Frontend:
                 ignore_eos="optional",
             )
 
-        @app.get("/diagnostics")
-        async def diagnostics():
+        async def request_metrics(kind):
             if not self.ready:
                 raise HTTPException(503, "model workers are starting")
             nonce = uuid.uuid4().hex
             future = asyncio.get_running_loop().create_future()
             self.pending_metrics[nonce] = future
-            self.commands.put(dict(type="stats", nonce=nonce))
+            self.commands.put(dict(type=kind, nonce=nonce))
             try:
                 return await asyncio.wait_for(future, timeout=30)
             finally:
                 self.pending_metrics.pop(nonce, None)
+
+        @app.get("/diagnostics")
+        async def diagnostics():
+            return await request_metrics("stats")
+
+        @app.post("/reset_metrics")
+        async def reset_metrics():
+            if self.args.execution_mode not in ("psd_tbo", "psd_serial"):
+                raise HTTPException(400, "metrics reset requires psd_tbo or psd_serial")
+            return await request_metrics("reset_metrics")
 
         @app.post("/generate")
         async def generate(request: Request):

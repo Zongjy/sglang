@@ -97,6 +97,8 @@ class PointSummary:
     arrivals_at_cap: int
     # Weighted by verify count, using only requests that report this metric.
     mean_spec_cap_length: float | None = None
+    # Actual emitted decode tokens per request verification round, excluding prefill.
+    mean_decode_advance: float | None = None
 
 
 class MetricState:
@@ -314,6 +316,10 @@ async def run_point(config, point, prompts):
         if cap_verify_ct else None
     )
     summary = PointSummary(config.label, point.max_concurrency, point.request_rate_rps, point.num_requests, len(good), duration, total_tokens / duration if duration else 0, len(good) / duration if duration else 0, percentile(ttft, .5), percentile(ttft, .99), sum(tpot) / len(tpot) if tpot else None, percentile(tpot, .5), percentile(tpot, .9), percentile(tpot, .99), (correct + verify) / verify if verify else None, sum(accepts) / len(accepts) if accepts else None, percentile(accepts, .5), percentile(accepts, .9), percentile(accepts, .99), sum(item.dcut_keep_ratio for item in dcut) / len(dcut) if dcut else None, sum((item.dcut_keep_ratio or 0) * (item.spec_verify_ct or 0) for item in dcut) / sum(item.spec_verify_ct or 0 for item in dcut) if dcut and sum(item.spec_verify_ct or 0 for item in dcut) else None, len(spec), verify, correct, peak_active, max_queue, arrivals_at_cap, mean_spec_cap_length=mean_spec_cap_length)
+    summary.mean_decode_advance = (
+        sum(max(0, (item.completion_tokens or 0) - 1) for item in spec) / verify
+        if verify else None
+    )
     return results, summary
 
 
@@ -355,6 +361,21 @@ async def warmup(config, point, prompts, output):
         report["wall_seconds"] = time.perf_counter() - started
         # Keep fitted coefficients and pending fit statistics. Only metrics are
         # cleared, on an idle server, before the measured request clock starts.
+        if getattr(config, "reset_psd_metrics", False):
+            for attempt in range(50):
+                response = await client.post("/reset_metrics")
+                response.raise_for_status()
+                if response.json().get("updated") is True:
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                raise RuntimeError("PSD worker did not become idle after warmup")
+            report["metrics_reset"] = True
+            response = await client.get("/diagnostics")
+            response.raise_for_status()
+            metrics = response.json()
+            if metrics["steps"] != 0 or metrics["includes_warmup"]:
+                raise RuntimeError("PSD metrics reset was not reflected by diagnostics")
         if config.reset_cut_metrics:
             for attempt in range(50):
                 response = await client.post("/set_internal_state", json={
@@ -434,6 +455,7 @@ def main():
     parser.add_argument("--warmup-max-tokens", type=int, default=32)
     parser.add_argument("--warmup-concurrency", type=int, default=1)
     parser.add_argument("--reset-cut-metrics", action="store_true")
+    parser.add_argument("--reset-psd-metrics", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--request-timeout-s", type=float, default=1800.0)
     parser.add_argument("--cooldown-s", type=float, default=10.0)

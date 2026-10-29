@@ -51,6 +51,7 @@ def parse_args(argv=None):
     what.add_argument(
         "--methods",
         default="ar,standalone,eagle3,dflash,dflash-cut",
+        help="Comma-separated methods; remote CUT variants accept -online individually",
     )
     what.add_argument("--datasets", default="sharegpt,math500")
     what.add_argument(
@@ -89,11 +90,13 @@ def parse_args(argv=None):
         action="store_true",
         help="Record chain cut AUC/ECE/log-loss in cut_metrics.json; optional overhead",
     )
+    what.add_argument("--tbo-cut-objective", choices=["period"],
+                      help="Compatibility flag: remote chain TBO CUT uses G/max(V,D) by default")
     what.add_argument(
         "--dflash-online-calibration",
         action="store_true",
-        help="Enable vLLM-style online logits calibration for native chain dflash-cut; "
-        "label results dflash-cut+online to keep the baseline separate",
+        help="Enable online acceptance calibration for DFlash native/remote chain CUT; "
+        "append +online to result labels",
     )
     what.add_argument(
         "--dspark-model",
@@ -158,6 +161,10 @@ def parse_args(argv=None):
     where.add_argument("--draft-repo")
     where.add_argument("--draft-python")
     where.add_argument("--target-address")
+    where.add_argument("--target-iface")
+    where.add_argument("--draft-iface")
+    where.add_argument("--target-hca")
+    where.add_argument("--draft-hca")
     where.add_argument("--http-port", type=int, default=31000)
     where.add_argument("--transport-port", type=int, default=32580)
     where.add_argument("--local-port", type=int, default=32600)
@@ -237,6 +244,7 @@ def method_options(args):
         dflash_model=args.dflash_model,
         dflash_sps_table=args.dflash_sps_table,
         dflash_online_calibration=args.dflash_online_calibration,
+        tbo_cut_objective=args.tbo_cut_objective,
         cut_metrics=args.cut_metrics,
         dspark_draft_tokens=args.dspark_draft_tokens,
         dspark_model=args.dspark_model,
@@ -284,6 +292,10 @@ def launcher_for(args, options):
         draft_repo=args.draft_repo,
         draft_python=args.draft_python,
         target_address=args.target_address,
+        target_iface=args.target_iface,
+        draft_iface=args.draft_iface,
+        target_hca=args.target_hca,
+        draft_hca=args.draft_hca,
         disable_target_cuda_graph=args.disable_target_cuda_graph,
         disable_draft_cuda_graph=args.disable_draft_cuda_graph,
         hf_hub_offline=args.hf_hub_offline,
@@ -319,9 +331,10 @@ def prepare_dataset(args, root, name, needed, *, dry_run):
     return sweep.prepare(
         name,
         source,
-        root / "datasets" / source.name,
+        root / "datasets" / f"n{needed}_warm{args.warmup_requests}" / source.name,
         needed,
         dry_run=dry_run,
+        warmup_count=args.warmup_requests,
     )
 
 
@@ -345,7 +358,7 @@ def run_point(run, dataset, method, concurrency, directory):
         launch.run_client(
             client, engines, timeout=settings.case_timeout, directory=directory
         )
-        if method.execution_mode in ("psd_tbo", "sbo_spectre"):
+        if method.execution_mode in ("psd_tbo", "psd_serial", "sbo_spectre"):
             capture_diagnostics(engines.url, directory)
         if method.engine == "sglang" and method.draft_algorithm in ("dflash", "dspark"):
             capture_dspark_info(engines.url, directory)
@@ -404,6 +417,9 @@ def print_plan(run, points):
 
 def run_points(run, points, *, resume):
     """Measure each point, isolating failures so one bad point cannot stop the rest."""
+    points = list(points)
+    for dataset, method, concurrency in points:
+        sweep.check_existing_objective(sweep.point_dir(run.root, dataset, method, concurrency), method)
     failures = []
     for dataset, method, concurrency in points:
         directory = sweep.point_dir(run.root, dataset, method, concurrency)
@@ -425,13 +441,27 @@ def run_points(run, points, *, resume):
 
 
 def tag_gpu_count(directory, method, settings):
-    """Record how many GPUs the point held, so throughput can be normalized."""
+    """Record the GPU budget and server-side concurrency beside client metrics."""
     path = sweep.summary_path(directory, method)
     if not path.is_file():
         return
     rows = json.loads(path.read_text())
+    diagnostics = directory / "engine_diagnostics.json"
+    runtime = json.loads(diagnostics.read_text()) if diagnostics.is_file() else {}
     for row in rows:
         row["num_gpus"] = launch.gpu_count(method, settings)
+        for source, destination in (
+            ("cut_objective", "cut_objective"),
+            ("peak_active_requests", "server_peak_active_requests"),
+            ("mean_active_requests_while_busy", "server_mean_active_requests_while_busy"),
+            ("mean_verify_batch_size", "mean_verify_batch_size"),
+            ("lane_count", "lane_count"),
+            ("kv_token_capacity", "kv_token_capacity"),
+            ("peak_kv_reserved_tokens", "peak_kv_reserved_tokens"),
+            ("kv_admission_blocked_checks", "kv_admission_blocked_checks"),
+        ):
+            if source in runtime:
+                row[destination] = runtime[source]
     path.write_text(json.dumps(rows, indent=2) + "\n")
 
 
@@ -439,10 +469,14 @@ def collect(root, datasets):
     """Fold every point's summary under `root` into one row per load point."""
     rows = []
     for path in sorted(root.glob("*/*/*/*_summary.json")):
+        if (path.parent / "FAILED").exists():
+            continue
         dataset, label = path.relative_to(root).parts[:2]
         if dataset not in datasets:
             continue
         for row in json.loads(path.read_text()):
+            if row.get("completed") != row.get("num_requests"):
+                continue
             rows.append({"dataset": dataset, "label": label, **row})
     return rows
 
@@ -485,9 +519,10 @@ def main(argv=None):
 
     for method in methods:
         launch.validate(method.engine, run.launcher)
+    gpu_counts = sorted({launch.gpu_count(method, run.launcher) for method in methods})
     print(
         f"{len(points)} points into {run.root}, "
-        f"{launch.gpu_count(methods[0], run.launcher)} GPUs per point",
+        f"{'/'.join(map(str, gpu_counts))} GPUs per point depending on method",
         flush=True,
     )
     failures = run_points(run, points, resume=args.resume)

@@ -146,26 +146,30 @@ class CostModel:
         margin=1.0,
         *,
         survival=None,
-        objective="verify",
+        objective="tbo_period",
         overhead_ms=0.0,
     ):
-        """Maximize expected MAT/V subject to V >= margin * remote D.
+        """Maximize expected MAT/max(V,D) using TBO contention costs by default.
 
         Each budget selects the globally highest prefix-survival probabilities.
         Limits cap verification BEFORE scoring, including final request rounds.
         SBO uses 'period': maximize MAT/(max(V,D)+overhead) without imposing
         V>=D. D is the independent RPC at the current feature count. Target
         receive waits are already hidden under V; only residual cycle overhead
-        belongs outside max(V,D). The default 'verify' preserves TBO's objective.
+        belongs outside max(V,D). 'verify' is retained only as an internal
+        historical reference: maximize MAT/V subject to V>=margin*D.
+        TBO's standard 'tbo_period' uses the SAME contention model but has
+        no V>=D feasibility restriction.
+        Serial execution uses MAT/(V+D), with the independent measured draft RPC.
         """
         bs = len(confidence)
         if (
-            objective not in ("verify", "period")
+            objective not in ("verify", "tbo_period", "period", "serial")
             or not math.isfinite(overhead_ms)
             or overhead_ms < 0
         ):
             raise ValueError("invalid auto objective or overhead")
-        if objective == "period" and peer is None:
+        if objective in ("period", "serial") and peer is None:
             raise ValueError("pipeline period requires a draft geometry")
         if survival is not None and len(survival) != bs:
             raise ValueError("invalid survival rows")
@@ -203,7 +207,7 @@ class CostModel:
         )
 
         def draft_cost(length):
-            if objective == "period" or peer is None:
+            if objective in ("period", "serial") or peer is None:
                 return base_draft
             # Preserve TBO's measured contention model. SBO charges independent
             # D and measures residual cycle overhead separately.
@@ -236,6 +240,10 @@ class CostModel:
             gains.append(gains[-1] - negative)
         best, fallback = None, None
 
+        def period_cost(verify_ms, draft_ms):
+            stages = verify_ms + draft_ms if objective == "serial" else max(verify_ms, draft_ms)
+            return stages + overhead_ms
+
         def candidate(index, executed, verify_ms, draft_ms):
             gain = gains[index]
             return dict(
@@ -245,7 +253,7 @@ class CostModel:
                 estimated_verify_ms=verify_ms,
                 estimated_draft_ms=draft_ms,
                 objective_mat_per_ms=gain / bs / verify_ms,
-                estimated_period_ms=max(verify_ms, draft_ms) + overhead_ms,
+                estimated_period_ms=period_cost(verify_ms, draft_ms),
                 feasible=verify_ms >= margin * draft_ms,
             )
 
@@ -267,7 +275,7 @@ class CostModel:
             lo = 0
             for executed, (verify_ms, draft_ms) in graph_costs.items():
                 hi = min(len(ranked), executed - bs)
-                period = max(verify_ms, draft_ms) + overhead_ms
+                period = period_cost(verify_ms, draft_ms)
                 if verify_ms >= margin * draft_ms:
                     c = candidate(
                         earliest_tie(lo, hi, verify_ms), executed, verify_ms, draft_ms
@@ -313,14 +321,25 @@ class CostModel:
                     > fallback["expected_mat"] / fallback["estimated_period_ms"]
                 ):
                     fallback = c
-        if objective == "period":
-            selected, reason = fallback, "max_mat_per_period"
+        if objective in ("period", "serial", "tbo_period"):
+            selected = fallback
+            reason = ("max_mat_per_serial_step" if objective == "serial"
+                      else "max_mat_per_tbo_period" if objective == "tbo_period"
+                      else "max_mat_per_period")
         else:
             selected = best or fallback
             reason = (
                 "no_peer"
                 if peer is None
                 else "feasible" if best is not None else "no_feasible_budget"
+            )
+        if objective in ("verify", "tbo_period"):
+            hard = best or fallback
+            selected.update(
+                hard_budget=hard["verify_positions"],
+                period_budget=fallback["verify_positions"],
+                period_model_gain=(fallback["expected_mat"] / fallback["estimated_period_ms"])
+                    / (hard["expected_mat"] / hard["estimated_period_ms"]) - 1.0,
             )
         keep = [1] * bs
         for _, _, request in ranked[: selected["verify_positions"] - bs]:
@@ -346,7 +365,7 @@ class CostModel:
             peer_geometry=peer,
             verify_context=context,
         )
-        if objective == "period":
+        if objective in ("period", "serial"):
             selected["draft_time_basis"] = "unblocked_rpc"
         return selected
 

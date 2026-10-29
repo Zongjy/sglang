@@ -78,6 +78,10 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     draft_repo: str | None = None
     draft_python: str | None = None
     target_address: str | None = None
+    target_iface: str | None = None
+    draft_iface: str | None = None
+    target_hca: str | None = None
+    draft_hca: str | None = None
     disable_target_cuda_graph: bool = False
     disable_draft_cuda_graph: bool = False
     hf_hub_offline: str = "1"
@@ -145,7 +149,8 @@ def _endpoint(role, settings):
             address=settings.target_address or ("127.0.0.1" if not remote else REMOTE_HOST),
             local_port=settings.local_port,
             devices=settings.gpus,
-            iface="lo" if not remote else REMOTE_IFACE,
+            iface=settings.target_iface or os.getenv("NCCL_SOCKET_IFNAME", "lo" if not remote else REMOTE_IFACE),
+            hca=settings.target_hca,
         )
     return dict(
         repo=settings.draft_repo or (REMOTE_REPO if remote else str(REPO)),
@@ -157,7 +162,8 @@ def _endpoint(role, settings):
             else settings.local_port + int(not remote)
         ),
         devices=settings.draft_gpus or ("0" if remote else "1"),
-        iface="lo" if not remote else REMOTE_IFACE,
+        iface=settings.draft_iface or os.getenv("NCCL_SOCKET_IFNAME", "lo" if not remote else REMOTE_IFACE),
+        hca=settings.draft_hca,
     )
 
 
@@ -225,14 +231,14 @@ def _worker_env(endpoint, settings):
         CUDA_VISIBLE_DEVICES=endpoint["devices"],
         PYTHONPATH=endpoint["repo"] + "/python",
         PYTHONUNBUFFERED="1",
-        NCCL_SOCKET_IFNAME=os.getenv("NCCL_SOCKET_IFNAME", endpoint["iface"]),
+        NCCL_SOCKET_IFNAME=endpoint["iface"],
         NCCL_DEBUG=os.getenv("NCCL_DEBUG", "WARN"),
         HF_HUB_OFFLINE=os.getenv("HF_HUB_OFFLINE", settings.hf_hub_offline),
     )
     if remote_draft(settings):
         env.update(
             NCCL_NET=os.getenv("NCCL_NET", "IB"),
-            NCCL_IB_HCA=os.getenv("NCCL_IB_HCA", "mlx5_0"),
+            NCCL_IB_HCA=endpoint["hca"] or os.getenv("NCCL_IB_HCA", "mlx5_0"),
         )
     return env
 
@@ -284,7 +290,7 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--block-size",
         str(method.draft_tokens or settings.draft_tokens),
         "--max-tokens",
-        str(settings.max_tokens),
+        str(max(settings.max_tokens, settings.warmup_max_tokens if settings.warmup_requests else 0)),
         "--context-capacity",
         str(_context_capacity(settings, method)),
         "--mem-fraction-static",
@@ -438,6 +444,7 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         "--warmup-concurrency",
         str(settings.warmup_concurrency or concurrency),
         *(("--reset-cut-metrics",) if "--speculative-cut-metrics" in method.args else ()),
+        *(("--reset-psd-metrics",) if method.execution_mode in ("psd_tbo", "psd_serial") else ()),
         "--seed",
         "1",
         "--request-timeout-s",

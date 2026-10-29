@@ -234,7 +234,7 @@ class NativeExecutor:
                     "eagle_aux_hidden_state_layer_ids"
                 )
         self.worker.init_attention_backends()
-        if getattr(args, "execution_mode", "psd_tbo") in ("sbo_suffix", "sbo_spectre"):
+        if getattr(args, "execution_mode", "psd_tbo") in ("psd_serial", "sbo_suffix", "sbo_spectre"):
             from .cuda_graph import enlarge_prefill_plan_workspace
 
             # Graph capture may use a separate decode backend instance.
@@ -643,8 +643,12 @@ class DeepSpecDraftHead:
         draft_tokens,
         confidence_tap=None,
         base_logits=None,
+        temperatures=None,
+        greedy_mask=None,
     ):
-        del confidence_tap
+        # PSD serves greedy requests; the shared sampler passes these optional
+        # sampling arguments even when folded_sampling is disabled.
+        del confidence_tap, temperatures, greedy_mask
         if self.model.is_independent_draft:
             if base_logits is None:
                 raise ValueError("DeepSpec DFlash confidence requires draft logits")
