@@ -1111,7 +1111,12 @@ class FlashInferAttnBackend(AttentionBackend):
             wrappers = self.decode_cuda_graph_metadata[bs]
         return wrappers
 
-    def _create_prefill_wrappers(self, bs: int, use_custom_mask: bool = False) -> list:
+    def _create_prefill_wrappers(
+        self,
+        bs: int,
+        use_custom_mask: bool = False,
+        wrapper_cls=BatchPrefillWithPagedKVCacheWrapper,
+    ) -> list:
         # FlashInfer's prefill wrapper decides mask mode based on whether
         # `custom_mask_buf` is initialized (not whether a custom mask is provided).
         # For cases like DFLASH draft (ENCODER_ONLY / non-causal) we do NOT use a
@@ -1128,7 +1133,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 else {}
             )
             wrappers.append(
-                BatchPrefillWithPagedKVCacheWrapper(
+                wrapper_cls(
                     self.workspace_buffer,
                     "NHD",
                     use_cuda_graph=True,
@@ -1278,7 +1283,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 and spec_info is not None
                 and getattr(spec_info, "custom_mask", None) is not None
             )
-            prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
+            wrapper_cls = (
+                getattr(self, "verify_wrapper_cls", BatchPrefillWithPagedKVCacheWrapper)
+                if forward_mode.is_target_verify()
+                else BatchPrefillWithPagedKVCacheWrapper
+            )
+            prefill_wrappers = self._create_prefill_wrappers(
+                bs, use_custom_mask, wrapper_cls=wrapper_cls
+            )
             self.prefill_cuda_graph_metadata[self._verify_graph_key(bs, spec_info)] = (
                 prefill_wrappers
             )

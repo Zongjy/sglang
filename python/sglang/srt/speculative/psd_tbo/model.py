@@ -234,6 +234,16 @@ class NativeExecutor:
                     "eagle_aux_hidden_state_layer_ids"
                 )
         self.worker.init_attention_backends()
+        if not draft:
+            from sglang.srt.layers.attention.flashinfer_verify_tile64 import (
+                enable_verify_tile64,
+            )
+
+            verify_backends = [self.runner.attn_backend, self.runner.decode_attn_backend]
+            verify_backends.extend(self.runner.decode_attn_backend_group or [])
+            for backend in {id(b): b for b in verify_backends if b is not None}.values():
+                enable_verify_tile64(backend)
+            print("[PSD target] FlashInfer Verify CTA_TILE_Q=64", flush=True)
         if getattr(args, "execution_mode", "psd_tbo") in ("psd_serial", "sbo_suffix", "sbo_spectre"):
             from .cuda_graph import enlarge_prefill_plan_workspace
 
