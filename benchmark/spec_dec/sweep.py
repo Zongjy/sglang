@@ -21,6 +21,7 @@ DATASETS = dict(
     cnn="CNNDM.jsonl",
     math500="math500.jsonl",
     humaneval="humaneval.jsonl",
+    alpaca="alpaca.jsonl",
 )
 
 # Fixed-length decode, as in SBO-spectre (arXiv:2605.08151 E.1): every request emits

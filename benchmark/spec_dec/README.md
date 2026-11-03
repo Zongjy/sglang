@@ -650,3 +650,118 @@ chain PSD control reproduces the early differences seen with tree PSD, and
 native AR itself changes some choices with batch geometry. Same-shape tree
 mask perturbation checks passed, but these checks do not establish full
 bitwise equivalence or a throughput improvement.
+
+## AdaServe datasets and mixed-SLO workload
+
+The existing individual-dataset runner now also accepts `alpaca`; `cnn` denotes
+CNN/DailyMail (`CNNDM.jsonl`). Prepare the missing Alpaca data and the pinned public
+AdaServe artifact trace once, without loading a model:
+
+```bash
+.venv/bin/python benchmark/spec_dec/dataset/prepare_adaserve.py
+```
+
+First compare **throughput separately on each dataset**, using the current remote
+layout and the artifact's 256-token output length:
+
+```bash
+bash benchmark/spec_dec/run_remote_cut_compare.sh \
+  --datasets humaneval,cnn,alpaca \
+  --methods ar,dflash-serial,dflash-serial-cut,dflash-tbo-cut \
+  --concurrency 32,64,96,128 --repeats 1 --max-tokens 256 \
+  --output-root benchmark/spec_dec/results/adaserve_throughput
+```
+
+This preserves the existing Poisson C/2, 4C-request load mode. AR uses the target
+TP2 GPUs. The three SD methods use the same target TP2 + remote draft TP1 layout;
+`dflash-serial` is the non-overlapped DFlash control. CUDA graphs, model defaults,
+warmup, and ordinary result paths are unchanged. Use a new output root for a
+rerun, or `--resume` to skip completed points. Add `--dry-run` to print commands
+without starting GPU processes.
+
+For the **mixed-SLO experiment**, the same entry point accepts an optional mode:
+
+```bash
+bash benchmark/spec_dec/run_remote_cut_compare.sh \
+  --workload adaserve \
+  --methods ar,dflash-serial,dflash-serial-cut,dflash-tbo-cut \
+  --concurrency 128 --repeats 1 --max-tokens 256 \
+  --request-rates 2.4,3.0,3.6,4.2 \
+  --output-root benchmark/spec_dec/results/adaserve_slo
+```
+
+The shared public artifact trace has 1,400 requests over six minutes: 833
+HumanEval, 278 Alpaca, and 289 CNN/DailyMail requests (sampled from the paper's
+60/20/20 mixture). Every method receives identical prompts, category labels, and
+arrival times. Original burst intervals are multiplied by `4 / requested_RPS`;
+RPS labels are nominal, as in the source artifact. This rescales one fixed trace
+rather than reproducing every separately truncated artifact file. Custom
+artifact files can be supplied with `--adaserve-trace` and their nominal rate
+with `--adaserve-trace-rps`. `--trace-requests N` limits replay to a prefix for
+short manual checks; the default replays the full trace.
+
+HumanEval's SLO is **1.2 times a shared low-load AR TPOT**. This reference is
+measured once using 32 requests and one active request (C=1), then cached in
+`baseline_reference.json`; it is never recalibrated per method or load.
+`--baseline-tpot-ms VALUE` supplies an independently measured reference instead.
+Alpaca uses 50ms/token and CNN/DailyMail uses 150ms/token. `--slo-scale` changes
+only the HumanEval multiplier. The same existing client-side FIFO concurrency
+cap remains in force. The current four engines are SLO-oblivious; this mode
+measures them against common SLOs and does not implement SLO-aware Cut.
+
+Results retain the usual method/load layout. `summary.csv` adds
+`slo_attainment_pct` and `goodput_tok_s`. `slo_c128.json` contains overall and
+per-dataset metrics using one common measurement duration. Request JSONL adds
+source dataset, SLO and attainment; `workload.json` records settings and source
+hashes. SLO attainment includes failed requests as misses in client reports;
+failed points retain the existing FAILED handling and are not silently accepted
+as complete benchmark points. Average client TPOT is `(last-first)/(N-1)` and
+excludes TTFT; Goodput counts the full output of requests passing their SLO.
+This uses the paper's metric intent, while retaining the current client's timing
+boundary, chat template, prompt truncation and Qwen3/DFlash hardware setup.
+The paper's A100 models, colocated draft layout and exact server-side timing
+boundary are not reproduced.
+
+The public artifact defaults to 256 output tokens. Ordinary mode keeps its
+existing 1024-token default. Pass `--max-tokens 256` explicitly for this comparison.
+A dry run prints a calibration plan; an unmeasured HumanEval threshold is shown
+as null until the actual AR reference is available.
+
+Sources: [paper, §6.1–6.2](https://www.cs.cmu.edu/~zhihaoj2/papers/AdaServe_EuroSys26.pdf),
+[public artifact](https://github.com/zikun-li/AdaServe-Artifact-Evaluation).
+
+### Remote RPC profiling
+
+The bounded prefill path now retains an unchanged new-request prefill packet
+instead of copying every feature row again. Filtering completed/cancelled
+requests and compacting decode workspace outputs keep their existing behavior.
+`prefill_copy_bytes_avoided` in `engine_diagnostics.json` reports logical copy
+bytes avoided; it is not a measured time saving.
+
+Set `SGLANG_PSD_PROFILE_RPC=1` before the existing benchmark command to collect
+separate CUDA-stream durations for upload, remote draft processing, and return.
+For example, prefix the manual comparison command with:
+
+```bash
+SGLANG_PSD_PROFILE_RPC=1 bash benchmark/spec_dec/run_remote_cut_compare.sh \
+  --datasets cnn --methods dflash-serial-cut,dflash-tbo-cut \
+  --concurrency 96 --repeats 1 --max-tokens 256 \
+  --output-root benchmark/spec_dec/results/rpc_profile_cnn_c96
+```
+
+Both target and remote draft need the updated `psd_tbo/transport.py`; the target
+requests profiling in the control header. No draft-host environment change is
+needed. By default no new CUDA timing events or synchronization are added.
+Each result's diagnostics contains `rpc_io.prefill` and `rpc_io.decode`, with
+mean RPC duration, mean upload size, and `mean_upload_ms`,
+`mean_draft_process_ms`, `mean_download_ms`. A prefill group includes any RPC
+admitting at least one new prompt; decode groups have no new prompt.
+Upload/return phases include synchronization and handoff costs, so they are not
+pure link bandwidth measurements. Draft processing includes context KV creation
+and proposal generation. Per-host CUDA durations do not require synchronized
+host clocks; they need not sum to the host RPC wall time. Missing timing values
+are null, including when an older draft does not supply its processing timing.
+Profiling synchronizes the remote compute end before returning timing data and
+can perturb overlap/throughput. Keep profiling output separate from formal
+unprofiled throughput/SLO runs. Workload, sampling and output length stay the
+same, and the existing metric reset excludes warmup statistics.

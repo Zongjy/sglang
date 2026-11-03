@@ -831,6 +831,19 @@ class TargetExecutor(NativeExecutor):
                 self.device, self.request_count, self.window
             )
 
+    @property
+    def context_bytes_per_token(self):
+        """Raw context row sent to the draft, before allocating prefill features."""
+        width = 0
+        if self.capture_target_features:
+            layers = getattr(self.runner.model.model, "layers_to_capture", ()) or ()
+            width = self.runner.model_config.hf_config.hidden_size * max(1, len(layers))
+        # The remote protocol requires BF16 features. AR drafters also consume
+        # int64 input tokens; optimized standalone drafting has no features.
+        return 2 * width + (
+            8 if draft_algorithm(self) not in ("dflash", "dspark") else 0
+        )
+
     def prefill(self, ids, prompts):
         self.release(ids)
         counts = [len(p) for p in prompts]

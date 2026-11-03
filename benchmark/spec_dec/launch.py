@@ -240,6 +240,8 @@ def _worker_env(endpoint, settings):
             NCCL_NET=os.getenv("NCCL_NET", "IB"),
             NCCL_IB_HCA=endpoint["hca"] or os.getenv("NCCL_IB_HCA", "mlx5_0"),
         )
+    if "SGLANG_PSD_PROFILE_RPC" in os.environ:
+        env["SGLANG_PSD_PROFILE_RPC"] = os.environ["SGLANG_PSD_PROFILE_RPC"]
     return env
 
 

@@ -54,6 +54,21 @@ def parse_args(argv=None):
         help="Comma-separated methods; remote CUT variants accept -online individually",
     )
     what.add_argument("--datasets", default="sharegpt,math500")
+    what.add_argument("--workload", choices=("individual", "adaserve"), default="individual",
+                      help="Individual-dataset throughput sweep, or AdaServe mixed trace/SLO evaluation")
+    what.add_argument("--request-rates", type=lambda text: tuple(float(v) for v in text.split(",")),
+                      default=tuple(round(2.4 + .2 * i, 1) for i in range(10)),
+                      help="RPS sweep for --workload adaserve")
+    what.add_argument("--adaserve-trace", type=Path, default=BENCH / "dataset" / "adaserve_trace.json")
+    what.add_argument("--adaserve-trace-rps", type=float, default=4.0,
+                      help="Nominal RPS of the source artifact trace; timestamps scale by source/target RPS")
+    what.add_argument("--trace-requests", type=int, default=0,
+                      help="Use a prefix of the AdaServe trace; 0 replays all requests")
+    what.add_argument("--baseline-tpot-ms", type=float,
+                      help="Shared low-load AR reference; otherwise measure once at C=1")
+    what.add_argument("--baseline-requests", type=int, default=32)
+    what.add_argument("--slo-scale", type=float, default=1.0,
+                      help="Scale HumanEval's 1.2x reference SLO; Alpaca/CNN remain 50/150ms")
     what.add_argument(
         "--temperature",
         type=float,
@@ -225,6 +240,13 @@ def parse_args(argv=None):
         parser.error("warmup requests/concurrency must be nonnegative and tokens positive")
     if not args.concurrency or any(c < 1 for c in args.concurrency):
         parser.error("concurrency must contain positive integers")
+    if (not args.request_rates or any(not math.isfinite(q) or q <= 0 for q in args.request_rates)
+            or not math.isfinite(args.adaserve_trace_rps) or args.adaserve_trace_rps <= 0
+            or args.trace_requests < 0 or args.baseline_requests < 1
+            or not math.isfinite(args.slo_scale) or args.slo_scale <= 0
+            or (args.baseline_tpot_ms is not None
+                and (not math.isfinite(args.baseline_tpot_ms) or args.baseline_tpot_ms <= 0))):
+        parser.error("invalid AdaServe rate/reference/SLO setting")
     if (
         not math.isfinite(args.tree_calibration_a)
         or args.tree_calibration_a <= 0
@@ -505,6 +527,9 @@ def main(argv=None):
         methods = sweep.methods(args.methods, method_options(args))
     except ValueError as error:
         raise SystemExit(str(error)) from None
+    if args.workload == "adaserve":
+        from adaserve import run
+        return run(args, methods)
     points = list(sweep.points(methods, args.datasets, args.concurrency))
     run = build_run(args)
 

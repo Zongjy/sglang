@@ -13,6 +13,44 @@ from .acceptance_trace import AcceptanceTrace
 from .cuda_graph import execution_config
 from .dcut import CostModel
 from .model import TargetExecutor
+from .transport import MAX_PACKET_BYTES, tensor_bytes
+
+# Leave room for concat temporaries and a peer lane's retained context. The
+# wire limit alone does not bound peak target memory while batches are merged.
+PENDING_PACKET_BYTES = MAX_PACKET_BYTES // 2
+
+
+def packet_bytes(batch):
+    if batch is None:
+        return 0
+    return tensor_bytes(batch["tensors"])
+
+
+def observe_rpc(stats, response, packet, elapsed_ms):
+    phase = "prefill" if any(start == 0 for start in packet["starts"]) else "decode"
+    row = stats["rpc_io"][phase]
+    row["calls"] += 1
+    row["rpc_ms"] += elapsed_ms
+    row["rpc_max_ms"] = max(row["rpc_max_ms"], elapsed_ms)
+    for key in ("upload_bytes", "download_bytes"):
+        row[key] += response.get(key, 0)
+    for key, value in response.get("rpc_profile", {}).items():
+        if key in ("upload_ms", "draft_process_ms", "download_ms") and value is not None:
+            row[key] += value
+            row[key + "_samples"] += 1
+
+
+def rpc_io_metrics(stats):
+    result = {}
+    for phase, row in stats["rpc_io"].items():
+        out = dict(row)
+        out["mean_rpc_ms"] = row["rpc_ms"] / row["calls"] if row["calls"] else None
+        out["mean_upload_mib"] = row["upload_bytes"] / row["calls"] / 1024**2 if row["calls"] else None
+        for key in ("upload_ms", "draft_process_ms", "download_ms"):
+            count = row[key + "_samples"]
+            out["mean_" + key] = row[key] / count if count else None
+        result[phase] = out
+    return result
 
 
 def apply_controls(scheduler, messages):
@@ -151,6 +189,7 @@ class TwoMicroBatchScheduler:
             rank,
             events,
         )
+        self.pending_packet_bytes = PENDING_PACKET_BYTES
         self.serial = getattr(args, "execution_mode", "psd_tbo") == "psd_serial"
         lane_count = 1 if self.serial else 2
         self.batches = [None] * lane_count
@@ -236,6 +275,15 @@ class TwoMicroBatchScheduler:
             verify_batch_histogram={},
             active_seconds_by_count={},
             kv_admission_blocked_checks=0,
+            packet_budget_dispatches=0,
+            peak_draft_packet_bytes=0,
+            prefill_copy_bytes_avoided=0,
+            rpc_io={phase: dict(calls=0, rpc_ms=0., rpc_max_ms=0.,
+                               upload_bytes=0, download_bytes=0,
+                               upload_ms=0., upload_ms_samples=0,
+                               draft_process_ms=0., draft_process_ms_samples=0,
+                               download_ms=0., download_ms_samples=0)
+                    for phase in ("prefill", "decode")},
         )
         self.activity_time = time.monotonic()
         self.peak_active_requests = 0
@@ -298,6 +346,12 @@ class TwoMicroBatchScheduler:
             peak_kv_reserved_tokens=self.peak_kv_reserved_tokens,
             active_requests=len(self.members),
             peak_active_requests=self.peak_active_requests,
+            pending_packet_byte_budget=self.pending_packet_bytes,
+            rpc_io=rpc_io_metrics(self.stats),
+            rpc_profiling_enabled=bool(getattr(self.client, "profile_rpc", False)),
+            rpc_io_timer="Opt-in CUDA stream phases: upload/download include handoff and "
+                         "synchronization; draft_process includes context KV and proposal. "
+                         "Phase durations need not sum to host RPC wall time.",
             verify_graph_grid=getattr(self.executor, "verify_graph_grid", lambda: [])(),
             verify_timer="host forward and commit submission; packet completion uses CUDA producer events",
         )
@@ -318,6 +372,7 @@ class TwoMicroBatchScheduler:
             response["target_rpc_end_ns"] - response["target_rpc_start_ns"]
         ) / 1e6
         self.stats["draft_rpc_ms"] += draft_ms
+        observe_rpc(self.stats, response, self.batches[lane]["packet"], draft_ms)
         lane_stats = self.stats["lane_stats"][str(lane)]
         lane_stats["draft_rpc_ms"] += draft_ms
         lane_stats["draft_calls"] += 1
@@ -391,6 +446,22 @@ class TwoMicroBatchScheduler:
             self.stats["kv_admission_blocked_checks"] += 1
         return fits
 
+    def prefill_request_bytes(self, request):
+        size = len(request["tokens"]) * self.executor.context_bytes_per_token + 8
+        if size > self.pending_packet_bytes:
+            raise ValueError(
+                f"single prompt requires {size} context packet bytes, above the "
+                f"{self.pending_packet_bytes}-byte pending budget; "
+                "this prompt requires chunked context synchronization"
+            )
+        return size
+
+    def prefill_fits(self, lane):
+        if not self.waiting:
+            return False
+        size = packet_bytes(self.batches[lane]) + self.prefill_request_bytes(self.waiting[0])
+        return size <= self.pending_packet_bytes
+
     def dispatch(self):
         if self.pending_lane is not None:
             return False
@@ -398,9 +469,19 @@ class TwoMicroBatchScheduler:
             batch = self.batches[lane]
             if batch is None or self.ready[lane] is not None:
                 continue
-            # Admit waiting requests before freezing this lane for its RPC.
+            # Fill this lane while its accumulated context still fits the budget.
             if self.free[lane] and self.can_admit_next():
-                continue
+                if self.prefill_fits(lane):
+                    continue
+                self.stats["packet_budget_dispatches"] += 1
+            size = packet_bytes(batch)
+            if size > MAX_PACKET_BYTES:
+                raise ValueError(
+                    f"draft packet is {size} bytes, above wire limit {MAX_PACKET_BYTES}"
+                )
+            self.stats["peak_draft_packet_bytes"] = max(
+                self.stats["peak_draft_packet_bytes"], size
+            )
             packet = dict(batch["packet"], release_slots=self.release_slots)
             if self.rank == 0:
                 self.future = self.client.submit(packet, batch["tensors"])
@@ -433,6 +514,13 @@ class TwoMicroBatchScheduler:
                 self.free[lane].append(slot)
             else:
                 keep.append(i)
+        if len(keep) == len(batch["ids"]) and all(
+            start == 0 for start in batch["packet"]["starts"]
+        ):
+            # Prefill outputs already own exact storage. Decode still compacts
+            # VerifyWorkspace's capacity-sized allocation to committed rows.
+            self.stats["prefill_copy_bytes_avoided"] += packet_bytes(batch)
+            return
         self.batches[lane] = select_batch(batch, keep)
 
     def emit_tokens(self, lane):
@@ -479,23 +567,30 @@ class TwoMicroBatchScheduler:
     def prefill(self):
         self.waiting = deque(r for r in self.waiting if r["rid"] not in self.cancelled)
         self.cancelled.intersection_update(r["rid"] for r in self.members.values())
+        if not self.can_admit_next():
+            return False
         choices = [
             lane
             for lane in range(len(self.batches))
             if self.free[lane]
             and lane != self.pending_lane
             and self.ready[lane] is None
+            and self.prefill_fits(lane)
         ]
-        if not self.can_admit_next() or not choices:
+        if not choices:
             return False
         lane = max(choices, key=lambda x: len(self.free[x]))
         requests, slots = [], []
         prefill_tokens = 0
+        queued_bytes = packet_bytes(self.batches[lane])
         self.record_activity()
         while self.free[lane] and self.waiting:
             if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > 8192:
                 break
             if not self.can_admit_next():
+                break
+            request_bytes = self.prefill_request_bytes(self.waiting[0])
+            if queued_bytes + request_bytes > self.pending_packet_bytes:
                 break
             slot = self.free[lane].pop(0)
             request = self.waiting.popleft()
@@ -503,6 +598,7 @@ class TwoMicroBatchScheduler:
             self.kv_reservations[slot] = reservation
             self.kv_reserved_tokens += reservation
             prefill_tokens += len(request["tokens"])
+            queued_bytes += request_bytes
             request.update(verify_ct=0, correct=0, kept=0, stopped=False)
             self.members[slot] = request
             requests.append(request)

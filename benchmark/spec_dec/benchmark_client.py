@@ -64,6 +64,10 @@ class RequestResult:
     error: str | None = None
     # Mean verified positions per decode step, including the anchor.
     spec_cap_length: float | None = None
+    source_dataset: str | None = None
+    source_index: int | None = None
+    tpot_slo_ms: float | None = None
+    slo_attained: bool | None = None
 
 
 @dataclass
@@ -99,6 +103,11 @@ class PointSummary:
     mean_spec_cap_length: float | None = None
     # Actual emitted decode tokens per request verification round, excluding prefill.
     mean_decode_advance: float | None = None
+    arrival_process: str = "poisson"
+    slo_requests: int = 0
+    slo_attained: int = 0
+    slo_attainment_pct: float | None = None
+    goodput_tok_s: float | None = None
 
 
 class MetricState:
@@ -210,8 +219,8 @@ def render_chat(tokenizer, user_text: str) -> str:
     )
 
 
-def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer) -> list[str]:
-    prompts = []
+def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer, *, with_metadata=False):
+    prompts, metadata = [], []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -228,14 +237,17 @@ def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer) -> list[str
                 text = tokenizer.decode(ids[:max_tokens], skip_special_tokens=True)
             if text:
                 prompts.append(render_chat(tokenizer, text))
+                metadata.append({key: row[key] for key in (
+                    "source_dataset", "source_index", "tpot_slo_ms", "arrival_offset_s"
+                ) if key in row})
             if len(prompts) >= limit:
                 break
     if len(prompts) < limit:
         raise RuntimeError(f"only {len(prompts)} prompts available in {path}, need {limit}")
-    return prompts
+    return (prompts, metadata) if with_metadata else prompts
 
 
-async def request_once(client, prompt, index, scheduled, benchmark_started, config):
+async def request_once(client, prompt, index, scheduled, benchmark_started, config, metadata=None):
     metrics = MetricState()
     started = time.perf_counter()
     dispatch = started - benchmark_started
@@ -254,15 +266,44 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     close = time.perf_counter() - started
     error = error or metrics.error(config.max_tokens, config.ignore_eos)
     completion_offset = dispatch + metrics.last_token_s if error is None and metrics.last_token_s is not None else None
-    return RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error, spec_cap_length=metrics.spec_cap_length)
+    result = RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error, spec_cap_length=metrics.spec_cap_length)
+    metadata = metadata or {}
+    for field in ("source_dataset", "source_index", "tpot_slo_ms"):
+        setattr(result, field, metadata.get(field))
+    if result.tpot_slo_ms is not None:
+        result.slo_attained = (error is None and result.tpot_s is not None
+                               and result.tpot_s * 1000 <= result.tpot_slo_ms)
+    return result
 
 
-async def run_point(config, point, prompts):
-    rng = random.Random(config.seed)
-    arrivals, offset = [], 0.0
+def arrival_offsets(point, metadata, seed):
+    """Preserve existing Poisson arrivals unless every measured row has a trace time."""
+    traced = [row.get("arrival_offset_s") for row in metadata[:point.num_requests]]
+    if any(value is not None for value in traced):
+        if (len(traced) != point.num_requests or any(
+                not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0 for t in traced)
+                or any(b < a for a, b in zip(traced, traced[1:]))):
+            raise ValueError("trace arrival offsets must be complete, finite, nonnegative and ordered")
+        return traced, "trace"
+    rng, offset, arrivals = random.Random(seed), 0.0, []
     for _ in range(point.num_requests):
         offset += rng.expovariate(point.request_rate_rps)
         arrivals.append(offset)
+    return arrivals, "poisson"
+
+
+def slo_metrics(results, duration):
+    """All labeled requests form the denominator; failed requests never pass."""
+    labeled = [r for r in results if r.tpot_slo_ms is not None]
+    passed = [r for r in labeled if r.error is None and r.slo_attained is True]
+    return dict(requests=len(labeled), attained=len(passed),
+                attainment_pct=100 * len(passed) / len(labeled) if labeled else None,
+                goodput_tok_s=sum(r.completion_tokens or 0 for r in passed) / duration if labeled and duration > 0 else None)
+
+
+async def run_point(config, point, prompts, metadata=None):
+    metadata = metadata or [{} for _ in prompts]
+    arrivals, arrival_process = arrival_offsets(point, metadata, config.seed)
     count = min(point.max_concurrency, point.num_requests)
     queue, results = asyncio.Queue(), []
     active = peak_active = max_queue = arrivals_at_cap = 0
@@ -278,7 +319,7 @@ async def run_point(config, point, prompts):
             prompt, index, scheduled = item
             active += 1; peak_active = max(peak_active, active)
             try:
-                results.append(await request_once(client, prompt, index, scheduled, started, config))
+                results.append(await request_once(client, prompt, index, scheduled, started, config, metadata[index]))
             finally:
                 active -= 1; queue.task_done()
 
@@ -320,6 +361,10 @@ async def run_point(config, point, prompts):
         sum(max(0, (item.completion_tokens or 0) - 1) for item in spec) / verify
         if verify else None
     )
+    slo = slo_metrics(results, duration)
+    summary.arrival_process = arrival_process
+    summary.slo_requests, summary.slo_attained = slo["requests"], slo["attained"]
+    summary.slo_attainment_pct, summary.goodput_tok_s = slo["attainment_pct"], slo["goodput_tok_s"]
     return results, summary
 
 
@@ -417,17 +462,25 @@ async def main_async(config):
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(config.tokenizer, revision=config.tokenizer_revision, trust_remote_code=True)
     measured_count = max(p.num_requests for p in config.points)
-    prompts = load_prompts(Path(config.dataset), measured_count + config.warmup_requests, config.prompt_max_tokens, tokenizer)
+    prompts, metadata = load_prompts(Path(config.dataset), measured_count + config.warmup_requests, config.prompt_max_tokens, tokenizer, with_metadata=True)
     output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
     summaries = []
     for point in config.points:
         await warmup(config, point, prompts[measured_count:], output)
-        results, summary = await run_point(config, point, prompts)
+        results, summary = await run_point(config, point, prompts, metadata)
         summaries.append(summary)
         with (output / f"{config.label}_c{point.max_concurrency}.jsonl").open("w") as handle:
             for result in results:
                 handle.write(json.dumps(asdict(result)) + "\n")
         print(json.dumps(asdict(summary), indent=2), flush=True)
+        if summary.slo_requests:
+            groups = {name: slo_metrics([r for r in results if r.source_dataset == name],
+                                       summary.measurement_duration_s)
+                      for name in sorted({r.source_dataset for r in results if r.source_dataset})}
+            (output / f"slo_c{point.max_concurrency}.json").write_text(json.dumps(
+                dict(overall=slo_metrics(results, summary.measurement_duration_s), by_dataset=groups,
+                     metric="average client TPOT, excluding TTFT", duration_s=summary.measurement_duration_s),
+                indent=2) + "\n")
         await asyncio.sleep(config.cooldown_s)
     (output / f"{config.label}_summary.json").write_text(json.dumps([asdict(item) for item in summaries], indent=2))
     return summaries

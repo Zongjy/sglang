@@ -7,6 +7,7 @@ while a draft transaction is in progress. NCCL_NET=IB can require RDMA rather
 than silently accepting NCCL's socket fallback.
 """
 
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -28,6 +29,23 @@ DTYPES = {
     )
 }
 MAX_PACKET_BYTES = 2 * 1024**3
+
+
+def tensor_bytes(tensors):
+    return sum(t.numel() * t.element_size() for t in tensors.values())
+
+
+def timed_handler(handler, message, values, stream):
+    """Opt-in GPU-stream phase timing; ordinary execution adds no CUDA events."""
+    if not message.get("profile_rpc", False):
+        return handler(message, values)
+    begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    begin.record(stream)
+    metadata, output = handler(message, values)
+    end.record(stream)
+    end.synchronize()
+    metadata = dict(metadata, draft_process_ms=begin.elapsed_time(end))
+    return metadata, output
 
 
 class TensorChannel:
@@ -106,6 +124,7 @@ class RemoteDraftClient:
         self.context = zmq.Context()
         self.socket = None
         self.closed = False
+        self.profile_rpc = os.getenv("SGLANG_PSD_PROFILE_RPC", "0") == "1"
 
     def submit(self, metadata, tensors):
         if self.closed:
@@ -125,19 +144,41 @@ class RemoteDraftClient:
             self.socket.bind(f"tcp://{self.host}:{self.port + 1}")
         start = time.monotonic_ns()
         header = dict(metadata, tensors=self.channel.descriptors(tensors))
+        if self.profile_rpc:
+            header["profile_rpc"] = True
+        timing = ([torch.cuda.Event(enable_timing=True) for _ in range(4)]
+                  if self.profile_rpc else None)
         with torch.inference_mode(), torch.cuda.stream(self.channel.stream):
             self.channel.stream.wait_event(ready)
             self.socket.send_json(header)
+            if timing:
+                timing[0].record(self.channel.stream)
             self.channel.send(tensors)
+            if timing:
+                timing[1].record(self.channel.stream)
             response = self.socket.recv_json()
             if "error" in response:
                 raise RuntimeError(f"remote drafter: {response['error']}")
+            if timing:
+                timing[2].record(self.channel.stream)
             values = self.channel.recv(response["tensors"])
+            if timing:
+                timing[3].record(self.channel.stream)
             # Publish a future only when its tensors are ready on this device.
             # Intermediate send/receive dependencies stay on the CUDA stream.
             self.channel.stream.synchronize()
         response["target_rpc_start_ns"] = start
         response["target_rpc_end_ns"] = time.monotonic_ns()
+        response["upload_bytes"] = tensor_bytes(tensors)
+        response["download_bytes"] = tensor_bytes(values)
+        if timing:
+            # The remote measurement uses its own CUDA clock. Durations are
+            # comparable without synchronizing clocks across the two hosts.
+            response["rpc_profile"] = dict(
+                upload_ms=timing[0].elapsed_time(timing[1]),
+                draft_process_ms=response.pop("draft_process_ms", None),
+                download_ms=timing[2].elapsed_time(timing[3]),
+            )
         return response, values
 
     def close(self):
@@ -169,7 +210,7 @@ def serve_drafter(*, host, port, handler, device="cuda:0", timeout=120):
                     if message["op"] == "close":
                         metadata, output = {}, {}
                     else:
-                        metadata, output = handler(message, values)
+                        metadata, output = timed_handler(handler, message, values, channel.stream)
                     socket.send_json(
                         dict(metadata, tensors=channel.descriptors(output))
                     )

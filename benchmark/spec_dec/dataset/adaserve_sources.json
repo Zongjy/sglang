@@ -1,0 +1,24 @@
+{
+  "humaneval.jsonl": {
+    "preexisting": true,
+    "sha256": "7aaed6a3987007ecee4851ee4572fde214aa2a36ae83fa21be9c5f443aa71675"
+  },
+  "CNNDM.jsonl": {
+    "preexisting": true,
+    "sha256": "9c1a55ef6ac06d96c7a34873d550096f1cda1f13802bd489e9d92c12b44ee25f"
+  },
+  "alpaca.jsonl": {
+    "preexisting": false,
+    "url": "https://raw.githubusercontent.com/tatsu-lab/stanford_alpaca/main/alpaca_data.json",
+    "raw_sha256": "2eddafc6b977608d778aaab8dfc7e50e547b3af9826dfb9e909d9fc362e4a419",
+    "rows": 52002,
+    "sha256": "c1f1623ac08e4c4f024604bb2689a024963eb7eb9dbbc29e57dda5a11d87e07b"
+  },
+  "adaserve_trace.json": {
+    "preexisting": false,
+    "url": "https://raw.githubusercontent.com/zikun-li/AdaServe-Artifact-Evaluation/dbae1c30319f70c73b0f512ba2e5710003382786/exps/fig8%2C9/emission_rps4.0_ol256.json",
+    "artifact_commit": "dbae1c30319f70c73b0f512ba2e5710003382786",
+    "rows": 1400,
+    "sha256": "21b9006cd0a1673625d6f66fb481e3f3728400a66ba098f7c5eee7e01ef106d9"
+  }
+}

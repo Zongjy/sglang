@@ -37,6 +37,10 @@ STYLES = {
         color="tab:orange", linestyle="--", marker="s", markerfacecolor="none"
     ),
     "dflash": dict(color="tab:green", linestyle="-", marker="^"),
+    "dflash+serial": dict(color="tab:green", linestyle="-", marker="^"),
+    "dflash+serial+cut": dict(
+        color="tab:green", linestyle="--", marker="^", markerfacecolor="none"
+    ),
     "dflash-cut": dict(
         color="tab:green", linestyle="--", marker="^", markerfacecolor="none"
     ),
@@ -53,7 +57,10 @@ STYLES = {
 }
 DISPLAY_NAMES = {label: label.replace("+", " + ") for label in STYLES}
 DISPLAY_NAMES.update({label: label for label in ("dflash+tbo+cut", "dspark+tbo+cut")})
-DATASET_NAMES = {"sharegpt": "ShareGPT", "math500": "MATH-500"}
+DATASET_NAMES = {
+    "sharegpt": "ShareGPT", "math500": "MATH-500",
+    "humaneval": "HumanEval", "alpaca": "Alpaca", "cnn": "CNN/DailyMail",
+}
 
 
 def parse_labels(items):
