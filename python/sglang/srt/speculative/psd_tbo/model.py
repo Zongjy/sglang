@@ -106,6 +106,7 @@ class NativeExecutor:
         )
         self.device = torch.device("cuda", rank)
         torch.cuda.set_device(self.device)
+        self.kv_offload = None
         self.request_count = (
             getattr(args, "max_running_requests", None) or 2 * args.microbatch
         )
@@ -252,15 +253,6 @@ class NativeExecutor:
             backends.extend(self.runner.decode_attn_backend_group or [])
             for backend in {id(b): b for b in backends if b is not None}.values():
                 enlarge_prefill_plan_workspace(backend, args.microbatch)
-        # Draft capture waits until the target head and its capture hook exist.
-        if not draft:
-            if optimized:
-                from .cuda_graph import install_target_graph_runner
-
-                install_target_graph_runner(
-                    self.runner, capture_features=self.capture_target_features
-                )
-            self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
         self.rows = self.runner.req_to_token_pool.alloc_rows(self.request_count)
         if self.rows is None:
             raise RuntimeError("unable to allocate request rows")
@@ -270,6 +262,7 @@ class NativeExecutor:
             (self.request_count, self.capacity), device=self.device, dtype=torch.int64
         )
         self.allocation_lengths = [0] * self.request_count
+        self.peak_resident_tokens = 0
         self.geometry_workspace = None
         if os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1":
             from .execution import GeometryWorkspace
@@ -277,8 +270,26 @@ class NativeExecutor:
             self.geometry_workspace = GeometryWorkspace(
                 self.device, self.rows, self.mapping
             )
+        # Register shared-slot dependencies BEFORE capturing the full model.
+        # Layer copies become graph nodes; Python hooks need not run on replay.
+        if not draft:
+            if (getattr(args, "target_kv_offload_mode", "batch") == "layer"
+                    and getattr(args, "target_kv_offload_fraction", 0.)):
+                from .layer_kv_offload import LayerKVOffload
+
+                self.kv_offload = LayerKVOffload(self, args.target_kv_offload_fraction)
+            if optimized:
+                from .cuda_graph import install_target_graph_runner
+
+                install_target_graph_runner(
+                    self.runner, capture_features=self.capture_target_features
+                )
+            self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
 
     def release(self, ids):
+        if self.kv_offload is not None:
+            self.kv_offload.release(ids)
+            return
         chunks = [
             self.mapping[i, : self.allocation_lengths[i]]
             for i in ids
@@ -315,6 +326,11 @@ class NativeExecutor:
                 table[self.rows[i], start : start + count] = locations.to(table.dtype)
                 self.allocation_lengths[i] += count
                 offset += count
+        if self.kv_offload is not None:
+            self.kv_offload.observe_residency()
+        else:
+            self.peak_resident_tokens = max(self.peak_resident_tokens,
+                                            sum(self.allocation_lengths))
 
     def geometry(self, ids, starts, counts):
         if len(ids) != len(starts) or len(ids) != len(counts):
@@ -323,6 +339,8 @@ class NativeExecutor:
             raise ValueError("request ID outside reserved cohort")
         if any(s < 0 or n < 1 or s + n > self.capacity for s, n in zip(starts, counts)):
             raise ValueError("request exceeds reserved context capacity")
+        if self.kv_offload is not None:
+            self.kv_offload.prepare(ids)
         self.ensure_capacity(ids, [s + n for s, n in zip(starts, counts)])
         workspace = getattr(self, "geometry_workspace", None)
         if workspace is not None:
@@ -457,6 +475,8 @@ class NativeExecutor:
                 )
             layout = batch.spec_info.ragged_verify_layout
         result = self.runner.forward(batch)
+        if getattr(self.kv_offload, "layerwise", False):
+            self.kv_offload.finish_forward()
         self.last_graph = result.can_run_graph
         self.last_graph_tokens = len(batch.input_ids)
         if self.graph_enabled and not prefill and not result.can_run_graph:
@@ -831,6 +851,15 @@ class TargetExecutor(NativeExecutor):
                 self.device, self.request_count, self.window
             )
 
+    def enable_kv_offload(self, fraction):
+        from .kv_offload import TargetKVOffload
+
+        if not self.execution_optimized or self.tree_enabled:
+            raise ValueError("target KV offload requires the optimized chain executor")
+        if self.kv_offload is None:
+            self.kv_offload = TargetKVOffload(self, fraction)
+        return self.kv_offload
+
     @property
     def context_bytes_per_token(self):
         """Raw context row sent to the draft, before allocating prefill features."""
@@ -933,7 +962,7 @@ class TargetExecutor(NativeExecutor):
             ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens
         )
         ar_draft = draft_algorithm(self) not in ("dflash", "dspark")
-        commits, generated, bonus, features, inputs = self.verify_workspace.finish(
+        commits, generated, bonus, features, inputs, boundary = self.verify_workspace.finish(
             candidates,
             out.next_token_logits.argmax(-1),
             lane["bonus"],
@@ -944,7 +973,9 @@ class TargetExecutor(NativeExecutor):
         for output, addition in zip(lane["output"], generated):
             output.extend(addition)
         self._store_verify(lane, commits, bonus, features, inputs if ar_draft else None)
-        return self._verify_result(start_ns, commits, keep)
+        result = self._verify_result(start_ns, commits, keep)
+        result["per_request_boundary_accept"] = boundary
+        return result
 
     def _verify_legacy(self, lane, keep, candidates):
         keep = self._clip_keep(lane, keep, candidates, check_anchor=True)
@@ -955,7 +986,7 @@ class TargetExecutor(NativeExecutor):
         )
         predictions = out.next_token_logits.argmax(-1).cpu().tolist()
         candidate_list = candidates.cpu().tolist()
-        commits, next_bonus, features = [], [], []
+        commits, next_bonus, features, boundary = [], [], [], []
         offset = 0
         for i, count in enumerate(keep):
             n, generated = greedy_commit(
@@ -963,6 +994,8 @@ class TargetExecutor(NativeExecutor):
             )
             commits.append(n)
             next_bonus.append(generated[-1])
+            boundary.append(int(n == count and count < self.window
+                                and candidate_list[i][count] == generated[-1]))
             lane["output"][i].extend(generated)
             features.append(out.hidden_states[offset : offset + n])
             offset += count
@@ -978,4 +1011,6 @@ class TargetExecutor(NativeExecutor):
             else None
         )
         self._store_verify(lane, commits, bonus, features, input_tokens)
-        return self._verify_result(start_ns, commits, keep)
+        result = self._verify_result(start_ns, commits, keep)
+        result["per_request_boundary_accept"] = boundary
+        return result

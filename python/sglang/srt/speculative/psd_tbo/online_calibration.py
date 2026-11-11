@@ -3,7 +3,8 @@
 # adapted from vLLM acceptance_estimator.py (3eaf6923e803b297bfaf6818240b90c165cb103f).
 """Calibrate the host-resident remote-draft confidence used by the CPU CUT planner.
 
-Observe only accepted drafts and the first verified rejection. A prediction is
+Observe accepted drafts, the first rejection, and the omitted boundary token
+graded by the target's already-computed bonus. A prediction is
 paired with its own verification before the batch can be reordered or released.
 """
 
@@ -35,6 +36,7 @@ class OnlineAcceptanceCalibrator:
         self.start_intercepts = self.intercepts.tolist()
         self.elapsed_ms = 0.0
         self.label_counts = np.zeros(self.gamma, dtype=np.int64)
+        self.boundary_labels = 0
 
     def predict(self, confidence):
         start = time.perf_counter()
@@ -54,17 +56,26 @@ class OnlineAcceptanceCalibrator:
         self.elapsed_ms += (time.perf_counter() - start) * 1000
         return result
 
-    def observe(self, advances, verify_lens):
+    def observe(self, advances, verify_lens, boundary_accept):
         start = time.perf_counter()
         if self._pending is None:
             raise RuntimeError("observation has no matching prediction")
         features, predictions = self._pending
         correct = np.asarray(advances, dtype=np.int64)[:, None] - 1
         cap = np.asarray(verify_lens, dtype=np.int64)[:, None] - 1
+        boundary = np.asarray(boundary_accept, dtype=np.int64)[:, None]
         if (correct.shape != (len(features), 1) or cap.shape != correct.shape
+                or boundary.shape != correct.shape
                 or np.any(correct < 0) or np.any(correct > cap)
-                or np.any(cap > self.gamma)):
+                or np.any(cap > self.gamma) or np.any(cap < 0)
+                or np.any((boundary < 0) | (boundary > 1))
+                or np.any((boundary == 1) & ((correct != cap) | (cap == self.gamma)))):
             raise ValueError("invalid paired verification lengths")
+        self.boundary_labels += int(((correct == cap) & (cap < self.gamma)).sum())
+        # K verified positions grade K-1 drafts plus one boundary when K<window.
+        # After an earlier rejection, later labels remain censored.
+        correct = correct + boundary
+        cap = np.minimum(cap + 1, self.gamma)
         pos = np.arange(self.gamma)[None, :]
         observed = (pos < cap) & (pos <= correct)
         weight = np.where(observed, predictions * (1.0 - predictions), 0.0)
@@ -101,8 +112,9 @@ class OnlineAcceptanceCalibrator:
             enabled=True, steps=self.steps - self.start_steps,
             refits=self.refits - self.start_refits, total_refits=self.refits,
             refit_interval=self.REFIT_INTERVAL, label_counts=self.label_counts.tolist(),
+            boundary_labels=self.boundary_labels,
             start_slope=self.start_slope, start_intercepts=self.start_intercepts,
             slope=self.slope, intercepts=self.intercepts.tolist(),
             wall_ms=self.elapsed_ms, feature="logit(remote qmax probability)",
-            labels="accepted drafts and first verified rejection only",
+            labels="accepted drafts, first rejection, and target-graded boundary",
         )

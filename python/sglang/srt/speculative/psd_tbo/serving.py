@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import queue
 import uuid
 from contextlib import aclosing, asynccontextmanager
@@ -114,6 +115,10 @@ class Frontend:
                 raise HTTPException(503, self.error or "models not ready")
             body = await request.json()
             params = body.get("sampling_params", {})
+            slo = body.get("tpot_slo_ms")
+            if slo is not None and (isinstance(slo, bool) or not isinstance(slo, (int, float))
+                                    or not math.isfinite(slo) or slo <= 0):
+                raise HTTPException(400, "tpot_slo_ms must be finite and positive")
             limit = params.get("max_new_tokens")
             if (
                 not isinstance(body.get("text"), str)
@@ -155,6 +160,7 @@ class Frontend:
                     tokens=tokens,
                     limit=limit,
                     ignore_eos=ignore_eos,
+                    tpot_slo_ms=slo,
                 )
             )
 

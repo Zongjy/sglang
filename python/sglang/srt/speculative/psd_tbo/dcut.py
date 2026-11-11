@@ -2,6 +2,7 @@
 
 import math
 import statistics
+import time
 from bisect import bisect_left, bisect_right
 
 PROFILE_FORMAT = "psd_tbo_dcut_cost"
@@ -148,6 +149,12 @@ class CostModel:
         survival=None,
         objective="tbo_period",
         overhead_ms=0.0,
+        slo=None,
+        slo_max_tokens=0,
+        slo_reserve_ratio=0.02,
+        slo_rescue_max=8,
+        slo_rescue_extra=2,
+        cut_policy="cut-greedy",
     ):
         """Maximize expected MAT/max(V,D) using TBO contention costs by default.
 
@@ -162,6 +169,7 @@ class CostModel:
         no V>=D feasibility restriction.
         Serial execution uses MAT/(V+D), with the independent measured draft RPC.
         """
+        selection_started = time.perf_counter() if slo is not None else None
         bs = len(confidence)
         if (
             objective not in ("verify", "tbo_period", "period", "serial")
@@ -175,6 +183,11 @@ class CostModel:
             raise ValueError("invalid survival rows")
         if not bs or len(limits) != bs or any(n < 1 for n in limits):
             raise ValueError("invalid request lengths for auto")
+        if slo is not None and (len(slo) != bs or objective not in ("serial", "tbo_period")):
+            raise ValueError("SLO allocation requires matching chain serial/TBO request states")
+        if slo is not None and cut_policy not in (
+                "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput"):
+            raise ValueError("SLO allocation requires a SLO CUT policy")
         window = len(confidence[0]) + 1
         ranked = []
         for i, row in enumerate(confidence):
@@ -238,7 +251,8 @@ class CostModel:
         gains = [float(bs)]
         for negative, _, _ in ranked:
             gains.append(gains[-1] - negative)
-        best, fallback = None, None
+        best, best_period = None, None
+        plans = [] if slo is not None and cut_policy == "cut-greedy" else None
 
         def period_cost(verify_ms, draft_ms):
             stages = verify_ms + draft_ms if objective == "serial" else max(verify_ms, draft_ms)
@@ -288,12 +302,14 @@ class CostModel:
                 c = candidate(
                     earliest_tie(lo, hi, period), executed, verify_ms, draft_ms
                 )
+                if plans is not None:
+                    plans.append(c)
                 if (
-                    fallback is None
+                    best_period is None
                     or c["expected_mat"] / period
-                    > fallback["expected_mat"] / fallback["estimated_period_ms"]
+                    > best_period["expected_mat"] / best_period["estimated_period_ms"]
                 ):
-                    fallback = c
+                    best_period = c
                 lo = hi + 1
         else:
             # Eager execution has a different cost at each budget.
@@ -310,40 +326,144 @@ class CostModel:
                         else 0.0
                     )
                 c = candidate(index, executed, verify_ms, draft_ms)
+                if plans is not None:
+                    plans.append(c)
                 if c["feasible"] and (
                     best is None
                     or c["objective_mat_per_ms"] > best["objective_mat_per_ms"]
                 ):
                     best = c
                 if (
-                    fallback is None
+                    best_period is None
                     or c["expected_mat"] / c["estimated_period_ms"]
-                    > fallback["expected_mat"] / fallback["estimated_period_ms"]
+                    > best_period["expected_mat"] / best_period["estimated_period_ms"]
                 ):
-                    fallback = c
+                    best_period = c
         if objective in ("period", "serial", "tbo_period"):
-            selected = fallback
+            selected = best_period
             reason = ("max_mat_per_serial_step" if objective == "serial"
                       else "max_mat_per_tbo_period" if objective == "tbo_period"
                       else "max_mat_per_period")
         else:
-            selected = best or fallback
+            selected = best or best_period
             reason = (
                 "no_peer"
                 if peer is None
                 else "feasible" if best is not None else "no_feasible_budget"
             )
-        if objective in ("verify", "tbo_period"):
-            hard = best or fallback
-            selected.update(
-                hard_budget=hard["verify_positions"],
-                period_budget=fallback["verify_positions"],
-                period_model_gain=(fallback["expected_mat"] / fallback["estimated_period_ms"])
-                    / (hard["expected_mat"] / hard["estimated_period_ms"]) - 1.0,
-            )
         keep = [1] * bs
         for _, _, request in ranked[: selected["verify_positions"] - bs]:
             keep[request] += 1
+        if slo is not None and cut_policy == "cut-adaserve":
+            from .slo_cut import allocate_adaserve
+
+            request_gains = [[0., 1.] for _ in range(bs)]
+            for negative, _, request in ranked:
+                request_gains[request].append(request_gains[request][-1] - negative)
+            keep = allocate_adaserve(
+                ranked, request_gains, slo, selected["verify_positions"],
+                selected["estimated_verify_ms"] + (time.perf_counter() - selection_started) * 1000,
+                slo_max_tokens,
+            )
+            # AdaServe can stop before spending B on very low-probability nodes.
+            # Charge the actual graph bucket, including padding, rather than the
+            # original throughput budget. These fields also drive online costs.
+            allocation_budget = selected["verify_positions"]
+            positions = sum(keep)
+            executed = self.executed_positions(positions)
+            verify_ms = self.predict("verify", bs, context, executed / bs)
+            draft_ms = draft_cost(executed / bs)
+            selected = candidate(positions - bs, executed, verify_ms, draft_ms)
+            selected["allocation_budget"] = allocation_budget
+            selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
+            selected["objective_mat_per_ms"] = selected["expected_mat"] / verify_ms
+            reason = "cut-adaserve"
+        elif (slo is not None and cut_policy == "cut-feedback"
+              and any(state is not None for state in slo)):
+            from .slo_cut import allocate_feedback
+
+            request_gains = [[0., 1.] for _ in range(bs)]
+            for negative, _, request in ranked:
+                request_gains[request].append(request_gains[request][-1] - negative)
+            planning_ms = (time.perf_counter() - selection_started) * 1000
+            keep, feedback = allocate_feedback(
+                request_gains, slo, keep,
+                selected["estimated_verify_ms"] + planning_ms,
+                selected["estimated_period_ms"],
+                1 if objective == "serial" else 2, slo_max_tokens,
+            )
+            selected["feedback"] = feedback
+            selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
+            selected["objective_mat_per_ms"] = selected["expected_mat"] / selected["estimated_verify_ms"]
+            reason = "cut-feedback"
+        elif (slo is not None and cut_policy == "cut-goodput"
+              and any(state is not None for state in slo)):
+            from .slo_cut import allocate_goodput
+
+            request_gains = [[0., 1.] for _ in range(bs)]
+            for negative, _, request in ranked:
+                request_gains[request].append(request_gains[request][-1] - negative)
+            planning_ms = (time.perf_counter() - selection_started) * 1000
+            keep, goodput = allocate_goodput(
+                request_gains, slo, keep,
+                selected["estimated_verify_ms"] + planning_ms,
+                selected["estimated_period_ms"],
+                1 if objective == "serial" else 2, slo_max_tokens,
+                reserve_ratio=slo_reserve_ratio,
+                max_rescue=slo_rescue_max,
+                max_extra=slo_rescue_extra,
+            )
+            selected["goodput"] = goodput
+            selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
+            selected["objective_mat_per_ms"] = selected["expected_mat"] / selected["estimated_verify_ms"]
+            reason = "cut-goodput"
+        elif slo is not None and any(state is not None for state in slo):
+            from .slo_cut import MAX_DONOR_LOSS, MAX_RATE_LOSS, allocate_greedy, requirements, score
+
+            request_gains = [[0., 1.] for _ in range(bs)]
+            for negative, _, request in ranked:
+                request_gains[request].append(request_gains[request][-1] - negative)
+            planning_ms = (time.perf_counter() - selection_started) * 1000
+            lanes = 1 if objective == "serial" else 2
+            targets, cycles = requirements(
+                request_gains, slo, selected["estimated_verify_ms"] + planning_ms,
+                selected["estimated_period_ms"], lanes,
+            )
+            reference_rates = [row[k] / cycle for row, k, cycle in zip(request_gains, keep, cycles)]
+            rate_floor = (1 - MAX_RATE_LOSS) * selected["expected_mat"] / selected["estimated_period_ms"]
+            eligible = [p for p in plans if p["expected_mat"] / p["estimated_period_ms"] >= rate_floor]
+            # Search actual execution buckets: throughput optimum, lowest delay,
+            # and most progress within the capacity bound. At most three plans.
+            candidates = {p["verify_positions"]: p for p in (
+                selected, min(eligible, key=lambda p: p["estimated_period_ms"]),
+                max(eligible, key=lambda p: p["expected_mat"]),
+            )}
+            rate = selected["expected_mat"] / selected["estimated_period_ms"]
+            best_score = (score(request_gains, slo, keep, targets) * rate, rate)
+            for plan in candidates.values():
+                initial = [1] * bs
+                for _, _, request in ranked[: plan["verify_positions"] - bs]:
+                    initial[request] += 1
+                targets, cycles = requirements(
+                    request_gains, slo, plan["estimated_verify_ms"] + planning_ms,
+                    plan["estimated_period_ms"], lanes,
+                )
+                revised, gain = allocate_greedy(
+                    request_gains, slo, initial, targets,
+                    rate_floor * bs * plan["estimated_period_ms"], slo_max_tokens,
+                )
+                if any(row[k] / cycle + 1e-10 < (1 - MAX_DONOR_LOSS) * reference
+                       for row, k, cycle, reference in zip(request_gains, revised, cycles, reference_rates)):
+                    continue
+                rate = gain / bs / plan["estimated_period_ms"]
+                candidate_score = (score(request_gains, slo, revised, targets) * rate, rate)
+                if (candidate_score[0] > best_score[0]
+                        or (candidate_score[0] == best_score[0]
+                            and candidate_score[1] > best_score[1] * (1 + 1e-12))):
+                    selected, keep, best_score = dict(plan), revised, candidate_score
+                    selected["expected_mat"] = gain / bs
+            selected["objective_mat_per_ms"] = selected["expected_mat"] / selected["estimated_verify_ms"]
+            reason = "cut-greedy"
         selected["keep"] = keep
         selected.update(
             reason=reason,

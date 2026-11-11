@@ -12,6 +12,7 @@ from .calibration import calibrate
 from .acceptance_trace import AcceptanceTrace
 from .cuda_graph import execution_config
 from .dcut import CostModel
+from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
 from .model import TargetExecutor
 from .transport import MAX_PACKET_BYTES, tensor_bytes
 
@@ -191,6 +192,11 @@ class TwoMicroBatchScheduler:
         )
         self.pending_packet_bytes = PENDING_PACKET_BYTES
         self.serial = getattr(args, "execution_mode", "psd_tbo") == "psd_serial"
+        self.cut_policy = getattr(args, "cut_policy", "cut")
+        self.slo_max_tokens = getattr(args, "slo_max_tokens", 0)
+        self.slo_reserve_ratio = args.slo_reserve_ratio
+        self.slo_rescue_max = args.slo_rescue_max
+        self.slo_rescue_extra = args.slo_rescue_extra
         lane_count = 1 if self.serial else 2
         self.batches = [None] * lane_count
         self.ready = [None] * lane_count
@@ -231,6 +237,9 @@ class TwoMicroBatchScheduler:
             from .online_calibration import OnlineAcceptanceCalibrator
 
             self.online_calibrator = OnlineAcceptanceCalibrator(args.block_size - 1)
+        self.kv_offload = None
+        if getattr(args, "target_kv_offload_fraction", 0.):
+            self.kv_offload = executor.enable_kv_offload(args.target_kv_offload_fraction)
         self.reset_metrics()
         self.includes_warmup = True
         self.acceptance_trace = AcceptanceTrace.from_environment(rank, args)
@@ -243,12 +252,31 @@ class TwoMicroBatchScheduler:
             return False
         if getattr(self, "online_calibrator", None) is not None:
             self.online_calibrator.reset_metrics()
+        if getattr(self, "kv_offload", None) is not None:
+            self.kv_offload.reset_metrics()
+        if hasattr(self.executor, "peak_resident_tokens"):
+            self.executor.peak_resident_tokens = sum(self.executor.allocation_lengths)
         self.stats = dict(
             cut_select_wall_ms=0.0,
-            objective_comparison_steps=0,
-            objective_changed_budget_steps=0,
-            period_budget_delta=0,
-            period_model_gain_sum=0.0,
+            feedback_boosted_rounds=0,
+            feedback_candidate_rounds=0,
+            feedback_extra_positions=0,
+            feedback_extra_commits=0,
+            feedback_donated_positions=0,
+            feedback_donor_lost_commits=0,
+            goodput_candidate_rounds=0,
+            goodput_admitted_rounds=0,
+            goodput_released_rounds=0,
+            goodput_abandoned_rounds=0,
+            goodput_extra_positions=0,
+            goodput_donated_positions=0,
+            goodput_extra_commits=0.0,
+            goodput_donor_lost_commits=0.0,
+            goodput_unspent_positions=0,
+            goodput_rescued_finished_ct=0,
+            goodput_rescued_flip_ct=0,
+            boundary_accept_rounds=0,
+            oracle_extra_commits=0,
             selected_verify_below_draft_steps=0,
             lane_stats={str(i): dict(verify_steps=0, request_rounds=0, commits=0,
                                     verify_ms=0.0, draft_rpc_ms=0.0, draft_calls=0)
@@ -310,6 +338,7 @@ class TwoMicroBatchScheduler:
         busy_seconds = sum(activity.values())
         return dict(
             self.stats,
+            cut_policy=self.cut_policy,
             lane_count=len(self.batches),
             cut_objective=("off" if getattr(self.args, "dcut", "off") != "auto"
                            else "tree_overlap" if getattr(self.args, "tree_budget", 0)
@@ -343,6 +372,12 @@ class TwoMicroBatchScheduler:
             keep_histogram=dict(self.stats["keep_histogram"]),
             kv_token_capacity=self.kv_token_capacity,
             kv_reserved_tokens=self.kv_reserved_tokens,
+            physical_kv_reserved_tokens=self.physical_kv_reservation(),
+            target_kv_offload=(self.kv_offload.metrics() if self.kv_offload is not None
+                               else dict(enabled=False)),
+            target_kv_resident_peak_tokens=(self.kv_offload.stats["peak_resident_tokens"]
+                                           if self.kv_offload is not None
+                                           else self.executor.peak_resident_tokens),
             peak_kv_reserved_tokens=self.peak_kv_reserved_tokens,
             active_requests=len(self.members),
             peak_active_requests=self.peak_active_requests,
@@ -430,7 +465,17 @@ class TwoMicroBatchScheduler:
         tokens = len(request["tokens"]) + request["limit"] + self.executor.window
         return ((tokens + 63) // 64) * 64
 
-    def can_admit_next(self):
+    def physical_kv_reservation(self, extra_slot=None, extra_request=None):
+        if not getattr(self.kv_offload, "layerwise", False):
+            return self.kv_reserved_tokens
+        reservations = dict(self.kv_reservations)
+        if extra_slot is not None:
+            reservations[extra_slot] = self.kv_reservation(extra_request)
+        if not reservations:
+            return 0
+        return self.kv_offload.reservation_tokens(reservations)
+
+    def can_admit_next(self, lane=None):
         if not self.waiting:
             return False
         reservation = self.kv_reservation(self.waiting[0])
@@ -441,6 +486,13 @@ class TwoMicroBatchScheduler:
                 f"request requires {reservation} KV tokens but target capacity "
                 f"is {self.kv_token_capacity} tokens"
             )
+        if getattr(self.kv_offload, "layerwise", False):
+            lanes = range(len(self.free)) if lane is None else [lane]
+            fits = any(self.free[i] and self.physical_kv_reservation(
+                self.free[i][0], self.waiting[0]) <= self.kv_token_capacity for i in lanes)
+            if not fits:
+                self.stats["kv_admission_blocked_checks"] += 1
+            return fits
         fits = self.kv_reserved_tokens + reservation <= self.kv_token_capacity
         if not fits:
             self.stats["kv_admission_blocked_checks"] += 1
@@ -470,7 +522,7 @@ class TwoMicroBatchScheduler:
             if batch is None or self.ready[lane] is not None:
                 continue
             # Fill this lane while its accumulated context still fits the budget.
-            if self.free[lane] and self.can_admit_next():
+            if self.free[lane] and self.can_admit_next(lane):
                 if self.prefill_fits(lane):
                     continue
                 self.stats["packet_budget_dispatches"] += 1
@@ -489,6 +541,10 @@ class TwoMicroBatchScheduler:
             self.pending_lane = lane
             self.stats["draft_lane_calls"][str(lane)] += 1
             self.pending_had_prefill = False
+            # The RPC producer event is already recorded. Target KV migration
+            # must not delay delivery of the drafter's independent feature packet.
+            if self.kv_offload is not None:
+                self.kv_offload.evict(batch["ids"])
             return True
         return False
 
@@ -507,6 +563,12 @@ class TwoMicroBatchScheduler:
                 or len(batch["output"][i]) >= request["limit"]
             ):
                 self.cancelled.discard(request["rid"])
+                if request.get("rescue_touched"):
+                    decoded = len(batch["output"][i]) - 1
+                    mean_ms = (time.perf_counter() - request["first_token_time_s"]) * 1000
+                    self.stats["goodput_rescued_finished_ct"] += 1
+                    self.stats["goodput_rescued_flip_ct"] += int(
+                        decoded > 0 and mean_ms / decoded <= request["tpot_slo_ms"])
                 self.executor.release([slot])
                 self.release_slots.append(slot)
                 self.kv_reserved_tokens -= self.kv_reservations.pop(slot, 0)
@@ -523,13 +585,18 @@ class TwoMicroBatchScheduler:
             return
         self.batches[lane] = select_batch(batch, keep)
 
-    def emit_tokens(self, lane):
+    def emit_tokens(self, lane, phase_ms=None):
         batch = self.batches[lane]
         for i, slot in enumerate(batch["ids"]):
             request = self.members[slot]
             if request["rid"] in self.cancelled:
                 continue
             output = batch["output"][i]
+            if self.cut_policy != "cut" and output and request.get("tpot_slo_ms") is not None:
+                if self.cut_policy in ("cut-greedy", "cut-feedback", "cut-goodput"):
+                    observe_emission(request, len(output), time.perf_counter(), phase_ms)
+                else:
+                    request.setdefault("first_token_time_s", time.perf_counter())
             if len(output) > request["limit"]:
                 raise RuntimeError("decoder exceeded max_new_tokens")
             count = request["verify_ct"]
@@ -576,6 +643,7 @@ class TwoMicroBatchScheduler:
             and lane != self.pending_lane
             and self.ready[lane] is None
             and self.prefill_fits(lane)
+            and self.can_admit_next(lane)
         ]
         if not choices:
             return False
@@ -587,7 +655,7 @@ class TwoMicroBatchScheduler:
         while self.free[lane] and self.waiting:
             if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > 8192:
                 break
-            if not self.can_admit_next():
+            if not self.can_admit_next(lane):
                 break
             request_bytes = self.prefill_request_bytes(self.waiting[0])
             if queued_bytes + request_bytes > self.pending_packet_bytes:
@@ -620,6 +688,9 @@ class TwoMicroBatchScheduler:
         self.batches[lane] = original
         if added is not None:
             self.batches[lane] = merge_batches(original, added)
+        if self.kv_offload is not None and self.batches[lane] is not None:
+            batch = self.batches[lane]
+            self.kv_offload.checkpoint(batch["ids"], batch["prefix"])
         return True
 
     def verify(self):
@@ -657,6 +728,13 @@ class TwoMicroBatchScheduler:
                 limits = [min(self.args.block_size, n) for n in remaining]
             decision = None
             context = sum(batch["prefix"]) / len(batch["ids"])
+            # Prefix residency does not depend on this round's CUT decision.
+            # Start copies before CPU planning to use its otherwise idle GPU
+            # interval, rather than overlapping every byte with target compute.
+            if self.kv_offload is not None and not getattr(self.kv_offload, "layerwise", False):
+                self.kv_offload.prepare(batch["ids"])
+                if self.pending_lane is not None and self.pending_lane != lane:
+                    self.kv_offload.prefetch(self.batches[self.pending_lane]["ids"])
             select_start = time.perf_counter()
             if self.cost is not None:
                 if self.rank == 0:
@@ -682,6 +760,15 @@ class TwoMicroBatchScheduler:
                         confidence = response["confidence"]
                         if self.online_calibrator is not None:
                             confidence = self.online_calibrator.predict(confidence)
+                        slo = None
+                        if self.cut_policy != "cut":
+                            now = time.perf_counter()
+                            slo = [request_state(self.members[slot], len(output), now,
+                                                 greedy=self.cut_policy in (
+                                                     "cut-greedy", "cut-feedback", "cut-goodput"),
+                                                 feedback=self.cut_policy == "cut-feedback",
+                                                 rescue=self.cut_policy == "cut-goodput")
+                                   for slot, output in zip(batch["ids"], batch["output"])]
                         decision = self.cost.select(
                             confidence,
                             limits,
@@ -689,18 +776,23 @@ class TwoMicroBatchScheduler:
                             peer,
                             self.args.auto_overlap_margin,
                             objective="serial" if self.serial else "tbo_period",
+                            slo=slo,
+                            slo_max_tokens=self.slo_max_tokens,
+                            slo_reserve_ratio=self.slo_reserve_ratio,
+                            slo_rescue_max=self.slo_rescue_max,
+                            slo_rescue_extra=self.slo_rescue_extra,
+                            cut_policy=self.cut_policy,
                         )
                 decision = shared(decision, self.rank)
                 keep = decision["keep"]
+                if "goodput" in decision:
+                    for slot, plan in zip(batch["ids"], decision["goodput"]["plans"]):
+                        self.members[slot]["rescue"] = plan
+                        if plan is not None and plan.extra > 0:
+                            self.members[slot]["rescue_touched"] = True
                 self.stats["cut_select_wall_ms"] += (time.perf_counter() - select_start) * 1000
                 self.stats["predicted_commits"] += decision["expected_mat"] * len(batch["ids"])
                 self.stats["predicted_verify_ms"] += decision["estimated_verify_ms"]
-                if "hard_budget" in decision:
-                    self.stats["objective_comparison_steps"] += 1
-                    self.stats["objective_changed_budget_steps"] += int(
-                        decision["hard_budget"] != decision["period_budget"])
-                    self.stats["period_budget_delta"] += decision["period_budget"] - decision["hard_budget"]
-                    self.stats["period_model_gain_sum"] += decision["period_model_gain"]
                 self.stats["selected_verify_below_draft_steps"] += int(
                     decision["estimated_verify_ms"] < decision["estimated_draft_ms"])
                 reasons = self.stats["cut_reason_histogram"]
@@ -722,7 +814,47 @@ class TwoMicroBatchScheduler:
             else:
                 result = self.executor.verify(batch, keep, candidates)
             if self.online_calibrator is not None:
-                self.online_calibrator.observe(result["per_request_commits"], result["per_request_keep"])
+                self.online_calibrator.observe(
+                    result["per_request_commits"], result["per_request_keep"],
+                    result["per_request_boundary_accept"],
+                )
+            if tree_metadata is None:
+                commits, actual_keep = result["per_request_commits"], result["per_request_keep"]
+                boundary = result["per_request_boundary_accept"]
+                extendable = sum(b for b, a, r in zip(boundary, commits, remaining) if a < r)
+                self.stats["boundary_accept_rounds"] += extendable
+                self.stats["oracle_extra_commits"] += min(
+                    sum(k - a for k, a in zip(actual_keep, commits)), extendable)
+                if decision is not None and "feedback" in decision:
+                    feedback = decision["feedback"]
+                    self.stats["feedback_candidate_rounds"] += feedback["candidates"]
+                    for slot, a, k, base, predicted, chosen, edge in zip(
+                        batch["ids"], commits, actual_keep, feedback["base_keep"],
+                        feedback["expected_extra"], feedback["selected"], boundary,
+                    ):
+                        extra, lost = observe_feedback(
+                            self.members[slot], a, k, base, predicted, chosen, edge)
+                        self.stats["feedback_boosted_rounds"] += int(k > base)
+                        self.stats["feedback_extra_positions"] += max(0, k - base)
+                        self.stats["feedback_donated_positions"] += max(0, base - k)
+                        self.stats["feedback_extra_commits"] += extra
+                        self.stats["feedback_donor_lost_commits"] += lost
+                if decision is not None and "goodput" in decision:
+                    goodput = decision["goodput"]
+                    self.stats["goodput_candidate_rounds"] += goodput["candidates"]
+                    self.stats["goodput_admitted_rounds"] += goodput["admitted"]
+                    self.stats["goodput_released_rounds"] += goodput["released"]
+                    self.stats["goodput_abandoned_rounds"] += goodput["abandoned"]
+                    self.stats["goodput_unspent_positions"] += goodput["unspent"]
+                    self.stats["goodput_donor_lost_commits"] += goodput["donor_loss"]
+                    for slot, a, k, base, predicted, chosen in zip(
+                        batch["ids"], commits, actual_keep, goodput["base_keep"],
+                        goodput["expected_extra"], goodput["selected"],
+                    ):
+                        self.stats["goodput_extra_commits"] += observe_goodput(
+                            self.members[slot], a, k, base, predicted, chosen)
+                        self.stats["goodput_extra_positions"] += max(0, k - base)
+                        self.stats["goodput_donated_positions"] += max(0, base - k)
             if decision is not None:
                 self.stats["verify_prediction_abs_error_ms"] += abs(
                     decision["estimated_verify_ms"] - result["verify_wall_ms"])
@@ -786,9 +918,15 @@ class TwoMicroBatchScheduler:
             )
             if decision is not None and self.pending_lane is not None:
                 self.pending_choices.append(decision)
-            self.emit_tokens(lane)
+            phase_ms = (decision["estimated_period_ms"]
+                        if self.cut_policy in ("cut-greedy", "cut-feedback", "cut-goodput")
+                        and decision is not None else None)
+            self.emit_tokens(lane, phase_ms)
             self.ready[lane] = None
             self.release_finished(lane)
+            if self.kv_offload is not None and self.batches[lane] is not None:
+                batch = self.batches[lane]
+                self.kv_offload.checkpoint(batch["ids"], batch["prefix"])
             self.turn = (lane + 1) % len(self.batches)
             return True
         return False
@@ -895,6 +1033,10 @@ def engine_main(rank, args, commands, events):
                     wait((scheduler.future,), timeout=0.001)
                 else:
                     time.sleep(0.001)
+        if getattr(scheduler, "kv_offload", None) is not None:
+            scheduler.kv_offload.drain()
+            if getattr(scheduler.kv_offload, "layerwise", False):
+                scheduler.kv_offload.close()
         if rank == 0:
             if scheduler.future is not None:
                 scheduler.future.result()

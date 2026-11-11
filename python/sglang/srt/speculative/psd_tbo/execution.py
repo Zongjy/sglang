@@ -40,11 +40,17 @@ def _greedy_commit(Candidates, Predictions, ExpectedBonus, Metadata, Record,
     bonus = tl.load(Predictions + offset + first)
     anchor = tl.load(Candidates + row * STRIDE)
     valid = anchor == tl.load(ExpectedBonus + row * BONUS_STRIDE)
-    record = Record + row * (WINDOW + 2)
+    record = Record + row * (WINDOW + 3)
     tl.store(record, committed)
     tl.store(record + 1, valid.to(tl.int64))
     generated = tl.where(pos == first, bonus, candidate)
     tl.store(record + 2 + pos, tl.where(pos < committed, generated, 0), pos < WINDOW)
+    # The last target prediction also grades the first omitted draft token.
+    # This gives the exact +1-prefix gain without another target forward.
+    next_candidate = tl.load(Candidates + row * STRIDE + count * COLUMN_STRIDE,
+                             count < WINDOW, other=0)
+    tl.store(record + WINDOW + 2,
+             (committed == count) & (count < WINDOW) & (bonus == next_candidate))
     tl.store(Bonus + row, bonus)
 
 
@@ -55,7 +61,7 @@ def _pack_accepted(Source, Metadata, Record, CommitEnds, Output,
                    CANDIDATE_SOURCE: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     flat = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    committed = tl.load(Record + row * (WINDOW + 2))
+    committed = tl.load(Record + row * (WINDOW + 3))
     end = tl.load(CommitEnds + row)
     destination = (end - committed) * WIDTH + flat
     query, feature = flat // WIDTH, flat % WIDTH
@@ -75,7 +81,7 @@ class VerifyWorkspace:
         self.host_metadata = torch.empty((max_batch, 2), dtype=torch.int32,
                                          pin_memory=True)
         self.metadata = torch.empty((max_batch, 2), dtype=torch.int32, device=device)
-        self.record = torch.empty((max_batch, window + 2), dtype=torch.int64,
+        self.record = torch.empty((max_batch, window + 3), dtype=torch.int64,
                                   device=device)
         self.host_record = torch.empty_like(self.record, device="cpu", pin_memory=True)
         self.ready = torch.cuda.Event()
@@ -138,7 +144,7 @@ class VerifyWorkspace:
         total = sum(commits)
         return commits, outputs, bonus, features[:total], (
             inputs[:total] if inputs is not None else None
-        )
+        ), [int(row[self.window + 2]) for row in rows]
 
 
 @triton.jit

@@ -48,6 +48,19 @@ def parse_args():
     parser.add_argument("--tree-calibration-b", type=float, default=0.0)
     parser.add_argument("--max-running-requests", type=int, required=True)
     parser.add_argument("--dcut", choices=["off", "auto"])
+    parser.add_argument("--cut-policy",
+                        choices=["cut", "cut-adaserve", "cut-greedy", "cut-feedback",
+                                 "cut-goodput"],
+                        default="cut")
+    parser.add_argument("--slo-max-tokens", type=int, default=0,
+                        help="root-inclusive SLO-phase cap; 0 uses the policy default "
+                             "(AdaServe: 1 + floor(1.2 B/n) positions)")
+    parser.add_argument("--slo-reserve-ratio", type=float, default=0.02,
+                        help="fraction of each step's verify positions held for goodput rescues")
+    parser.add_argument("--slo-rescue-max", type=int, default=8,
+                        help="maximum concurrent goodput rescue plans")
+    parser.add_argument("--slo-rescue-extra", type=int, default=2,
+                        help="maximum extra positions a rescue plan holds per visit")
     parser.add_argument("--online-calibration", action="store_true",
                         help="online calibration of chain CUT acceptance probabilities")
     parser.add_argument("--cost-profile", help="reuse a matching remote CUT cost profile")
@@ -56,6 +69,11 @@ def parse_args():
     parser.add_argument("--context-capacity", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--mem-fraction-static", type=float, default=0.7)
+    parser.add_argument("--target-kv-offload-fraction", type=float, default=0.,
+                        help="CPU-back the oldest fraction of committed target KV in chain TBO; "
+                             "0 disables the prototype; weights and draft KV remain resident")
+    parser.add_argument("--target-kv-offload-mode", choices=["batch", "layer"], default="batch",
+                        help="layer: share cold slots between A/B with native per-layer copies in the full-model CUDA graph")
     parser.add_argument("--disable-draft-cuda-graph", action="store_true")
     parser.add_argument("--disable-target-cuda-graph", action="store_true")
     parser.add_argument(
@@ -100,6 +118,18 @@ def parse_args():
     parser.add_argument("--quality-output")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
+    import math
+
+    if not math.isfinite(args.target_kv_offload_fraction) or not 0 <= args.target_kv_offload_fraction <= 1:
+        parser.error("target KV offload fraction must be finite and in [0, 1]")
+    if args.target_kv_offload_fraction and (
+        args.role != "target" or args.execution_mode != "psd_tbo"
+        or args.tree_budget or args.draft_algorithm not in ("dflash", "dspark")
+        or os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") == "1"
+    ):
+        parser.error("target KV offload requires target-role optimized chain psd_tbo")
+    if args.target_kv_offload_mode == "layer" and args.target_kv_offload_fraction <= 0:
+        parser.error("layer KV offload requires a positive --target-kv-offload-fraction")
     args.draft_model = (
         args.draft_model
         or {
@@ -159,6 +189,19 @@ def parse_args():
     elif args.tree_budget < 0:
         parser.error("tree budget must be nonnegative")
     args.dcut = args.dcut or ("auto" if args.execution_mode == "sbo_suffix" else "off")
+    if args.cut_policy == "cut-feedback":
+        args.online_calibration = True
+    if args.slo_max_tokens < 0:
+        parser.error("SLO max-tokens must be nonnegative")
+    if not 0. <= args.slo_reserve_ratio <= 1.:
+        parser.error("SLO reserve ratio must be in [0, 1]")
+    if args.slo_rescue_max < 1 or args.slo_rescue_extra < 1:
+        parser.error("SLO rescue plans and extra positions must be positive")
+    if args.cut_policy != "cut" and (
+        args.execution_mode not in ("psd_serial", "psd_tbo")
+        or args.dcut != "auto" or args.tree_budget
+    ):
+        parser.error("SLO policy requires chain psd_serial/psd_tbo with --dcut auto")
     if args.tbo_cut_objective == "period" and (
         args.execution_mode != "psd_tbo" or args.dcut != "auto" or args.tree_budget
     ):
