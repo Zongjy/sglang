@@ -10,7 +10,6 @@ import json
 import math
 from collections import Counter
 from contextlib import contextmanager
-from pathlib import Path
 
 import launch
 import run_benchmark as benchmark
@@ -49,17 +48,16 @@ def category(row):
     return {1.2: "humaneval", -50.0: "alpaca", -150.0: "cnn"}[row["slo_ratio"]]
 
 
-def prepare_trace(rows, destination, *, rate, source_rate, baseline_ms, slo_scale,
-                  warmup_rows, dry_run=False):
+def prepare_trace(rows, destination, *, rate, source_rate, slo_ms,
+                  warmup_rows, dry_run=False, tbt_slo_ms=None):
     """Freeze a common workload for every method; warmup has no SLO/timestamps."""
     result = []
     start = rows[0]["emission_time_ms"]
     for index, row in enumerate(rows):
         name = category(row)
-        threshold = (1.2 * baseline_ms * slo_scale if name == "humaneval" and baseline_ms is not None
-                     else None if name == "humaneval" else -row["slo_ratio"])
         result.append(dict(category="conversation", turns=[row["prompt"]],
-            source_dataset=name, source_index=index, tpot_slo_ms=threshold,
+            source_dataset=name, source_index=index,
+            **({"tpot_slo_ms": slo_ms[name]} if tbt_slo_ms is None else {"tbt_slo_ms": tbt_slo_ms}),
             arrival_offset_s=(row["emission_time_ms"] - start) / 1000 * source_rate / rate))
     result.extend(warmup_rows)
     if not dry_run:
@@ -84,15 +82,13 @@ def warmup_prompts(args, measured_rows):
             for prompt in prompts[-args.warmup_requests:]]
 
 
-def baseline_reference(args, root, settings):
-    """One shared AR C=1 reference, never a different threshold per method."""
+def baseline_reference(args, root, settings, dataset_name):
+    """AR C=1 mean TPOT, reused across methods and request rates."""
     fingerprint = dict(target_model=args.target_model, target_tp=launch.target_tp(settings), target_gpus=args.gpus,
                        max_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
                        temperature=args.temperature, top_p=args.top_p,
                        requests=args.baseline_requests)
-    path = root / "baseline_reference.json"
-    if args.baseline_tpot_ms is not None:
-        return args.baseline_tpot_ms, dict(source="explicit --baseline-tpot-ms", **fingerprint)
+    path = root / f"baseline_reference_{dataset_name}.json"
     if path.exists():
         saved = json.loads(path.read_text())
         if saved["fingerprint"] != fingerprint:
@@ -101,20 +97,20 @@ def baseline_reference(args, root, settings):
     calibration_root = root / "calibration"
     reference = sweep.methods(("ar",), benchmark.method_options(args))[0]
     count = args.baseline_requests
-    dataset = sweep.prepare("humaneval", args.dataset_dir / sweep.DATASETS["humaneval"],
-        calibration_root / "datasets" / "humaneval.jsonl", count + args.warmup_requests,
+    dataset = sweep.prepare(dataset_name, args.dataset_dir / sweep.DATASETS[dataset_name],
+        calibration_root / "datasets" / f"{dataset_name}.jsonl", count + args.warmup_requests,
         warmup_count=args.warmup_requests, dry_run=args.dry_run)
-    run = benchmark.Run(root=calibration_root, launcher=settings, datasets={"humaneval": dataset})
+    run = benchmark.Run(root=calibration_root, launcher=settings, datasets={dataset_name: dataset})
     with load_shape(1000, count):
-        points = [("humaneval", reference, 1)]
+        points = [(dataset_name, reference, 1)]
         if args.dry_run:
-            print("Low-load reference: one active AR request, shared by all methods.", flush=True)
+            print(f"Low-load reference ({dataset_name}): one active AR request, shared by all methods.", flush=True)
             benchmark.print_plan(run, points)
             return None, dict(source="planned AR C=1 calibration", **fingerprint)
         failures = benchmark.run_points(run, points, resume=args.resume)
         if failures:
             raise RuntimeError("Low-load AR reference failed: " + "; ".join(failures))
-        directory = sweep.point_dir(calibration_root, "humaneval", reference, 1)
+        directory = sweep.point_dir(calibration_root, dataset_name, reference, 1)
         summary = json.loads(sweep.summary_path(directory, reference).read_text())[0]
     if summary["completed"] != count or not summary["mean_tpot_s"]:
         raise RuntimeError("Incomplete low-load reference")
@@ -139,7 +135,15 @@ def run(args, methods):
     if not args.dry_run:
         for method in methods:
             launch.validate(method.engine, settings)
-    reference_ms, reference_info = baseline_reference(args, root, settings)
+    if args.tbt_slo_ms is None:
+        reference_info, slo_ms = {}, {}
+        for name in ("humaneval", "alpaca", "cnn"):
+            value, reference_info[name] = baseline_reference(args, root, settings, name)
+            slo_ms[name] = 1.2 * value * args.slo_scale if value is not None else None
+        print("Per-dataset mean-TPOT SLOs (ms): " + json.dumps(slo_ms), flush=True)
+    else:
+        reference_info = None
+        slo_ms = dict.fromkeys(("humaneval", "alpaca", "cnn"), args.tbt_slo_ms)
     warmup = warmup_prompts(args, rows)
     failures = []
     trace_hash = hashlib.sha256(args.adaserve_trace.read_bytes()).hexdigest()
@@ -147,8 +151,7 @@ def run(args, methods):
         with load_shape(rate, len(rows)):
             dataset = root / "datasets" / f"adaserve_rps{rate:g}.jsonl"
             workload = prepare_trace(rows, dataset, rate=rate, source_rate=args.adaserve_trace_rps,
-                baseline_ms=reference_ms, slo_scale=args.slo_scale, warmup_rows=warmup,
-                dry_run=args.dry_run)
+                warmup_rows=warmup, dry_run=args.dry_run, tbt_slo_ms=args.tbt_slo_ms, slo_ms=slo_ms)
             run = benchmark.Run(root=root, launcher=settings, datasets={"adaserve": dataset})
             points = list(sweep.points(methods, ("adaserve",), args.concurrency))
             manifest = dict(paper="https://www.cs.cmu.edu/~zhihaoj2/papers/AdaServe_EuroSys26.pdf",
@@ -158,14 +161,21 @@ def run(args, methods):
                 output_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
                 sampling=dict(temperature=args.temperature, top_p=args.top_p, ignore_eos=True),
                 baseline_reference=reference_info,
-                slo_ms=dict(humaneval=reference_ms * 1.2 * args.slo_scale if reference_ms else None,
-                            alpaca=50, cnn=150),
-                code_slo_rule=f"1.2 * low-load AR TPOT * {args.slo_scale:g}",
+                slo_ms=slo_ms,
+                slo_metric="request_mean_tpot",
+                slo_rule=f"each dataset: 1.2 * its own low-load AR TPOT * {args.slo_scale:g}",
                 target_model=args.target_model, draft_model=args.dflash_model,
                 metrics="client average decode TPOT excludes TTFT; Goodput counts all output of passed requests",
                 adaptation="Current model/hardware; artifact intervals rescaled from one shared trace. "
                            "Client FIFO cap retained; baseline engines do not consume SLO labels. "
                            "Raw prompts use the existing chat template and prompt truncation.")
+            if args.tbt_slo_ms is not None:
+                manifest.update(
+                    slo_metric="request_p99_tbt",
+                    slo_ms=dict.fromkeys(("humaneval", "alpaca", "cnn"), args.tbt_slo_ms),
+                    slo_rule="per-request nearest-rank P99 TBT <= --tbt-slo-ms",
+                    metrics="Client-visible raw token TBT excludes TTFT; simultaneous tokens have zero spacing. "
+                            "Per-request nearest-rank P99 determines attainment; Goodput counts all output of passed requests.")
             if args.dry_run:
                 print(json.dumps(manifest, indent=2), flush=True)
                 benchmark.print_plan(run, points)
@@ -180,7 +190,8 @@ def run(args, methods):
                 path.write_text(text)
             failures.extend(benchmark.run_points(run, points, resume=args.resume))
     if args.dry_run:
-        print("Dry run only. Unmeasured HumanEval SLO is shown as null until AR calibration.", flush=True)
+        print("Dry run only." + (" Unmeasured per-dataset SLOs are shown as null until AR calibration."
+                                  if args.tbt_slo_ms is None else " P99 TBT evaluation skips C=1 TPOT calibration."), flush=True)
         return 0
     collected = benchmark.collect(root, {"adaserve"})
     if collected:

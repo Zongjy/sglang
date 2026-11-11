@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot the throughput/GPU frontier, plus throughput, TPOT p99 and TTFT p50 vs concurrency.
+"""Plot the throughput/GPU frontier and metrics versus concurrency or request rate.
 
 TPS = 1 / mean_tpot_s (decode speed, excluding TTFT and client queueing).
 Throughput/GPU counts every participating GPU, including a remote PSD drafter.
@@ -10,6 +10,9 @@ Cut variants share their drafter color and use dashed/dotted lines with hollow m
 --include draws only the listed methods, --exclude drops the listed ones; both accept
 repeats and comma-separated lists, and both filter throughput_points.csv.
 For this online benchmark, B is max_concurrency, not a measured fixed batch size.
+--goodput also draws SLO-compliant output token/s from goodput_tok_s.
+--x-axis auto uses request rate for trace workloads or a rate sweep at fixed
+concurrency; ordinary throughput sweeps retain their concurrency axis.
 """
 
 import argparse
@@ -37,15 +40,11 @@ STYLES = {
         color="tab:orange", linestyle="--", marker="s", markerfacecolor="none"
     ),
     "dflash": dict(color="tab:green", linestyle="-", marker="^"),
-    "dflash+serial": dict(color="tab:green", linestyle="-", marker="^"),
-    "dflash+serial+cut": dict(
-        color="tab:green", linestyle="--", marker="^", markerfacecolor="none"
-    ),
-    "dflash-cut": dict(
+    "dflash+cut": dict(
         color="tab:green", linestyle="--", marker="^", markerfacecolor="none"
     ),
     "dspark": dict(color="tab:brown", linestyle="-", marker="h"),
-    "dspark-cut": dict(
+    "dspark+cut": dict(
         color="tab:brown", linestyle="--", marker="h", markerfacecolor="none"
     ),
     "dflash+tbo+cut": dict(
@@ -55,12 +54,25 @@ STYLES = {
         color="tab:brown", linestyle=":", marker="v", markerfacecolor="none"
     ),
 }
-DISPLAY_NAMES = {label: label.replace("+", " + ") for label in STYLES}
-DISPLAY_NAMES.update({label: label for label in ("dflash+tbo+cut", "dspark+tbo+cut")})
 DATASET_NAMES = {
     "sharegpt": "ShareGPT", "math500": "MATH-500",
     "humaneval": "HumanEval", "alpaca": "Alpaca", "cnn": "CNN/DailyMail",
+    "adaserve": "AdaServe mixed workload",
 }
+
+
+def display_name(label):
+    return label.replace("+", " + ")
+
+
+CUT_POLICIES = ("cut", "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput")
+
+
+def cut_variant(label):
+    variants = {policy: policy for policy in CUT_POLICIES}
+    variants.update({policy + "-online": policy for policy in CUT_POLICIES
+                     if policy != "cut-feedback"})
+    return next((variants[part] for part in label.split("+") if part in variants), None)
 
 
 def parse_labels(items):
@@ -73,6 +85,16 @@ def parse_labels(items):
 def style_for(label):
     if label in STYLES:
         return STYLES[label]
+    if label.endswith("-online"):
+        return dict(style_for(label.removesuffix("-online")), marker="P")
+    policy = cut_variant(label)
+    if policy in ("cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput"):
+        base = label.replace(policy, "cut")
+        color, marker = {"cut-adaserve": ("tab:orange", "X"),
+                         "cut-greedy": ("tab:purple", "D"),
+                         "cut-feedback": ("tab:brown", "*"),
+                         "cut-goodput": ("tab:cyan", "v")}[policy]
+        return dict(style_for(base), color=color, marker=marker, markerfacecolor="none")
     parts = label.split("+")
     budget = next(
         (int(p[4:]) for p in parts if p.startswith("tree") and p[4:].isdigit()),
@@ -111,6 +133,13 @@ def positive_int(value):
     return int(number)
 
 
+def nonnegative_number(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"expected a nonnegative finite number, got {value!r}")
+    return number
+
+
 def gpu_count(args, dataset, label, row):
     """Prefer explicit counts, then the saved launch/config, then CLI defaults."""
     if label in args.gpu_counts:
@@ -133,25 +162,24 @@ def gpu_count(args, dataset, label, row):
                 config["draft_gpus"].split(",")
             )
         command = shlex.split(commands[0].read_text())
-        if remote_draft:
-            participants = {}
-            for word in command:
-                if not word.startswith("{"):
-                    continue
-                try:
-                    saved = json.loads(word)
-                    argv = saved["command"]
-                    role = argv[argv.index("--role") + 1]
-                    if role == "target":
-                        participants[role] = int(argv[argv.index("--target-tp") + 1])
-                    elif role == "draft":
-                        participants[role] = len(
-                            saved["env"]["CUDA_VISIBLE_DEVICES"].split(",")
-                        )
-                except (ValueError, KeyError, TypeError):
-                    continue
-            if "target" in participants and "draft" in participants:
-                return positive_int(participants["target"] + participants["draft"])
+        participants = {}
+        for word in command:
+            if not word.startswith("{"):
+                continue
+            try:
+                saved = json.loads(word)
+                argv = saved["command"]
+                role = argv[argv.index("--role") + 1]
+                if role == "target":
+                    participants[role] = int(argv[argv.index("--target-tp") + 1])
+                elif role == "draft":
+                    participants[role] = len(
+                        saved["env"]["CUDA_VISIBLE_DEVICES"].split(",")
+                    )
+            except (ValueError, KeyError, TypeError):
+                continue
+        if "target" in participants and "draft" in participants:
+            return positive_int(participants["target"] + participants["draft"])
         for flag in ("--tensor-parallel-size", "--tp-size"):
             if flag in command:
                 return positive_int(command[command.index(flag) + 1])
@@ -183,6 +211,9 @@ def load_groups(args):
                 ):
                     continue
                 label, dataset = row["label"], row.get("dataset") or ""
+                if (args.cut_policy != "all"
+                        and cut_variant(label) not in (None, args.cut_policy)):
+                    continue
                 if args.include:
                     if label not in args.include:
                         continue
@@ -201,15 +232,25 @@ def load_groups(args):
                 )
                 parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
                 parsed["tps_tok_s_per_request"] = 1 / parsed["mean_tpot_s"]
-                parsed["num_gpus"] = gpu_count(args, dataset, row["label"], parsed)
+                parsed["num_gpus"] = gpu_count(args, dataset, label, parsed)
                 parsed["throughput_tok_s"] = positive_number(
                     row["output_throughput_tok_s"]
                 )
                 parsed["throughput_tok_s_per_gpu"] = (
                     parsed["throughput_tok_s"] / parsed["num_gpus"]
                 )
+                parsed["request_rate_rps"] = (
+                    positive_number(row["request_rate_rps"])
+                    if row.get("request_rate_rps") not in (None, "") else None
+                )
+                parsed["goodput_tok_s"] = (
+                    nonnegative_number(row["goodput_tok_s"])
+                    if row.get("goodput_tok_s") not in (None, "") else None
+                )
                 for key in ("tpot_p99_s", "ttft_p50_s"):
                     parsed[key] = positive_number(row[key]) if row.get(key) else None
+                for key in ("tbt_p90_s", "tbt_p99_s"):
+                    parsed[key] = nonnegative_number(row[key]) if row.get(key) not in (None, "") else None
                 parsed["dataset"] = dataset
                 datasets[dataset][label].append(parsed)
             except (KeyError, ValueError) as exc:
@@ -231,9 +272,7 @@ def dataset_title(dataset, csv_path):
     )
 
 
-def add_shared_legend(fig, axes, args):
-    if not args.legend_outside:
-        return
+def add_shared_legend(fig, axes):
     entries = {}
     for ax in axes:
         handles, names = ax.get_legend_handles_labels()
@@ -252,7 +291,6 @@ def add_shared_legend(fig, axes, args):
 def save_figure(fig, output_dir, name):
     path = output_dir / f"{name}.pdf"
     fig.savefig(path, bbox_inches="tight")
-    fig.savefig(output_dir / f"{name}.png", dpi=180, bbox_inches="tight")
     print(f"saved {path}")
     plt.close(fig)
 
@@ -264,6 +302,61 @@ def style_concurrency_axis(ax, groups):
     ax.set_xticks(ticks, [str(x) for x in ticks])
     ax.minorticks_off()
     ax.set_xlabel("Concurrency")
+
+
+def load_axis(args, groups):
+    """Choose one load coordinate per dataset, after method filtering."""
+    axis = args.x_axis
+    rows = [row for values in groups.values() for row in values]
+    if axis == "auto":
+        rates_by_concurrency = defaultdict(set)
+        for row in rows:
+            rates_by_concurrency[row["max_concurrency"]].add(row["request_rate_rps"])
+        axis = (
+            "request-rate"
+            if any(row.get("arrival_process") == "trace" for row in rows)
+            or any(len(rates) > 1 for rates in rates_by_concurrency.values())
+            else "concurrency"
+        )
+    if axis == "request-rate":
+        if any(row["request_rate_rps"] is None for row in rows):
+            raise SystemExit("request-rate axis requires request_rate_rps for every selected row")
+        return "request_rate_rps"
+    return "max_concurrency"
+
+
+def load_curves(args, groups, label):
+    """Keep separate concurrency caps when drawing a request-rate sweep."""
+    rows = groups.get(label, [])
+    if not rows:
+        return []
+    column = load_axis(args, groups)
+    name = display_name(label)
+    if column == "request_rate_rps":
+        secondary, prefix = "max_concurrency", "C"
+        split = len({row[secondary] for row in rows}) > 1
+    else:
+        secondary, prefix = "request_rate_rps", "RPS"
+        rates = defaultdict(set)
+        for row in rows:
+            rates[row[column]].add(row[secondary])
+        split = any(len(values) > 1 for values in rates.values())
+    curves = defaultdict(list)
+    for row in rows:
+        curves[row[secondary] if split else None].append(row)
+    return [(f"{name} ({prefix}={value:g})" if split else name,
+             sorted(values, key=lambda row: row[column]))
+            for value, values in sorted(curves.items())]
+
+
+def style_load_axis(ax, args, groups):
+    column = load_axis(args, groups)
+    if column == "max_concurrency":
+        style_concurrency_axis(ax, groups)
+    else:
+        ticks = sorted({row[column] for rows in groups.values() for row in rows})
+        ax.set_xticks(ticks, [f"{value:g}" for value in ticks])
+        ax.set_xlabel("Request rate (requests/s)")
 
 
 def plot_throughput_per_gpu(args, datasets, labels):
@@ -287,7 +380,7 @@ def plot_throughput_per_gpu(args, datasets, labels):
             ax.plot(
                 [r["tps_tok_s_per_request"] for r in rows],
                 [r["throughput_tok_s_per_gpu"] for r in rows],
-                label=DISPLAY_NAMES.get(label, label),
+                label=display_name(label),
                 **style,
             )
             if args.annotate_batches:
@@ -308,16 +401,6 @@ def plot_throughput_per_gpu(args, datasets, labels):
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.2)
         ax.spines[["top", "right"]].set_visible(False)
-        if not args.legend_outside:
-            ax.legend(
-                loc="upper right",
-                frameon=True,
-                facecolor="white",
-                edgecolor="0.5",
-                framealpha=1,
-                fontsize=9,
-                handlelength=2.8,
-            )
     footer_inches = 0.65
     fig.set_size_inches(7.5 * len(datasets), 4.8 + footer_inches)
     height = fig.get_figheight()
@@ -344,7 +427,7 @@ def plot_throughput_per_gpu(args, datasets, labels):
         ha="center",
         fontsize=8,
     )
-    add_shared_legend(fig, axes[0], args)
+    add_shared_legend(fig, axes[0])
     save_figure(fig, args.output_dir, "throughput_per_gpu")
     fields = [
         "dataset",
@@ -352,11 +435,13 @@ def plot_throughput_per_gpu(args, datasets, labels):
         "batch_size",
         "batch_size_source",
         "max_concurrency",
+        "request_rate_rps",
         "num_gpus",
         "mean_tpot_s",
         "tps_tok_s_per_request",
         "throughput_tok_s",
         "throughput_tok_s_per_gpu",
+        "goodput_tok_s",
     ]
     with (args.output_dir / "throughput_points.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
@@ -366,39 +451,53 @@ def plot_throughput_per_gpu(args, datasets, labels):
                 writer.writerows(rows)
 
 
-def plot_throughput(args, datasets, labels):
-    """Total output throughput per load point, without GPU normalization."""
+def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
+                     zero_origin=True):
+    """Draw one saved metric using the common load axis, styles and filters."""
     fig, axes = plt.subplots(
         1, len(datasets), figsize=(7 * len(datasets), 5), squeeze=False
     )
     for ax, (dataset, groups) in zip(axes[0], datasets.items()):
+        x_column = load_axis(args, groups)
         for label in labels:
-            rows = sorted(groups.get(label, []), key=lambda r: r["max_concurrency"])
-            if rows:
+            for curve_name, curve in load_curves(args, groups, label):
+                rows = [row for row in curve if row.get(column) is not None]
+                if not rows:
+                    continue
                 ax.plot(
-                    [r["max_concurrency"] for r in rows],
-                    [r["throughput_tok_s"] for r in rows],
-                    label=DISPLAY_NAMES.get(label, label),
+                    [r[x_column] for r in rows],
+                    [r[column] * scale for r in rows],
+                    label=curve_name,
                     **curve_style(label),
                 )
-        style_concurrency_axis(ax, groups)
-        ax.set_ylabel("Throughput (token/s)")
+        style_load_axis(ax, args, groups)
+        ax.set_ylabel(ylabel)
         ax.set_title(dataset_title(dataset, args.csv_path))
-        ax.set_ylim(bottom=0)
+        if zero_origin:
+            ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
-        if ax.lines and not args.legend_outside:
-            ax.legend(
-                loc="upper left",
-                frameon=True,
-                facecolor="white",
-                edgecolor="0.5",
-                framealpha=1,
-                fontsize=8,
-                handlelength=2.8,
-            )
     fig.tight_layout()
-    add_shared_legend(fig, axes[0], args)
-    save_figure(fig, args.output_dir, "throughput")
+    add_shared_legend(fig, axes[0])
+    save_figure(fig, args.output_dir, name)
+
+
+def plot_throughput(args, datasets, labels):
+    """Total output throughput per load point, without GPU normalization."""
+    plot_load_metric(args, datasets, labels, "throughput_tok_s",
+                     "Throughput (token/s)", "throughput")
+
+
+def plot_goodput(args, datasets, labels):
+    """Use measured goodput; missing SLO metrics are not zero-goodput points."""
+    measured = {}
+    for dataset, groups in datasets.items():
+        selected = {label: [row for row in rows if row["goodput_tok_s"] is not None]
+                    for label, rows in groups.items()}
+        selected = {label: rows for label, rows in selected.items() if rows}
+        if selected:
+            measured[dataset] = selected
+    plot_load_metric(args, measured, labels, "goodput_tok_s",
+                     "Goodput (token/s)", "goodput")
 
 
 def plot_latency(args, datasets, labels):
@@ -406,39 +505,16 @@ def plot_latency(args, datasets, labels):
         ("tpot_p99_s", "TPOT p99 (ms)", "tpot"),
         ("ttft_p50_s", "TTFT p50 (ms)", "ttft"),
     ):
-        fig, axes = plt.subplots(
-            1, len(datasets), figsize=(7 * len(datasets), 5), squeeze=False
-        )
-        for ax, (dataset, groups) in zip(axes[0], datasets.items()):
-            for label in labels:
-                rows = sorted(
-                    (r for r in groups.get(label, []) if r[column] is not None),
-                    key=lambda r: r["max_concurrency"],
-                )
-                if rows:
-                    ax.plot(
-                        [r["max_concurrency"] for r in rows],
-                        [r[column] * 1000 for r in rows],
-                        label=DISPLAY_NAMES.get(label, label),
-                        **curve_style(label),
-                    )
-            style_concurrency_axis(ax, groups)
-            ax.set_ylabel(ylabel)
-            ax.set_title(dataset_title(dataset, args.csv_path))
-            ax.grid(True, alpha=0.3)
-            if ax.lines and not args.legend_outside:
-                ax.legend(
-                    loc="upper right",
-                    frameon=True,
-                    facecolor="white",
-                    edgecolor="0.5",
-                    framealpha=1,
-                    fontsize=8,
-                    handlelength=2.8,
-                )
-        fig.tight_layout()
-        add_shared_legend(fig, axes[0], args)
-        save_figure(fig, args.output_dir, name)
+        plot_load_metric(args, datasets, labels, column, ylabel, name,
+                         scale=1000, zero_origin=False)
+    for column, ylabel, name in (
+        ("tbt_p90_s", "Pooled token TBT p90 (ms)", "tbt_p90"),
+        ("tbt_p99_s", "Pooled token TBT p99 (ms)", "tbt_p99"),
+    ):
+        if any(row.get(column) is not None for groups in datasets.values()
+               for rows in groups.values() for row in rows):
+            plot_load_metric(args, datasets, labels, column, ylabel, name,
+                             scale=1000, zero_origin=False)
 
 
 def plot_accept_length(args, datasets, labels):
@@ -446,34 +522,30 @@ def plot_accept_length(args, datasets, labels):
         1, len(datasets), figsize=(7 * len(datasets), 5), squeeze=False
     )
     for ax, (dataset, groups) in zip(axes[0], datasets.items()):
+        x_column = load_axis(args, groups)
         for label in labels:
-            rows = []
-            values = []
-            for row in sorted(
-                groups.get(label, []), key=lambda r: r["max_concurrency"]
-            ):
-                value = row.get("mean_accept_length")
-                if label == "AR":
-                    value = 1
-                if value not in (None, ""):
-                    rows.append(row)
-                    values.append(positive_number(value))
-            if rows:
+            for curve_name, curve in load_curves(args, groups, label):
+                rows, values = [], []
+                for row in curve:
+                    value = 1 if label == "AR" else row.get("mean_accept_length")
+                    if value not in (None, ""):
+                        rows.append(row)
+                        values.append(positive_number(value))
+                if not rows:
+                    continue
                 ax.plot(
-                    [r["max_concurrency"] for r in rows],
+                    [r[x_column] for r in rows],
                     values,
-                    label=DISPLAY_NAMES.get(label, label),
+                    label=curve_name,
                     **curve_style(label),
                 )
-        style_concurrency_axis(ax, groups)
+        style_load_axis(ax, args, groups)
         ax.set_ylabel("Mean accept length (tokens / verify)")
         ax.set_title(dataset_title(dataset, args.csv_path))
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
-        if ax.lines and not args.legend_outside:
-            ax.legend(loc="upper right", fontsize=8, handlelength=2.8)
     fig.tight_layout()
-    add_shared_legend(fig, axes[0], args)
+    add_shared_legend(fig, axes[0])
     save_figure(fig, args.output_dir, "accept_length")
 
 
@@ -487,6 +559,18 @@ def main(argv=None):
     )
     parser.add_argument(
         "--output-dir", type=Path, help="default: directory containing the CSV"
+    )
+    parser.add_argument(
+        "--goodput", action="store_true",
+        help="also plot measured goodput_tok_s; requires SLO-labelled results",
+    )
+    parser.add_argument("--cut-policy",
+                        choices=(*CUT_POLICIES, "all"),
+                        default="all",
+                        help="Choose CUT curves; AR/non-CUT baselines are retained")
+    parser.add_argument(
+        "--x-axis", choices=("auto", "concurrency", "request-rate"), default="auto",
+        help="load-plot x axis; auto detects trace/rate sweeps (default: auto)",
     )
     parser.add_argument(
         "--target-gpus",
@@ -506,11 +590,6 @@ def main(argv=None):
         default=[],
         metavar="LABEL=N",
         help="override total GPU count for a method; repeatable",
-    )
-    parser.add_argument(
-        "--legend-outside",
-        action="store_true",
-        help="one shared legend beside the panels, useful for all-method comparisons",
     )
     parser.add_argument(
         "--accept-length",
@@ -554,6 +633,13 @@ def main(argv=None):
                 f"invalid --gpu-count {override!r}; expected LABEL=positive_integer"
             )
     datasets = load_groups(args)
+    for groups in datasets.values():
+        load_axis(args, groups)
+    if args.goodput and not any(
+        row["goodput_tok_s"] is not None
+        for groups in datasets.values() for rows in groups.values() for row in rows
+    ):
+        parser.error("--goodput requires nonempty goodput_tok_s values; use the mixed-SLO summary.csv")
     for label in sorted(args.exclude - args.excluded):
         print(
             f"{args.csv_path.name}: --exclude {label} matched no rows", file=sys.stderr
@@ -573,6 +659,8 @@ def main(argv=None):
         plot_throughput(args, datasets, labels)
         plot_throughput_per_gpu(args, datasets, labels)
         plot_latency(args, datasets, labels)
+        if args.goodput:
+            plot_goodput(args, datasets, labels)
         if args.accept_length:
             plot_accept_length(args, datasets, labels)
 

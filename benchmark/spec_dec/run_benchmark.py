@@ -54,6 +54,8 @@ def parse_args(argv=None):
         help="Comma-separated methods; remote CUT variants accept -online individually",
     )
     what.add_argument("--datasets", default="sharegpt,math500")
+    what.add_argument("--cut-policy", choices=(*sweep.CUT_POLICIES, "all"),
+                      help="Select a remote chain CUT policy, or all")
     what.add_argument("--workload", choices=("individual", "adaserve"), default="individual",
                       help="Individual-dataset throughput sweep, or AdaServe mixed trace/SLO evaluation")
     what.add_argument("--request-rates", type=lambda text: tuple(float(v) for v in text.split(",")),
@@ -64,11 +66,22 @@ def parse_args(argv=None):
                       help="Nominal RPS of the source artifact trace; timestamps scale by source/target RPS")
     what.add_argument("--trace-requests", type=int, default=0,
                       help="Use a prefix of the AdaServe trace; 0 replays all requests")
-    what.add_argument("--baseline-tpot-ms", type=float,
-                      help="Shared low-load AR reference; otherwise measure once at C=1")
     what.add_argument("--baseline-requests", type=int, default=32)
+    what.add_argument("--tbt-slo-ms", type=float,
+                      help="Common per-request P99 TBT SLO in ms for the replay trace; replaces AdaServe mean-TPOT labels")
     what.add_argument("--slo-scale", type=float, default=1.0,
-                      help="Scale HumanEval's 1.2x reference SLO; Alpaca/CNN remain 50/150ms")
+                      help="Scale every dataset's 1.2x low-load AR mean-TPOT SLO")
+    what.add_argument("--slo-max-tokens", type=int, default=0,
+                      help="Root-inclusive SLO-phase cap; 0 uses the policy default "
+                           "(AdaServe: 1 + floor(1.2 B/n) positions)")
+    what.add_argument("--slo-reserve-ratio", type=float, default=0.02,
+                      help="Fraction of each step's verify positions held for cut-goodput rescues")
+    what.add_argument("--slo-rescue-max", type=int, default=8,
+                      help="Maximum concurrent cut-goodput rescue plans per verify batch")
+    what.add_argument("--slo-rescue-extra", type=int, default=2,
+                      help="Maximum extra verify positions a cut-goodput rescue plan holds")
+    what.add_argument("--psd-cost-profile", type=Path,
+                      help="Reuse a target chain CUT profile; model/topology/concurrency must match")
     what.add_argument(
         "--temperature",
         type=float,
@@ -107,11 +120,14 @@ def parse_args(argv=None):
     )
     what.add_argument("--tbo-cut-objective", choices=["period"],
                       help="Compatibility flag: remote chain TBO CUT uses G/max(V,D) by default")
+    what.add_argument("--target-kv-offload-fraction", type=float, default=0.,
+                      help="Experimental committed target KV offload for chain TBO methods; 0 disables")
+    what.add_argument("--target-kv-offload-mode", choices=["batch", "layer"], default="batch")
     what.add_argument(
         "--dflash-online-calibration",
         action="store_true",
         help="Enable online acceptance calibration for DFlash native/remote chain CUT; "
-        "append +online to result labels",
+        "append -online to result labels",
     )
     what.add_argument(
         "--dspark-model",
@@ -232,6 +248,10 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     args.methods = split(args.methods)
     args.datasets = split(args.datasets)
+    try:
+        args.methods = sweep.select_cut_policy(args.methods, args.cut_policy)
+    except ValueError as error:
+        parser.error(str(error))
     if not math.isfinite(args.temperature) or args.temperature < 0:
         parser.error("--temperature must be finite and nonnegative")
     if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
@@ -240,12 +260,28 @@ def parse_args(argv=None):
         parser.error("warmup requests/concurrency must be nonnegative and tokens positive")
     if not args.concurrency or any(c < 1 for c in args.concurrency):
         parser.error("concurrency must contain positive integers")
+    if args.slo_max_tokens < 0:
+        parser.error("SLO max-tokens must be nonnegative")
+    if (not math.isfinite(args.target_kv_offload_fraction)
+            or not 0 <= args.target_kv_offload_fraction <= 1):
+        parser.error("target KV offload fraction must be finite and in [0, 1]")
+    if args.target_kv_offload_mode == "layer" and args.target_kv_offload_fraction <= 0:
+        parser.error("layer KV offload requires a positive --target-kv-offload-fraction")
+    if args.tbt_slo_ms is not None:
+        if not math.isfinite(args.tbt_slo_ms) or args.tbt_slo_ms <= 0:
+            parser.error("--tbt-slo-ms must be finite and positive")
+        if args.workload != "adaserve":
+            parser.error("--tbt-slo-ms requires --workload adaserve")
+        if any(sweep.cut_family(name)[1] in sweep.SLO_CUT_POLICIES for name in args.methods):
+            parser.error("SLO CUT policies optimize mean TPOT, not P99 TBT; use the baseline methods for TBT evaluation")
+        if args.slo_scale != 1.0:
+            parser.error("--tbt-slo-ms replaces the mean-TPOT scale; omit --slo-scale")
+    if any(sweep.cut_family(name)[1] in sweep.SLO_CUT_POLICIES for name in args.methods) and args.workload != "adaserve":
+        parser.error("SLO CUT methods require --workload adaserve")
     if (not args.request_rates or any(not math.isfinite(q) or q <= 0 for q in args.request_rates)
             or not math.isfinite(args.adaserve_trace_rps) or args.adaserve_trace_rps <= 0
             or args.trace_requests < 0 or args.baseline_requests < 1
-            or not math.isfinite(args.slo_scale) or args.slo_scale <= 0
-            or (args.baseline_tpot_ms is not None
-                and (not math.isfinite(args.baseline_tpot_ms) or args.baseline_tpot_ms <= 0))):
+            or not math.isfinite(args.slo_scale) or args.slo_scale <= 0):
         parser.error("invalid AdaServe rate/reference/SLO setting")
     if (
         not math.isfinite(args.tree_calibration_a)
@@ -258,6 +294,7 @@ def parse_args(argv=None):
 
 def method_options(args):
     return sweep.MethodOptions(
+        remote_draft=args.draft_host not in ("local", "localhost", "127.0.0.1"),
         standalone_draft_tokens=args.standalone_draft_tokens,
         eagle3_draft_tokens=args.eagle3_draft_tokens,
         standalone_model=args.standalone_model,
@@ -267,6 +304,12 @@ def method_options(args):
         dflash_sps_table=args.dflash_sps_table,
         dflash_online_calibration=args.dflash_online_calibration,
         tbo_cut_objective=args.tbo_cut_objective,
+        slo_max_tokens=args.slo_max_tokens,
+        slo_reserve_ratio=args.slo_reserve_ratio,
+        slo_rescue_max=args.slo_rescue_max,
+        slo_rescue_extra=args.slo_rescue_extra,
+        target_kv_offload_fraction=args.target_kv_offload_fraction,
+        target_kv_offload_mode=args.target_kv_offload_mode,
         cut_metrics=args.cut_metrics,
         dspark_draft_tokens=args.dspark_draft_tokens,
         dspark_model=args.dspark_model,
@@ -307,6 +350,7 @@ def launcher_for(args, options):
         auto_profile_contexts=args.auto_profile_contexts,
         auto_profile_samples=args.auto_profile_samples,
         auto_overlap_margin=args.auto_overlap_margin,
+        psd_cost_profile=args.psd_cost_profile,
         sbo_spectre_retry_fail_ratio=args.sbo_spectre_retry_fail_ratio,
         sbo_spectre_retry_min_count=args.sbo_spectre_retry_min_count,
         sbo_spectre_eagle_feature_policy=args.sbo_spectre_eagle_feature_policy,
@@ -440,8 +484,6 @@ def print_plan(run, points):
 def run_points(run, points, *, resume):
     """Measure each point, isolating failures so one bad point cannot stop the rest."""
     points = list(points)
-    for dataset, method, concurrency in points:
-        sweep.check_existing_objective(sweep.point_dir(run.root, dataset, method, concurrency), method)
     failures = []
     for dataset, method, concurrency in points:
         directory = sweep.point_dir(run.root, dataset, method, concurrency)
@@ -474,6 +516,7 @@ def tag_gpu_count(directory, method, settings):
         row["num_gpus"] = launch.gpu_count(method, settings)
         for source, destination in (
             ("cut_objective", "cut_objective"),
+            ("cut_policy", "cut_policy"),
             ("peak_active_requests", "server_peak_active_requests"),
             ("mean_active_requests_while_busy", "server_mean_active_requests_while_busy"),
             ("mean_verify_batch_size", "mean_verify_batch_size"),

@@ -8,28 +8,39 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from plot_performance import display_name
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
 # (display name, color, marker, linestyle, filled): hollow + dashed/dotted marks CUT
-# and online; Serial DFlash keeps its own color so it is not read as a CUT variant.
+# and online; DFlash keeps its own color so it is not read as a CUT variant.
 METHODS = {
     "AR": ("AR", "#666666", "x", "-", True),
-    "dflash+serial": ("Serial DFlash", "#D55E00", "o", "-", True),
-    "dflash+serial+cut": ("Serial + CUT", "#0072B2", "o", "--", False),
-    "dflash+serial+cut+online": ("Serial + CUT-online", "#0072B2", "o", ":", False),
-    "dflash+tbo+cut": ("TBO + CUT", "#009E73", "^", "-", True),
-    "dflash+tbo+cut+online": ("TBO + CUT-online", "#009E73", "^", ":", False),
+    "dflash": ("dflash", "#D55E00", "o", "-", True),
+    "dflash+cut": ("dflash + cut", "#0072B2", "o", "--", False),
+    "dflash+cut-online": ("dflash + cut-online", "#0072B2", "o", ":", False),
+    "dflash+tbo+cut": ("dflash + tbo + cut", "#009E73", "^", "-", True),
+    "dflash+tbo+cut-online": ("dflash + tbo + cut-online", "#009E73", "^", ":", False),
 }
+for base in ("dflash+cut", "dflash+tbo+cut"):
+    for policy, color, marker in (("cut-adaserve", "#D55E00", "X"),
+                                  ("cut-greedy", "#882255", "D"),
+                                  ("cut-feedback", "#A0522D", "*"),
+                                  ("cut-goodput", "#44AA99", "v")):
+        for suffix in (("",) if policy == "cut-feedback" else ("", "-online")):
+            label = base.replace("cut", policy) + suffix
+            METHODS[label] = (display_name(label), color, marker, "--" if not suffix else ":", False)
+
 DATASETS = {"sharegpt": "ShareGPT", "math500": "MATH-500"}
 FIELDS = ["dataset", "label", "max_concurrency", "repeats", "num_gpus",
           "output_throughput_tok_s", "throughput_min", "throughput_max",
           "mean_decode_advance", "mean_spec_cap_length", "mean_verify_batch_size",
           "server_peak_active_requests", "server_mean_active_requests_while_busy",
           "busy_fraction_at_concurrency_cap", "kv_admission_blocked_checks",
-          "speedup_vs_serial_cut"]
+          "speedup_vs_cut"]
 
 
 def validate_case(raw, case, max_tokens):
@@ -116,10 +127,10 @@ def aggregate(groups):
             )
         rows.append(row)
     baseline = {(r["dataset"], r["max_concurrency"]): r["output_throughput_tok_s"]
-                for r in rows if r["label"] == "dflash+serial+cut"}
+                for r in rows if r["label"] == "dflash+cut"}
     for row in rows:
         base = baseline.get((row["dataset"], row["max_concurrency"]))
-        row["speedup_vs_serial_cut"] = row["output_throughput_tok_s"] / base if base else None
+        row["speedup_vs_cut"] = row["output_throughput_tok_s"] / base if base else None
     return rows
 
 

@@ -7,7 +7,7 @@ OUT="benchmark/spec_dec/results/remote_tp2_compare_$(date +%Y%m%d_%H%M%S)"
 REPEATS=1
 CONCURRENCY=32,64,96,128
 DATASETS=sharegpt,math500
-METHODS=dflash-serial-cut,dflash-serial-cut-online,dflash-tbo-cut,dflash-tbo-cut-online,dflash-serial,ar
+METHODS=dflash-cut,dflash-cut-online,dflash-tbo-cut,dflash-tbo-cut-online,dflash,ar
 forward=()
 need_value() {
   (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || {
@@ -24,13 +24,18 @@ while (($#)); do
     -h|--help)
       cat <<'HELP'
 Usage: bash benchmark/spec_dec/run_remote_cut_compare.sh [options]
-  --methods CSV       dflash-serial-cut,dflash-serial-cut-online,dflash-tbo-cut,
-                      dflash-tbo-cut-online,dflash-serial,ar (all six by default)
+  --methods CSV       dflash-cut,dflash-cut-online,dflash-tbo-cut,
+                      dflash-tbo-cut-online,dflash,ar (all six by default)
+  --cut-policy MODE   cut | cut-adaserve | cut-greedy | cut-feedback | cut-goodput | all
   --datasets CSV      sharegpt,math500 (default)
   --concurrency CSV   32,64,96,128 (default)
   --repeats N         repetitions in separate rN directories (default: 1)
   --output-root PATH  use a new directory for a full rerun
   --resume            skip successful points in this output directory
+  SLO suffixes: -cut-adaserve / -cut-greedy / -cut-feedback / -cut-goodput
+                (serial and TBO) require --workload adaserve; cut-feedback includes
+                online calibration.
+  SLO thresholds: each dataset's AR C=1 mean TPOT multiplied by 1.2.
   --dry-run           print the exact commands without starting GPU workers
 Additional run_benchmark.py flags, including device/port settings, are forwarded.
 Load: Poisson C/2, 4C requests, 1024 output tokens, 32 held-out warmup prompts.

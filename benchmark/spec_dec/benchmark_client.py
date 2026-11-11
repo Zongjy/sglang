@@ -14,7 +14,7 @@ import json
 import math
 import random
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field as dataclass_field
 from pathlib import Path
 
 import httpx
@@ -68,6 +68,12 @@ class RequestResult:
     source_index: int | None = None
     tpot_slo_ms: float | None = None
     slo_attained: bool | None = None
+    # (client receive time since dispatch, cumulative output token count).
+    # One event can release several tokens together in speculative decoding.
+    token_events: list[tuple[float, int]] = dataclass_field(default_factory=list)
+    tbt_p90_s: float | None = None
+    tbt_p99_s: float | None = None
+    tbt_slo_ms: float | None = None
 
 
 @dataclass
@@ -108,11 +114,16 @@ class PointSummary:
     slo_attained: int = 0
     slo_attainment_pct: float | None = None
     goodput_tok_s: float | None = None
+    slo_metric: str | None = None
+    # Pooled token intervals, not percentiles across request mean TPOTs.
+    tbt_p90_s: float | None = None
+    tbt_p99_s: float | None = None
 
 
 class MetricState:
     def __init__(self) -> None:
         self.first_token_s = self.last_token_s = None
+        self.token_events = []
         self.completion_tokens = self.prompt_tokens = None
         self.server_accept_length = self.dcut_keep_ratio = None
         self.spec_verify_ct = self.spec_num_correct_drafts = None
@@ -127,8 +138,10 @@ class MetricState:
             if n < previous:
                 raise ValueError("completion_tokens decreased")
             if n > previous:
-                self.first_token_s = self.first_token_s or elapsed
+                if self.first_token_s is None:
+                    self.first_token_s = elapsed
                 self.last_token_s = elapsed
+                self.token_events.append((elapsed, n))
             self.completion_tokens = n
         p = meta.get("prompt_tokens")
         if isinstance(p, int) and p >= 0:
@@ -190,9 +203,29 @@ def percentile(values: list[float], q: float) -> float | None:
     return values[lo] if lo == hi else values[lo] * (hi - position) + values[hi] * (position - lo)
 
 
+def token_intervals(events):
+    """Client-visible TBT: one gap per new burst, zero within a burst; no TTFT."""
+    previous_time, previous_count = None, 0
+    for elapsed, count in events:
+        if previous_time is not None:
+            yield elapsed - previous_time
+        for _ in range(count - previous_count - 1):
+            yield 0.0
+        previous_time, previous_count = elapsed, count
+
+
+def tbt_percentiles(intervals):
+    """Nearest-rank P90/P99; P99 <= tau iff <= floor(N/100) samples exceed tau."""
+    values = sorted(intervals)
+    if not values:
+        return None, None
+    return tuple(values[(q * len(values) + 99) // 100 - 1] for q in (90, 99))
+
+
 async def iter_sse_data(response: httpx.Response):
     buffer = bytearray()
     async for chunk in response.aiter_bytes():
+        received = time.perf_counter()
         buffer.extend(chunk)
         while True:
             indexes = [i for i in (buffer.find(b"\n\n"), buffer.find(b"\r\n\r\n")) if i >= 0]
@@ -204,7 +237,7 @@ async def iter_sse_data(response: httpx.Response):
             del buffer[:boundary + delimiter]
             lines = [line[5:].lstrip() for line in event.split(b"\n") if line.startswith(b"data:")]
             if lines:
-                yield b"\n".join(lines)
+                yield b"\n".join(lines), received
     if buffer.strip(b"\r\n"):
         raise ValueError("incomplete SSE event")
 
@@ -238,8 +271,14 @@ def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer, *, with_met
             if text:
                 prompts.append(render_chat(tokenizer, text))
                 metadata.append({key: row[key] for key in (
-                    "source_dataset", "source_index", "tpot_slo_ms", "arrival_offset_s"
+                    "source_dataset", "source_index", "tpot_slo_ms", "tbt_slo_ms", "arrival_offset_s"
                 ) if key in row})
+                labels = [row[key] for key in ("tpot_slo_ms", "tbt_slo_ms") if row.get(key) is not None]
+                if len(labels) > 1 or any(
+                    not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
+                    for value in labels
+                ):
+                    raise ValueError("Use one finite positive TPOT or P99 TBT SLO per request")
             if len(prompts) >= limit:
                 break
     if len(prompts) < limit:
@@ -254,25 +293,32 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     error = None
     try:
         payload = {"text": prompt, "sampling_params": {"temperature": config.temperature, "top_p": config.top_p, "top_k": -1, "max_new_tokens": config.max_tokens, "ignore_eos": config.ignore_eos}, "stream": True}
+        if getattr(config, "send_slo", False) and metadata and metadata.get("tpot_slo_ms") is not None:
+            payload["tpot_slo_ms"] = metadata["tpot_slo_ms"]
         async with client.stream("POST", "/generate", json=payload) as response:
             response.raise_for_status()
-            async for raw in iter_sse_data(response):
+            async for raw, received in iter_sse_data(response):
                 if not raw or raw.strip() == b"[DONE]":
                     continue
                 chunk = json.loads(raw)
-                metrics.observe(chunk.get("meta_info") or {}, time.perf_counter() - started)
+                metrics.observe(chunk.get("meta_info") or {}, received - started)
     except Exception as exc:  # noqa: BLE001
         error = repr(exc)
     close = time.perf_counter() - started
     error = error or metrics.error(config.max_tokens, config.ignore_eos)
     completion_offset = dispatch + metrics.last_token_s if error is None and metrics.last_token_s is not None else None
     result = RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error, spec_cap_length=metrics.spec_cap_length)
+    result.token_events = metrics.token_events
+    result.tbt_p90_s, result.tbt_p99_s = tbt_percentiles(token_intervals(result.token_events))
     metadata = metadata or {}
-    for field in ("source_dataset", "source_index", "tpot_slo_ms"):
-        setattr(result, field, metadata.get(field))
+    for name in ("source_dataset", "source_index", "tpot_slo_ms", "tbt_slo_ms"):
+        setattr(result, name, metadata.get(name))
     if result.tpot_slo_ms is not None:
         result.slo_attained = (error is None and result.tpot_s is not None
                                and result.tpot_s * 1000 <= result.tpot_slo_ms)
+    elif result.tbt_slo_ms is not None:
+        result.slo_attained = (error is None and result.tbt_p99_s is not None
+                               and result.tbt_p99_s * 1000 <= result.tbt_slo_ms)
     return result
 
 
@@ -294,7 +340,7 @@ def arrival_offsets(point, metadata, seed):
 
 def slo_metrics(results, duration):
     """All labeled requests form the denominator; failed requests never pass."""
-    labeled = [r for r in results if r.tpot_slo_ms is not None]
+    labeled = [r for r in results if r.tpot_slo_ms is not None or r.tbt_slo_ms is not None]
     passed = [r for r in labeled if r.error is None and r.slo_attained is True]
     return dict(requests=len(labeled), attained=len(passed),
                 attainment_pct=100 * len(passed) / len(labeled) if labeled else None,
@@ -365,6 +411,11 @@ async def run_point(config, point, prompts, metadata=None):
     summary.arrival_process = arrival_process
     summary.slo_requests, summary.slo_attained = slo["requests"], slo["attained"]
     summary.slo_attainment_pct, summary.goodput_tok_s = slo["attainment_pct"], slo["goodput_tok_s"]
+    summary.slo_metric = ("request_p99_tbt" if any(r.tbt_slo_ms is not None for r in results)
+                          else "request_mean_tpot" if summary.slo_requests else None)
+    summary.tbt_p90_s, summary.tbt_p99_s = tbt_percentiles(
+        interval for item in good for interval in token_intervals(item.token_events)
+    )
     return results, summary
 
 
@@ -463,6 +514,11 @@ async def main_async(config):
     tokenizer = AutoTokenizer.from_pretrained(config.tokenizer, revision=config.tokenizer_revision, trust_remote_code=True)
     measured_count = max(p.num_requests for p in config.points)
     prompts, metadata = load_prompts(Path(config.dataset), measured_count + config.warmup_requests, config.prompt_max_tokens, tokenizer, with_metadata=True)
+    if any(row.get("tbt_slo_ms") is not None for row in metadata):
+        if config.send_slo:
+            raise ValueError("The current SLO-first endpoint consumes mean TPOT, not P99 TBT")
+        if any(row.get("tpot_slo_ms") is not None for row in metadata):
+            raise ValueError("Use one SLO metric per benchmark point")
     output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
     summaries = []
     for point in config.points:
@@ -479,7 +535,7 @@ async def main_async(config):
                       for name in sorted({r.source_dataset for r in results if r.source_dataset})}
             (output / f"slo_c{point.max_concurrency}.json").write_text(json.dumps(
                 dict(overall=slo_metrics(results, summary.measurement_duration_s), by_dataset=groups,
-                     metric="average client TPOT, excluding TTFT", duration_s=summary.measurement_duration_s),
+                     metric=summary.slo_metric, duration_s=summary.measurement_duration_s),
                 indent=2) + "\n")
         await asyncio.sleep(config.cooldown_s)
     (output / f"{config.label}_summary.json").write_text(json.dumps([asdict(item) for item in summaries], indent=2))
@@ -509,6 +565,8 @@ def main():
     parser.add_argument("--warmup-concurrency", type=int, default=1)
     parser.add_argument("--reset-cut-metrics", action="store_true")
     parser.add_argument("--reset-psd-metrics", action="store_true")
+    parser.add_argument("--send-slo", action="store_true",
+                        help="send per-request TPOT SLO to an SLO-aware PSD endpoint")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--request-timeout-s", type=float, default=1800.0)
     parser.add_argument("--cooldown-s", type=float, default=10.0)

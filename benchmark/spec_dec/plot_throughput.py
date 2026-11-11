@@ -5,14 +5,22 @@ import csv
 import math
 from pathlib import Path
 
+from plot_performance import cut_variant, display_name
+
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 METHODS = {
-    "dflash+serial+cut": ("Serial + CUT", "#0072B2", "o"),
-    "dflash+tbo+cut": ("TBO + CUT", "#009E73", "^"),
+    "dflash+cut": ("#0072B2", "o"),
+    "dflash+cut-adaserve": ("#E69F00", "X"),
+    "dflash+cut-greedy": ("#CC79A7", "D"),
+    "dflash+cut-goodput": ("#44AA99", "v"),
+    "dflash+tbo+cut": ("#009E73", "^"),
+    "dflash+tbo+cut-adaserve": ("#D55E00", "X"),
+    "dflash+tbo+cut-greedy": ("#882255", "D"),
+    "dflash+tbo+cut-goodput": ("#44AA99", "v"),
 }
 DATASETS = {"sharegpt": "ShareGPT", "math500": "MATH-500"}
 
@@ -21,10 +29,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv_path", type=Path)
     parser.add_argument("--output", type=Path, help="Output prefix, without .png/.pdf")
+    parser.add_argument("--cut-policy",
+                        choices=("cut", "cut-adaserve", "cut-greedy", "cut-goodput", "all"),
+                        default="all")
     args = parser.parse_args()
     points = {}
     with args.csv_path.open(newline="") as handle:
         for row in csv.DictReader(handle):
+            if args.cut_policy != "all" and cut_variant(row["label"]) != args.cut_policy:
+                continue
             if row["dataset"] not in DATASETS or row["label"] not in METHODS:
                 continue
             key = row["dataset"], row["label"], int(row["max_concurrency"])
@@ -38,15 +51,18 @@ def main():
             points[key] = value
     datasets = [d for d in DATASETS if any(k[0] == d for k in points)]
     if not datasets:
-        raise ValueError("No serial CUT / TBO+CUT results found")
+        raise ValueError("No matching DFlash CUT / TBO+CUT results found")
 
     plt.rcParams.update({"font.size": 11, "pdf.fonttype": 42})
     fig, axes = plt.subplots(1, len(datasets), figsize=(5 * len(datasets), 3.8), squeeze=False)
     for ax, dataset in zip(axes[0], datasets):
         cs = sorted({c for d, _, c in points if d == dataset})
-        for method, (label, color, marker) in METHODS.items():
-            values = [points[dataset, method, c] for c in cs]
-            ax.plot(cs, values, label=label, color=color, marker=marker, linewidth=2)
+        for method, (color, marker) in METHODS.items():
+            measured = [c for c in cs if (dataset, method, c) in points]
+            if not measured:
+                continue
+            values = [points[dataset, method, c] for c in measured]
+            ax.plot(measured, values, label=display_name(method), color=color, marker=marker, linewidth=2)
         ax.set(title=DATASETS[dataset], xlabel="Concurrency", ylabel="Output throughput (tokens/s)")
         ax.set_xticks(cs)
         ax.set_ylim(bottom=0)

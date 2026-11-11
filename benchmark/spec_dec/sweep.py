@@ -40,9 +40,25 @@ FAMILIES = (
     "dspark-tbo",
     "dflash-tbo-cut",
     "dflash-tbo-cut-online",
-    "dflash-serial",
-    "dflash-serial-cut",
-    "dflash-serial-cut-online",
+    "dflash-cut-online",
+    "dflash-cut-adaserve",
+    "dflash-cut-greedy",
+    "dflash-cut-feedback",
+    "dflash-cut-goodput",
+    "dflash-cut-online-adaserve",
+    "dflash-cut-online-greedy",
+    "dflash-cut-online-goodput",
+    "dflash-tbo-cut-adaserve",
+    "dflash-tbo-cut-greedy",
+    "dflash-tbo-cut-feedback",
+    "dflash-tbo-cut-goodput",
+    "dflash-tbo-cut-online-adaserve",
+    "dflash-tbo-cut-online-greedy",
+    "dflash-tbo-cut-online-goodput",
+    "dspark-tbo-cut-adaserve",
+    "dspark-tbo-cut-greedy",
+    "dspark-tbo-cut-feedback",
+    "dspark-tbo-cut-goodput",
     "dspark-tbo-cut",
     "dflash-tree",
     "dspark-tree",
@@ -62,9 +78,9 @@ _PLAIN_STEMS = {
     "standalone": "Standalone",
     "eagle3": "EAGLE3",
     "dflash": "dflash",
-    "dflash-cut": "dflash-cut",
+    "dflash-cut": "dflash+cut",
     "dspark": "dspark",
-    "dspark-cut": "dspark-cut",
+    "dspark-cut": "dspark+cut",
 }
 
 
@@ -89,6 +105,7 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Global knobs the method table reads; everything else is decided per family."""
 
     standalone_draft_tokens: int = 4
+    remote_draft: bool = False
     eagle3_draft_tokens: int = 4
     standalone_model: str = "Qwen/Qwen3-0.6B"
     eagle3_model: str = "AngelSlim/Qwen3-8B_eagle3"
@@ -98,6 +115,12 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     dflash_sps_table: Path | None = None
     dflash_online_calibration: bool = False
     tbo_cut_objective: str | None = None
+    target_kv_offload_fraction: float = 0.
+    target_kv_offload_mode: str = "batch"
+    slo_max_tokens: int = 0
+    slo_reserve_ratio: float = 0.02
+    slo_rescue_max: int = 8
+    slo_rescue_extra: int = 2
     cut_metrics: bool = False
     dspark_draft_tokens: int = 8
     dspark_model: str = "deepseek-ai/dspark_qwen3_8b_block7"
@@ -385,27 +408,43 @@ def _tree_cost_table(table, family, options, draft_model, tokens):
     return str(table.resolve())
 
 
+CUT_POLICIES = ("cut", "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput")
+SLO_CUT_POLICIES = ("cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput")
+
+
+def cut_family(name):
+    for policy in CUT_POLICIES[1:]:
+        suffix = "-" + policy.removeprefix("cut-")
+        if name.endswith(suffix):
+            return name.removesuffix(suffix), policy
+    return name, "cut"
+
+
 def _method(family, options):
-    explicit_online = family in ("dflash-serial-cut-online", "dflash-tbo-cut-online")
+    family, policy = cut_family(family)
+    explicit_online = family in ("dflash-cut-online", "dflash-tbo-cut-online")
     if explicit_online:
         family = family.removesuffix("-online")
-    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut", "dflash-serial", "dflash-serial-cut"):
+    serial = options.remote_draft and family in ("dflash", "dflash-cut")
+    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut") or serial:
         model_kind = family.split("-", 1)[0]
         tokens = _draft_tokens(family, options)
         if tokens < 2:
             raise ValueError(
                 f"--{model_kind}-draft-tokens must be >= 2 (draft positions + anchor)"
             )
-        online = (explicit_online or options.dflash_online_calibration) and family in (
-            "dflash-tbo-cut", "dflash-serial-cut"
+        online = policy == "cut-feedback" or (explicit_online or options.dflash_online_calibration) and family in (
+            "dflash-tbo-cut", "dflash-cut"
         )
         period = family in (
             "dflash-tbo-cut", "dspark-tbo-cut"
         )
         return Method(
-            name=family.replace("-", "+") + ("+online" if online else ""),
+            name=(family.removesuffix("-cut").replace("-", "+")
+                  + ("+" + policy) if family.endswith("-cut")
+                  else family.replace("-", "+")) + ("-online" if online and policy != "cut-feedback" else ""),
             engine="psd",
-            execution_mode="psd_serial" if family.startswith("dflash-serial") else "psd_tbo",
+            execution_mode="psd_serial" if serial else "psd_tbo",
             # The checkpoint selects rank0 logits or the trained confidence head.
             draft_algorithm="dspark",
             draft_model=(
@@ -413,9 +452,20 @@ def _method(family, options):
             ),
             draft_tokens=tokens,
             args=("--dcut", "auto" if family.endswith("-cut") else "off")
+                 + (("--target-kv-offload-fraction", str(options.target_kv_offload_fraction))
+                    if options.target_kv_offload_fraction and not serial else ())
+                 + (("--target-kv-offload-mode", options.target_kv_offload_mode)
+                    if options.target_kv_offload_fraction and not serial else ())
                  + (("--online-calibration",) if online else ())
-                 + (("--tbo-cut-objective", "period") if period else ()) ,
+                 + (("--tbo-cut-objective", "period") if period else ())
+                 + (("--cut-policy", policy, "--slo-max-tokens", str(options.slo_max_tokens)) if policy != "cut" else ())
+                 + (("--slo-reserve-ratio", str(options.slo_reserve_ratio),
+                     "--slo-rescue-max", str(options.slo_rescue_max),
+                     "--slo-rescue-extra", str(options.slo_rescue_extra))
+                    if policy == "cut-goodput" else ()),
         )
+    if policy != "cut" or explicit_online:
+        raise ValueError("DFlash SLO CUT/online requires a remote --draft-host")
     if family == "sbo_suffix":
         # SBO-suffix owns its auto cut and per-step cap; the worker rejects other modes.
         return Method(
@@ -456,7 +506,7 @@ def _method(family, options):
         return Method(
             name=_PLAIN_STEMS[family]
             + (
-                "+online"
+                "-online"
                 if family == "dflash-cut" and options.dflash_online_calibration
                 else ""
             ),
@@ -475,11 +525,33 @@ def _method(family, options):
     raise ValueError(f"unknown method family: {family}")
 
 
+def select_cut_policy(names, policy):
+    """Expand only selected chain CUT methods; keep AR/non-CUT methods once."""
+    if policy is None:
+        return tuple(names)
+    selected = []
+    for name in names:
+        base, _ = cut_family(name)
+        if base.removesuffix("-online") in ("dflash-cut", "dflash-tbo-cut", "dspark-tbo-cut"):
+            variants = tuple(base if variant == "cut" else
+                             (base.removesuffix("-online") if variant == "cut-feedback" else base)
+                             + "-" + variant.removeprefix("cut-")
+                             for variant in (CUT_POLICIES if policy == "all" else (policy,)))
+        elif "cut" in name.split("-") and policy != "cut":
+            raise ValueError("SLO policies support DFlash chain CUT and DSpark TBO CUT")
+        else:
+            variants = (name,)
+        for variant in variants:
+            if variant not in selected:
+                selected.append(variant)
+    return tuple(selected)
+
+
 def methods(names, options):
     """Build one Method per family, rejecting obsolete names and duplicate labels."""
-    base_names = {name.removesuffix("-online") for name in names}
+    base_names = {cut_family(name)[0].removesuffix("-online") for name in names}
     if options.dflash_online_calibration and not base_names.intersection(
-        {"dflash-cut", "dflash-tbo-cut", "dflash-serial-cut"}
+        {"dflash-cut", "dflash-tbo-cut"}
     ):
         raise ValueError("--dflash-online-calibration requires a DFlash chain CUT method")
     if options.tbo_cut_objective not in (None, "period"):
@@ -556,21 +628,6 @@ def done(directory, method):
         )
     except (ValueError, TypeError, AttributeError):
         return False
-
-
-def check_existing_objective(directory, method):
-    """Do not overwrite or resume legacy TBO results under the standard label."""
-    if "--tbo-cut-objective" not in method.args or not done(directory, method):
-        return
-    try:
-        actual = json.loads((directory / "engine_diagnostics.json").read_text()).get("cut_objective")
-    except (OSError, ValueError, AttributeError):
-        actual = None
-    if actual != "tbo_period":
-        raise ValueError(
-            f"{directory}: existing CUT objective is {actual!r}, not tbo_period; "
-            "use a new --output-root to preserve the old experiment"
-        )
 
 
 def default_root(target_model, now=None):

@@ -13,7 +13,7 @@
 #   bash benchmark/spec_dec/run_benchmark_2gpu.sh --methods dflash-tbo-cut,dspark-tbo-cut --dry-run
 # Defaults: native dflash/dspark (+cut), PSD TBO cut and PSD SBO-suffix.
 # Native chain cut needs --dflash-sps-table / --dspark-sps-table.
-# Add --dflash-online-calibration for native dflash-cut+online (same load/cost table).
+# Add --dflash-online-calibration for native dflash+cut-online (same load/cost table).
 # Tree families remain selectable by name; they need a tree cost table and are
 # outside the default cut/TBO/SBO-suffix matrix.
 SGLANG_METHODS=(
@@ -38,7 +38,18 @@ export PYTHONUNBUFFERED=1
 
 is_family() {
   case "$1" in
-    ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_suffix|sbo_spectre-standalone|sbo_spectre-eagle3)
+    ar|standalone|eagle3|\
+    dflash|dflash-cut|dflash-tbo|dflash-tbo-cut|dflash-tbo-cut-online|\
+    dflash-cut-online|\
+    dflash-cut-adaserve|dflash-cut-greedy|dflash-cut-feedback|dflash-cut-goodput|\
+    dflash-cut-online-adaserve|dflash-cut-online-greedy|dflash-cut-online-goodput|\
+    dflash-tbo-cut-adaserve|dflash-tbo-cut-greedy|dflash-tbo-cut-feedback|dflash-tbo-cut-goodput|\
+    dflash-tbo-cut-online-adaserve|dflash-tbo-cut-online-greedy|dflash-tbo-cut-online-goodput|\
+    dspark|dspark-cut|dspark-tbo|dspark-tbo-cut|\
+    dspark-tbo-cut-adaserve|dspark-tbo-cut-greedy|dspark-tbo-cut-feedback|dspark-tbo-cut-goodput|\
+    dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut|\
+    dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|\
+    sbo_suffix|sbo_spectre-standalone|sbo_spectre-eagle3)
       return 0
       ;;
   esac
@@ -103,7 +114,7 @@ for method in "${selected[@]}"; do
     ar|standalone|eagle3|dflash|dflash-cut|dspark|dspark-cut|dflash-tree|dspark-tree|dflash-tree-cut|dspark-tree-cut)
       sglang+=("$method")
       ;;
-    dflash-tbo|dspark-tbo|dflash-tbo-cut|dspark-tbo-cut|dflash-tree-tbo|dspark-tree-tbo|dflash-tree-tbo-cut|dspark-tree-tbo-cut|sbo_suffix|sbo_spectre-standalone|sbo_spectre-eagle3)
+    dflash-cut-*|dspark-cut-*|*-tbo|*-tbo-*|sbo_*)
       psd+=("$method")
       ;;
     *)
