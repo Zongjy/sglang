@@ -7,6 +7,7 @@ offered request rate, max(1, c // 4), and n the request count, 4 * c.
 """
 
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -17,6 +18,9 @@ BENCH = Path(__file__).resolve().parent
 REPO = BENCH.parents[1]
 
 DATASETS = dict(
+    swebench="swebench.jsonl",
+    livecodebench="livecodebench.jsonl",
+    arena="arena.jsonl",
     sharegpt="sharegpt.jsonl",
     cnn="CNNDM.jsonl",
     math500="math500.jsonl",
@@ -72,6 +76,9 @@ FAMILIES = (
     "sbo_spectre-standalone",
     "sbo_spectre-eagle3",
 )
+# Explicit serial names leave native DFlash independent of the draft host.
+FAMILIES += tuple(name.replace("dflash", "dflash-serial", 1) for name in FAMILIES
+                  if name == "dflash" or name.startswith("dflash-cut"))
 
 _PLAIN_STEMS = {
     "ar": "AR",
@@ -112,11 +119,11 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     # DeepSpec block7 checkpoints use draft positions 1..7 plus an anchor.
     dflash_draft_tokens: int = 8
     dflash_model: str = "deepseek-ai/dflash_qwen3_8b_block7"
+    psd_dflash_backend: str | None = None
     dflash_sps_table: Path | None = None
     dflash_online_calibration: bool = False
     tbo_cut_objective: str | None = None
     target_kv_offload_fraction: float = 0.
-    target_kv_offload_mode: str = "batch"
     slo_max_tokens: int = 0
     slo_reserve_ratio: float = 0.02
     slo_rescue_max: int = 8
@@ -149,8 +156,10 @@ def _prompts(path, conversation_only=False):
             if conversation_only and row.get("category") != "conversation":
                 continue
             turns = row.get("turns") or []
-            if turns and isinstance(turns[0], str) and turns[0].strip():
-                rows.append(turns[0])
+            if isinstance(row.get("rendered_prompt"), str) and row["rendered_prompt"].strip():
+                rows.append(row)
+            elif row.get("messages") or (turns and isinstance(turns[0], str) and turns[0].strip()):
+                rows.append(row)
     if not rows:
         raise ValueError(f"no usable prompts in {path}")
     return rows
@@ -173,22 +182,18 @@ def prepare(name, source, destination, count, *, dry_run=False, warmup_count=0):
     )
     if not dry_run:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("w") as handle:
-            for i in range(count):
-                index = i % len(pool) if i < measured_count else len(pool) + i - measured_count
-                # Adapt only the client-facing schema; keep the original prompt text.
-                handle.write(
-                    json.dumps(
-                        dict(
-                            category="conversation",
-                            source_dataset=name,
-                            source_index=index,
-                            turns=[rows[index]],
-                        ),
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                )
+        prepared = []
+        for i in range(count):
+            index = i % len(pool) if i < measured_count else len(pool) + i - measured_count
+            row = {**rows[index], "category": "conversation",
+                   "source_dataset": rows[index].get("source_dataset", name),
+                   "source_index": rows[index].get("source_index", index),
+                   "is_warmup": i >= measured_count}
+            prepared.append(json.dumps(row, ensure_ascii=False) + "\n")
+        content = "".join(prepared)
+        if destination.exists() and destination.read_text() != content:
+            raise ValueError(f"Dataset changed at {destination}; use a new output root")
+        destination.write_text(content)
     return destination
 
 
@@ -422,10 +427,11 @@ def cut_family(name):
 
 def _method(family, options):
     family, policy = cut_family(family)
-    explicit_online = family in ("dflash-cut-online", "dflash-tbo-cut-online")
+    explicit_online = family in ("dflash-cut-online", "dflash-serial-cut-online", "dflash-tbo-cut-online")
     if explicit_online:
         family = family.removesuffix("-online")
-    serial = options.remote_draft and family in ("dflash", "dflash-cut")
+    serial = family.startswith("dflash-serial") or (
+        options.remote_draft and family in ("dflash", "dflash-cut"))
     if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut") or serial:
         model_kind = family.split("-", 1)[0]
         tokens = _draft_tokens(family, options)
@@ -434,7 +440,7 @@ def _method(family, options):
                 f"--{model_kind}-draft-tokens must be >= 2 (draft positions + anchor)"
             )
         online = policy == "cut-feedback" or (explicit_online or options.dflash_online_calibration) and family in (
-            "dflash-tbo-cut", "dflash-cut"
+            "dflash-tbo-cut", "dflash-cut", "dflash-serial-cut"
         )
         period = family in (
             "dflash-tbo-cut", "dspark-tbo-cut"
@@ -445,16 +451,16 @@ def _method(family, options):
                   else family.replace("-", "+")) + ("-online" if online and policy != "cut-feedback" else ""),
             engine="psd",
             execution_mode="psd_serial" if serial else "psd_tbo",
-            # The checkpoint selects rank0 logits or the trained confidence head.
-            draft_algorithm="dspark",
+            # Preserve the unified DeepSpec default; original z-lab DFlash
+            # checkpoints can explicitly request their anchor-input executor.
+            draft_algorithm=(options.psd_dflash_backend or "dspark")
+                if model_kind == "dflash" else "dspark",
             draft_model=(
                 options.dflash_model if model_kind == "dflash" else options.dspark_model
             ),
             draft_tokens=tokens,
             args=("--dcut", "auto" if family.endswith("-cut") else "off")
                  + (("--target-kv-offload-fraction", str(options.target_kv_offload_fraction))
-                    if options.target_kv_offload_fraction and not serial else ())
-                 + (("--target-kv-offload-mode", options.target_kv_offload_mode)
                     if options.target_kv_offload_fraction and not serial else ())
                  + (("--online-calibration",) if online else ())
                  + (("--tbo-cut-objective", "period") if period else ())
@@ -464,8 +470,10 @@ def _method(family, options):
                      "--slo-rescue-extra", str(options.slo_rescue_extra))
                     if policy == "cut-goodput" else ()),
         )
-    if policy != "cut" or explicit_online:
-        raise ValueError("DFlash SLO CUT/online requires a remote --draft-host")
+    if policy != "cut":
+        raise ValueError("SLO CUT requires a serial or TBO method")
+    if explicit_online:
+        options = msgspec.structs.replace(options, dflash_online_calibration=True)
     if family == "sbo_suffix":
         # SBO-suffix owns its auto cut and per-step cap; the worker rejects other modes.
         return Method(
@@ -532,7 +540,7 @@ def select_cut_policy(names, policy):
     selected = []
     for name in names:
         base, _ = cut_family(name)
-        if base.removesuffix("-online") in ("dflash-cut", "dflash-tbo-cut", "dspark-tbo-cut"):
+        if base.removesuffix("-online") in ("dflash-cut", "dflash-serial-cut", "dflash-tbo-cut", "dspark-tbo-cut"):
             variants = tuple(base if variant == "cut" else
                              (base.removesuffix("-online") if variant == "cut-feedback" else base)
                              + "-" + variant.removeprefix("cut-")
@@ -551,7 +559,7 @@ def methods(names, options):
     """Build one Method per family, rejecting obsolete names and duplicate labels."""
     base_names = {cut_family(name)[0].removesuffix("-online") for name in names}
     if options.dflash_online_calibration and not base_names.intersection(
-        {"dflash-cut", "dflash-tbo-cut"}
+        {"dflash-cut", "dflash-serial-cut", "dflash-tbo-cut"}
     ):
         raise ValueError("--dflash-online-calibration requires a DFlash chain CUT method")
     if options.tbo_cut_objective not in (None, "period"):
@@ -582,6 +590,13 @@ def points(methods, datasets, concurrencies):
                 yield dataset, method, concurrency
 
 
+@dataclass(frozen=True)
+class LoadPoint:
+    max_concurrency: int
+    request_rate_rps: float
+    num_requests: int
+
+
 def _shape(concurrency):
     """max_concurrency, request_rate_rps, num_requests for one concurrency level.
 
@@ -597,18 +612,19 @@ def request_count(concurrency):
     return _shape(concurrency)[2]
 
 
-def load_point(concurrency):
+def load_point(concurrency, point=None):
     """The client's --load-points field; `tag` is its filename spelling."""
-    return ":".join(str(value) for value in _shape(concurrency))
+    point = point or LoadPoint(*_shape(concurrency))
+    return f"{point.max_concurrency}:{point.request_rate_rps:g}:{point.num_requests}"
 
 
-def tag(concurrency):
-    c, qps, n = _shape(concurrency)
-    return f"c{c}_qps{qps}_n{n}"
+def tag(concurrency, point=None):
+    point = point or LoadPoint(*_shape(concurrency))
+    return f"c{point.max_concurrency}_qps{point.request_rate_rps:g}_n{point.num_requests}"
 
 
-def point_dir(root, dataset, method, concurrency):
-    return root / dataset / method.name / tag(concurrency)
+def point_dir(root, dataset, method, concurrency, point=None):
+    return root / dataset / method.name / tag(concurrency, point)
 
 
 def summary_path(directory, method):

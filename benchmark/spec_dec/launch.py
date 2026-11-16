@@ -57,6 +57,11 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     local_port: int = 32600
     draft_local_port: int | None = None
     mem_fraction_static: float | None = None
+    chunked_prefill_size: int | None = None
+    psd_target_mem_fraction_static: float | None = None
+    psd_draft_mem_fraction_static: float | None = None
+    psd_prefill_token_budget: int | None = None
+    psd_pending_packet_mib: int | None = None
     startup_timeout: int = 600
     case_timeout: int = 3600
     request_timeout_s: float = 1800
@@ -64,6 +69,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     auto_profile_contexts: tuple[int, ...] = (128, 512, 2048)
     auto_profile_samples: int = 3
     auto_overlap_margin: float = 1.0
+    psd_cost_profile: Path | None = None
     sbo_suffix_verify_cap: int = 0
     sbo_spectre_retry_fail_ratio: str = "auto"
     sbo_spectre_retry_min_count: int = 4
@@ -139,6 +145,24 @@ def gpu_count(method, settings):
     return total if method.engine == "sglang" else total + len(draft_devices(settings))
 
 
+def uses_psd_cost_profile(method):
+    return (method.engine == "psd"
+            and method.execution_mode in ("psd_tbo", "psd_serial")
+            and "--tree-budget" not in method.args
+            and "--dcut" in method.args
+            and method.args[method.args.index("--dcut") + 1] == "auto")
+
+
+def cost_profile_path(method, settings, concurrency):
+    if not uses_psd_cost_profile(method) or settings.psd_cost_profile is None:
+        return None
+    try:
+        return Path(str(settings.psd_cost_profile).format(
+            concurrency=concurrency, method=method.name)).expanduser().resolve()
+    except (KeyError, ValueError) as error:
+        raise ValueError("--psd-cost-profile supports only {concurrency} and {method}") from error
+
+
 def _endpoint(role, settings):
     """Where one role runs. Every single-host / two-host difference lands here."""
     remote = remote_draft(settings)
@@ -167,7 +191,11 @@ def _endpoint(role, settings):
     )
 
 
-def _mem_fraction(engine, settings):
+def _mem_fraction(engine, settings, role=None):
+    if engine == "psd" and role is not None:
+        value = getattr(settings, f"psd_{role}_mem_fraction_static")
+        if value is not None:
+            return value
     if settings.mem_fraction_static is not None:
         return settings.mem_fraction_static
     return MEM_FRACTION[engine]
@@ -213,6 +241,8 @@ def _server_command(method, settings, concurrency):
         str(settings.http_port),
         *method.args,
     ]
+    if settings.chunked_prefill_size is not None:
+        argv += ["--chunked-prefill-size", str(settings.chunked_prefill_size)]
     env = (
         ("CUDA_VISIBLE_DEVICES", settings.gpus),
         *method.env,
@@ -263,6 +293,18 @@ def _quality_args(settings, directory):
 
 
 def _worker_argv(role, endpoint, method, settings, concurrency, directory):
+    # Allocation/calibration runs on the target. Keep the draft protocol
+    # independent of target-only policy names and rescue controls.
+    target_values = {"--cut-policy", "--slo-max-tokens", "--slo-reserve-ratio",
+                     "--slo-rescue-max", "--slo-rescue-extra", "--tbo-cut-objective",
+                     "--target-kv-offload-fraction"}
+    worker_args = []
+    args = iter(method.args)
+    for arg in args:
+        if role == "draft" and arg in target_values:
+            next(args)
+        elif role != "draft" or arg != "--online-calibration":
+            worker_args.append(arg)
     argv = [
         endpoint["python"],
         "-m",
@@ -296,10 +338,10 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--context-capacity",
         str(_context_capacity(settings, method)),
         "--mem-fraction-static",
-        str(_mem_fraction("psd", settings)),
+        str(_mem_fraction("psd", settings, role)),
         "--timeout",
         str(settings.startup_timeout),
-        *method.args,
+        *worker_args,
         "--auto-profile-contexts",
         ",".join(map(str, settings.auto_profile_contexts)),
         "--auto-profile-samples",
@@ -307,6 +349,13 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--auto-overlap-margin",
         str(settings.auto_overlap_margin),
     ]
+    if settings.psd_prefill_token_budget is not None:
+        argv += ["--prefill-token-budget", str(settings.psd_prefill_token_budget)]
+    if settings.psd_pending_packet_mib is not None:
+        argv += ["--pending-packet-mib", str(settings.psd_pending_packet_mib)]
+    profile = cost_profile_path(method, settings, concurrency)
+    if role == "target" and profile is not None:
+        argv += ["--cost-profile", str(profile)]
     if method.execution_mode == "sbo_suffix":
         argv += ["--sbo-suffix-verify-cap", str(settings.sbo_suffix_verify_cap)]
         if role == "target" and settings.acceptance_profile:
@@ -411,10 +460,10 @@ def format_command(command):
 
 
 def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=True,
-                   num_requests=None):
+                   num_requests=None, point=None, seed=1):
     load_point = (
-        sweep.load_point(concurrency)
-        if num_requests is None
+        sweep.load_point(concurrency, point)
+        if point is not None or num_requests is None
         else f"{concurrency}:{max(1, concurrency // 2)}:{num_requests}"
     )
     argv = (
@@ -447,8 +496,10 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         str(settings.warmup_concurrency or concurrency),
         *(("--reset-cut-metrics",) if "--speculative-cut-metrics" in method.args else ()),
         *(("--reset-psd-metrics",) if method.execution_mode in ("psd_tbo", "psd_serial") else ()),
+        *(("--send-slo",) if "--cut-policy" in method.args
+          and method.args[method.args.index("--cut-policy") + 1] in sweep.SLO_CUT_POLICIES else ()),
         "--seed",
-        "1",
+        str(seed),
         "--request-timeout-s",
         str(settings.request_timeout_s),
         "--cooldown-s",

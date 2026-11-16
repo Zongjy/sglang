@@ -31,6 +31,7 @@ import matplotlib.pyplot as plt
 
 STYLES = {
     "AR": dict(color="gray", linestyle="-", marker="x"),
+    "ar-1gpu": dict(color="dimgray", linestyle="--", marker="+"),
     "Standalone": dict(color="tab:blue", linestyle="-", marker="o"),
     "Standalone+SBO-spectre": dict(
         color="tab:blue", linestyle="--", marker="o", markerfacecolor="none"
@@ -56,6 +57,7 @@ STYLES = {
 }
 DATASET_NAMES = {
     "sharegpt": "ShareGPT", "math500": "MATH-500",
+    "swebench": "SWEbench-Lite", "livecodebench": "LiveCodeBench", "arena": "Arena-Hard",
     "humaneval": "HumanEval", "alpaca": "Alpaca", "cnn": "CNN/DailyMail",
     "adaserve": "AdaServe mixed workload",
 }
@@ -85,6 +87,10 @@ def parse_labels(items):
 def style_for(label):
     if label in STYLES:
         return STYLES[label]
+    if "+serial" in label:
+        return dict(style_for(label.replace("+serial", "")), marker="D")
+    if label == "DFlash+SBO-suffix+Cut-auto":
+        return dict(STYLES["dflash+cut"], marker="*")
     if label.endswith("-online"):
         return dict(style_for(label.removesuffix("-online")), marker="P")
     policy = cut_variant(label)
@@ -241,13 +247,13 @@ def load_groups(args):
                 )
                 parsed["request_rate_rps"] = (
                     positive_number(row["request_rate_rps"])
-                    if row.get("request_rate_rps") not in (None, "") else None
+                    if row.get("request_rate_rps") not in (None, "", "inf", "Infinity") else None
                 )
                 parsed["goodput_tok_s"] = (
                     nonnegative_number(row["goodput_tok_s"])
                     if row.get("goodput_tok_s") not in (None, "") else None
                 )
-                for key in ("tpot_p99_s", "ttft_p50_s"):
+                for key in ("tpot_p90_s", "tpot_p99_s", "ttft_p50_s"):
                     parsed[key] = positive_number(row[key]) if row.get(key) else None
                 for key in ("tbt_p90_s", "tbt_p99_s"):
                     parsed[key] = nonnegative_number(row[key]) if row.get(key) not in (None, "") else None
@@ -296,9 +302,8 @@ def save_figure(fig, output_dir, name):
 
 
 def style_concurrency_axis(ax, groups):
-    """One log2 tick per measured load point, shared by the concurrency plots."""
+    """One tick per measured load point, shared by the concurrency plots."""
     ticks = sorted({r["max_concurrency"] for rows in groups.values() for r in rows})
-    ax.set_xscale("log", base=2)
     ax.set_xticks(ticks, [str(x) for x in ticks])
     ax.minorticks_off()
     ax.set_xlabel("Concurrency")
@@ -503,6 +508,7 @@ def plot_goodput(args, datasets, labels):
 def plot_latency(args, datasets, labels):
     for column, ylabel, name in (
         ("tpot_p99_s", "TPOT p99 (ms)", "tpot"),
+        ("tpot_p90_s", "TPOT p90 (ms)", "tpot_p90"),
         ("ttft_p50_s", "TTFT p50 (ms)", "ttft"),
     ):
         plot_load_metric(args, datasets, labels, column, ylabel, name,
@@ -527,7 +533,7 @@ def plot_accept_length(args, datasets, labels):
             for curve_name, curve in load_curves(args, groups, label):
                 rows, values = [], []
                 for row in curve:
-                    value = 1 if label == "AR" else row.get("mean_accept_length")
+                    value = 1 if label in ("AR", "ar-1gpu") else row.get("mean_accept_length")
                     if value not in (None, ""):
                         rows.append(row)
                         values.append(positive_number(value))

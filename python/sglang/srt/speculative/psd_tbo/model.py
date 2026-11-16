@@ -52,7 +52,13 @@ def resolve_checkpoint(path):
 def load_checkpoint_tensor(path, key):
     from safetensors import safe_open
 
-    for shard in sorted(resolve_checkpoint(path).glob("*.safetensors")):
+    checkpoint = resolve_checkpoint(path)
+    if key == "lm_head.weight":
+        config = json.loads((checkpoint / "config.json").read_text())
+        # Qwen3-4B stores the tied output projection as the token embedding.
+        if config.get("tie_word_embeddings", False):
+            key = "model.embed_tokens.weight"
+    for shard in sorted(checkpoint.glob("*.safetensors")):
         with safe_open(shard, framework="pt", device="cpu") as reader:
             if key in reader.keys():
                 return reader.get_tensor(key).to(device="cuda:0", dtype=torch.bfloat16)
@@ -273,11 +279,10 @@ class NativeExecutor:
         # Register shared-slot dependencies BEFORE capturing the full model.
         # Layer copies become graph nodes; Python hooks need not run on replay.
         if not draft:
-            if (getattr(args, "target_kv_offload_mode", "batch") == "layer"
-                    and getattr(args, "target_kv_offload_fraction", 0.)):
-                from .layer_kv_offload import LayerKVOffload
+            if getattr(args, "target_kv_offload_fraction", 0.):
+                from .kv_offload import TargetKVOffload
 
-                self.kv_offload = LayerKVOffload(self, args.target_kv_offload_fraction)
+                self.kv_offload = TargetKVOffload(self, args.target_kv_offload_fraction)
             if optimized:
                 from .cuda_graph import install_target_graph_runner
 
@@ -475,7 +480,7 @@ class NativeExecutor:
                 )
             layout = batch.spec_info.ragged_verify_layout
         result = self.runner.forward(batch)
-        if getattr(self.kv_offload, "layerwise", False):
+        if self.kv_offload is not None:
             self.kv_offload.finish_forward()
         self.last_graph = result.can_run_graph
         self.last_graph_tokens = len(batch.input_ids)
@@ -852,12 +857,10 @@ class TargetExecutor(NativeExecutor):
             )
 
     def enable_kv_offload(self, fraction):
-        from .kv_offload import TargetKVOffload
-
         if not self.execution_optimized or self.tree_enabled:
             raise ValueError("target KV offload requires the optimized chain executor")
         if self.kv_offload is None:
-            self.kv_offload = TargetKVOffload(self, fraction)
+            raise RuntimeError("target KV offload must be installed before graph capture")
         return self.kv_offload
 
     @property

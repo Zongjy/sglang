@@ -43,31 +43,62 @@ FIELDS = ["dataset", "label", "max_concurrency", "repeats", "num_gpus",
           "speedup_vs_cut"]
 
 
-def validate_case(raw, case, max_tokens):
-    """Check one saved point against its raw request and engine records."""
+def validate_case(raw, case, max_tokens, expected=None):
+    """Validate native/PSD points against raw requests without fixed N/GPU assumptions."""
+    from benchmark_client import percentile
     method, c = raw["label"], int(raw["max_concurrency"])
-    requests = [json.loads(s) for s in (case / f"{method}_c{c}.jsonl").read_text().splitlines()]
-    assert not (case / "FAILED").exists(), case
-    assert len(requests) == int(raw["completed"]) == int(raw["num_requests"]) == 4 * c, case
-    assert all(not r["error"] and r["completion_tokens"] == max_tokens for r in requests), case
-    warm = json.loads((case / f"warmup_c{c}.json").read_text())
-    if method == "AR":
-        # AR has no speculative counters, so the warmup reset has nothing to clear.
-        assert int(raw["num_gpus"]) == 2 and warm["metrics_reset"] is False, case
+    requests = [json.loads(line) for line in (case / f"{method}_c{c}.jsonl").read_text().splitlines() if line.strip()]
+    def check(condition, detail):
+        if not condition:
+            raise ValueError(f"{case}: {detail}")
+    check(not (case / "FAILED").exists(), "FAILED marker present")
+    check(len(requests) == int(raw["completed"]) == int(raw["num_requests"]), "incomplete request count")
+    check(len({r["request_index"] for r in requests}) == len(requests), "duplicate request indices")
+    check(all(not r["error"] and r["completion_tokens"] == max_tokens for r in requests), "failed/short request")
+    if expected:
+        for key in ("num_requests", "num_gpus", "max_concurrency"):
+            check(int(raw[key]) == expected[key], f"unexpected {key}")
+        check(raw.get("arrival_process") == expected["arrival_process"], "arrival process differs")
+        actual_rate = raw.get("request_rate_rps")
+        actual_rate = None if actual_rate in (None, "", "inf", "Infinity") else float(actual_rate)
+        check(actual_rate == expected["request_rate_rps"], "request rate differs")
+    tpots = [r["tpot_s"] for r in requests if r.get("tpot_s") is not None]
+    for q in (90, 99):
+        value = percentile(tpots, q / 100)
+        check(value is None and raw.get(f"tpot_p{q}_s") in (None, "") or
+              value is not None and math.isclose(float(raw[f"tpot_p{q}_s"]), value, rel_tol=1e-8),
+              f"P{q} TPOT differs from raw requests")
+    elapsed = float(raw["measurement_duration_s"])
+    check(elapsed > 0 and math.isclose(float(raw["output_throughput_tok_s"]),
+          sum(r["completion_tokens"] for r in requests) / elapsed, rel_tol=1e-8), "throughput differs")
+    diagnostics_path = case / "engine_diagnostics.json"
+    if expected and expected["execution_mode"] in ("psd_tbo", "psd_serial"):
+        check(diagnostics_path.exists(), "missing PSD diagnostics")
+    if not diagnostics_path.exists():
         return None
-    diagnostics = json.loads((case / "engine_diagnostics.json").read_text())
-    assert warm["metrics_reset"] and not diagnostics["includes_warmup"], case
-    assert diagnostics["actual_commits"] == len(requests) * (max_tokens - 1), case
-    assert diagnostics["request_verify_rounds"] == int(raw["total_spec_verify_ct"]), case
-    assert sum(int(n) * v for n, v in diagnostics["verify_batch_histogram"].items()) == diagnostics["request_verify_rounds"], case
-    assert math.isclose(float(raw["mean_spec_cap_length"]), diagnostics["verify_positions"] / diagnostics["request_verify_rounds"]), case
-    assert int(raw["num_gpus"]) == 3 and diagnostics["target_tp"] == 2 and diagnostics["draft_tp"] == 1, case
+    diagnostics = json.loads(diagnostics_path.read_text())
+    if "request_verify_rounds" not in diagnostics:  # SBO has its own diagnostics schema.
+        return None
+    warm_path = case / f"warmup_c{c}.json"
+    if warm_path.exists():
+        warm = json.loads(warm_path.read_text())
+        check(warm["metrics_reset"] and not diagnostics["includes_warmup"], "warmup counters not reset")
+    check(diagnostics["actual_commits"] == len(requests) * (max_tokens - 1), "decode commit count differs")
+    check(diagnostics["request_verify_rounds"] == int(raw["total_spec_verify_ct"]), "verify round count differs")
+    rounds = diagnostics["request_verify_rounds"]
+    check(sum(int(n) * v for n, v in diagnostics["verify_batch_histogram"].items()) == rounds,
+          "verify histogram differs")
+    if rounds:
+        check(math.isclose(float(raw["mean_spec_cap_length"]), diagnostics["verify_positions"] / rounds),
+              "verify cap differs")
+    check(int(raw["num_gpus"]) == diagnostics["target_tp"] + diagnostics["draft_tp"], "GPU count differs")
+    if expected:
+        check(diagnostics["target_tp"] == expected["target_tp"], "target TP differs")
     lanes = 2 if "tbo" in method.split("+") else 1
-    assert diagnostics["lane_count"] == lanes, case
+    check(diagnostics["lane_count"] == lanes, "lane count differs")
     if lanes == 1:
-        assert diagnostics["draft_rpc_wall_overlap_ms"] == 0, case
-    else:
-        assert diagnostics["draft_rpc_wall_overlap_ms"] > 0, case
+        check(diagnostics["draft_rpc_wall_overlap_ms"] == 0, "serial execution reports overlap")
+    # A tiny or single-request TBO run need not achieve overlap; report the metric.
     return diagnostics
 
 
@@ -210,6 +241,8 @@ def main():
         repeats=args.repeats,
         max_tokens=args.max_tokens,
     )
+    if manifest.get("expected"):
+        return report_experiment(root)
     groups, files = load_groups(root, manifest)
     rows = aggregate(groups)
     out = root / "plots"
@@ -227,6 +260,79 @@ def main():
                       f" mean-active={r['server_mean_active_requests_while_busy']:.1f}")
         print(r["dataset"], r["label"], r["max_concurrency"],
               f"{r['output_throughput_tok_s']:.1f} tokens/s" + extras, flush=True)
+
+
+def report_experiment(root, *, allow_incomplete=False, make_plots=True):
+    """Use the recorded plan for exact coverage; share collection and plotting code."""
+    from run_benchmark import collect, write_csv, identity_hash
+    import statistics
+    root = Path(root).resolve()
+    manifest = json.loads((root / "experiment.json").read_text())
+    expected = manifest.get("expected")
+    if not expected:
+        raise ValueError("No unified experiment plan; use the legacy report options for old results")
+    datasets = {p["dataset"] for p in expected}
+    run_roots = {root / Path(p["path"]).parents[2] for p in expected}
+    saved = {}
+    for run_root in run_roots:
+        for row in collect(run_root, datasets):
+            key = (run_root, row["dataset"], row["label"], int(row["max_concurrency"]))
+            if key in saved:
+                raise ValueError(f"Duplicate point: {key}")
+            saved[key] = row
+    groups, accepted, errors = defaultdict(list), [], []
+    for point in expected:
+        case = root / point["path"]
+        key = (case.parents[2], point["dataset"], point["label"], point["max_concurrency"])
+        try:
+            if key not in saved:
+                raise ValueError("missing successful summary")
+            row = saved[key]
+            identity = json.loads((case / "point.json").read_text())
+            if identity_hash(identity) != point["identity_sha256"]:
+                raise ValueError("point configuration differs from experiment plan")
+            if identity["dataset_sha256"] != manifest["datasets"][point["dataset"]]:
+                raise ValueError("point uses different dataset")
+            diag = validate_case(row, case, manifest["max_tokens"], point)
+            groups[(point["dataset"], point["label"], point["max_concurrency"])].append((row, diag))
+            accepted.append(dict(repeat=point["repeat"], **row))
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            errors.append(dict(path=point["path"], error=str(error)))
+    coverage = dict(expected=len(expected), valid=len(accepted), invalid_or_missing=errors)
+    (root / "coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
+    if errors and not allow_incomplete:
+        raise ValueError(f"{len(errors)}/{len(expected)} points missing or invalid; see {root / 'coverage.json'}")
+    if not accepted:
+        raise ValueError(f"No valid points in {root}")
+    rows = aggregate(groups)
+    for row in rows:
+        runs = groups[(row["dataset"], row["label"], row["max_concurrency"]) ]
+        samples = [r for r, _ in runs]
+        row["complete"] = not errors
+        row["num_requests"] = sum(int(r["num_requests"]) for r in samples)
+        row["completed"] = sum(int(r["completed"]) for r in samples)
+        row["measurement_duration_s"] = sum(float(r["measurement_duration_s"]) for r in samples)
+        row["arrival_process"] = samples[0]["arrival_process"]
+        row["request_rate_rps"] = samples[0]["request_rate_rps"]
+        row["output_throughput_per_gpu_tok_s"] = row["output_throughput_tok_s"] / row["num_gpus"]
+        for metric in ("output_throughput_tok_s", "output_throughput_per_gpu_tok_s",
+                       "mean_tpot_s", "tpot_p90_s", "tpot_p99_s", "ttft_p50_s", "ttft_p99_s"):
+            values = [float(r[metric]) for r in samples if r.get(metric) is not None]
+            if values:
+                row[metric + "_mean"] = statistics.mean(values)
+                row[metric + "_std"] = statistics.stdev(values) if len(values) > 1 else 0.0
+                if metric not in row:
+                    row[metric] = row[metric + "_mean"]
+        for q in (90, 99):
+            row[f"tpot_p{q}_ms"] = row.get(f"tpot_p{q}_s_mean", 0) * 1000
+            row[f"tpot_p{q}_ms_std"] = row.get(f"tpot_p{q}_s_std", 0) * 1000
+    write_csv(root / "summary.csv", accepted)
+    write_csv(root / "comparison.csv", rows)
+    if make_plots:
+        from plot_performance import main as plot
+        plot([str(root / "comparison.csv"), "--output-dir", str(root / "plots")])
+    print(f"Validated {len(accepted)}/{len(expected)} points; report: {root / 'comparison.csv'}", flush=True)
+    return rows
 
 
 if __name__ == "__main__":

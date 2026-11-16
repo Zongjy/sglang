@@ -9,22 +9,10 @@ import hashlib
 import json
 import math
 from collections import Counter
-from contextlib import contextmanager
 
 import launch
 import run_benchmark as benchmark
 import sweep
-
-
-@contextmanager
-def load_shape(rate, count):
-    """Use the same load/tag hook as run_remote_cut_compare.sh, then restore it."""
-    previous = sweep._shape
-    sweep._shape = lambda concurrency: (concurrency, rate, count)
-    try:
-        yield
-    finally:
-        sweep._shape = previous
 
 
 def read_trace(path, limit=0):
@@ -56,7 +44,7 @@ def prepare_trace(rows, destination, *, rate, source_rate, slo_ms,
     for index, row in enumerate(rows):
         name = category(row)
         result.append(dict(category="conversation", turns=[row["prompt"]],
-            source_dataset=name, source_index=index,
+            source_dataset=name, source_index=index, is_warmup=False,
             **({"tpot_slo_ms": slo_ms[name]} if tbt_slo_ms is None else {"tbt_slo_ms": tbt_slo_ms}),
             arrival_offset_s=(row["emission_time_ms"] - start) / 1000 * source_rate / rate))
     result.extend(warmup_rows)
@@ -75,10 +63,10 @@ def warmup_prompts(args, measured_rows):
         return []
     source = args.dataset_dir / sweep.DATASETS["alpaca"]
     measured = {row["prompt"].strip() for row in measured_rows}
-    prompts = [p for p in sweep._prompts(source) if p.strip() not in measured]
+    prompts = [p for p in sweep._prompts(source) if (p.get("rendered_prompt") or p.get("turns", [""])[0]).strip() not in measured]
     if args.warmup_requests > len(prompts):
         raise ValueError("Not enough Alpaca warmup prompts outside the replay trace")
-    return [dict(category="conversation", source_dataset="warmup", turns=[prompt])
+    return [dict(prompt, category="conversation", source_dataset="warmup", is_warmup=True)
             for prompt in prompts[-args.warmup_requests:]]
 
 
@@ -100,18 +88,18 @@ def baseline_reference(args, root, settings, dataset_name):
     dataset = sweep.prepare(dataset_name, args.dataset_dir / sweep.DATASETS[dataset_name],
         calibration_root / "datasets" / f"{dataset_name}.jsonl", count + args.warmup_requests,
         warmup_count=args.warmup_requests, dry_run=args.dry_run)
-    run = benchmark.Run(root=calibration_root, launcher=settings, datasets={dataset_name: dataset})
-    with load_shape(1000, count):
-        points = [(dataset_name, reference, 1)]
-        if args.dry_run:
-            print(f"Low-load reference ({dataset_name}): one active AR request, shared by all methods.", flush=True)
-            benchmark.print_plan(run, points)
-            return None, dict(source="planned AR C=1 calibration", **fingerprint)
-        failures = benchmark.run_points(run, points, resume=args.resume)
-        if failures:
-            raise RuntimeError("Low-load AR reference failed: " + "; ".join(failures))
-        directory = sweep.point_dir(calibration_root, dataset_name, reference, 1)
-        summary = json.loads(sweep.summary_path(directory, reference).read_text())[0]
+    run = benchmark.Run(root=calibration_root, launcher=settings, datasets={dataset_name: dataset},
+        request_rate=1000, num_requests=count, psd_gpus=args.psd_gpus, seed=args.seed)
+    points = [(dataset_name, reference, 1)]
+    if args.dry_run:
+        print(f"Low-load reference ({dataset_name}): one active AR request, shared by all methods.", flush=True)
+        benchmark.print_plan(run, points)
+        return None, dict(source="planned AR C=1 calibration", **fingerprint)
+    failures = benchmark.run_points(run, points, resume=args.resume)
+    if failures:
+        raise RuntimeError("Low-load AR reference failed: " + "; ".join(failures))
+    directory = benchmark.directory_for(run, dataset_name, reference, 1)
+    summary = json.loads(sweep.summary_path(directory, reference).read_text())[0]
     if summary["completed"] != count or not summary["mean_tpot_s"]:
         raise RuntimeError("Incomplete low-load reference")
     value = summary["mean_tpot_s"] * 1000
@@ -132,9 +120,6 @@ def run(args, methods):
         print(f"Output length override: {args.max_tokens}; the public artifact uses 256.", flush=True)
     root = args.output_root or sweep.default_root(args.target_model)
     settings = benchmark.launcher_for(args, benchmark.method_options(args))
-    if not args.dry_run:
-        for method in methods:
-            launch.validate(method.engine, settings)
     if args.tbt_slo_ms is None:
         reference_info, slo_ms = {}, {}
         for name in ("humaneval", "alpaca", "cnn"):
@@ -148,47 +133,49 @@ def run(args, methods):
     failures = []
     trace_hash = hashlib.sha256(args.adaserve_trace.read_bytes()).hexdigest()
     for rate in args.request_rates:
-        with load_shape(rate, len(rows)):
-            dataset = root / "datasets" / f"adaserve_rps{rate:g}.jsonl"
-            workload = prepare_trace(rows, dataset, rate=rate, source_rate=args.adaserve_trace_rps,
-                warmup_rows=warmup, dry_run=args.dry_run, tbt_slo_ms=args.tbt_slo_ms, slo_ms=slo_ms)
-            run = benchmark.Run(root=root, launcher=settings, datasets={"adaserve": dataset})
-            points = list(sweep.points(methods, ("adaserve",), args.concurrency))
-            manifest = dict(paper="https://www.cs.cmu.edu/~zhihaoj2/papers/AdaServe_EuroSys26.pdf",
-                trace=str(args.adaserve_trace.resolve()), trace_sha256=trace_hash,
-                source_nominal_rps=args.adaserve_trace_rps, target_rps=rate,
-                timestamp_scale=args.adaserve_trace_rps / rate, **workload,
-                output_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
-                sampling=dict(temperature=args.temperature, top_p=args.top_p, ignore_eos=True),
-                baseline_reference=reference_info,
-                slo_ms=slo_ms,
-                slo_metric="request_mean_tpot",
-                slo_rule=f"each dataset: 1.2 * its own low-load AR TPOT * {args.slo_scale:g}",
-                target_model=args.target_model, draft_model=args.dflash_model,
-                metrics="client average decode TPOT excludes TTFT; Goodput counts all output of passed requests",
-                adaptation="Current model/hardware; artifact intervals rescaled from one shared trace. "
-                           "Client FIFO cap retained; baseline engines do not consume SLO labels. "
-                           "Raw prompts use the existing chat template and prompt truncation.")
-            if args.tbt_slo_ms is not None:
-                manifest.update(
-                    slo_metric="request_p99_tbt",
-                    slo_ms=dict.fromkeys(("humaneval", "alpaca", "cnn"), args.tbt_slo_ms),
-                    slo_rule="per-request nearest-rank P99 TBT <= --tbt-slo-ms",
-                    metrics="Client-visible raw token TBT excludes TTFT; simultaneous tokens have zero spacing. "
-                            "Per-request nearest-rank P99 determines attainment; Goodput counts all output of passed requests.")
-            if args.dry_run:
-                print(json.dumps(manifest, indent=2), flush=True)
-                benchmark.print_plan(run, points)
-                continue
-            for _, method, concurrency in points:
-                directory = sweep.point_dir(root, "adaserve", method, concurrency)
-                directory.mkdir(parents=True, exist_ok=True)
-                path = directory / "workload.json"
-                text = json.dumps(manifest, indent=2) + "\n"
-                if path.exists() and path.read_text() != text:
-                    raise ValueError(f"Experiment settings differ in {path}; use a new --output-root")
-                path.write_text(text)
-            failures.extend(benchmark.run_points(run, points, resume=args.resume))
+        dataset = root / "datasets" / f"adaserve_rps{rate:g}.jsonl"
+        workload = prepare_trace(rows, dataset, rate=rate, source_rate=args.adaserve_trace_rps,
+            warmup_rows=warmup, dry_run=args.dry_run, tbt_slo_ms=args.tbt_slo_ms, slo_ms=slo_ms)
+        run = benchmark.Run(root=root, launcher=settings, datasets={"adaserve": dataset},
+            request_rate=rate, num_requests=len(rows), psd_gpus=args.psd_gpus, seed=args.seed, arrival_process="trace")
+        for method in methods:
+            launch.validate(method.engine, benchmark.settings_for(run, method))
+        points = list(sweep.points(methods, ("adaserve",), args.concurrency))
+        manifest = dict(paper="https://www.cs.cmu.edu/~zhihaoj2/papers/AdaServe_EuroSys26.pdf",
+            trace=str(args.adaserve_trace.resolve()), trace_sha256=trace_hash,
+            source_nominal_rps=args.adaserve_trace_rps, target_rps=rate,
+            timestamp_scale=args.adaserve_trace_rps / rate, **workload,
+            output_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
+            sampling=dict(temperature=args.temperature, top_p=args.top_p, ignore_eos=True),
+            baseline_reference=reference_info,
+            slo_ms=slo_ms,
+            slo_metric="request_mean_tpot",
+            slo_rule=f"each dataset: 1.2 * its own low-load AR TPOT * {args.slo_scale:g}",
+            target_model=args.target_model, draft_model=args.dflash_model,
+            metrics="client average decode TPOT excludes TTFT; Goodput counts all output of passed requests",
+            adaptation="Current model/hardware; artifact intervals rescaled from one shared trace. "
+                       "Client FIFO cap retained; baseline engines do not consume SLO labels. "
+                       "Raw prompts use the existing chat template and prompt truncation.")
+        if args.tbt_slo_ms is not None:
+            manifest.update(
+                slo_metric="request_p99_tbt",
+                slo_ms=dict.fromkeys(("humaneval", "alpaca", "cnn"), args.tbt_slo_ms),
+                slo_rule="per-request nearest-rank P99 TBT <= --tbt-slo-ms",
+                metrics="Client-visible raw token TBT excludes TTFT; simultaneous tokens have zero spacing. "
+                        "Per-request nearest-rank P99 determines attainment; Goodput counts all output of passed requests.")
+        if args.dry_run:
+            print(json.dumps(manifest, indent=2), flush=True)
+            benchmark.print_plan(run, points)
+            continue
+        for _, method, concurrency in points:
+            directory = benchmark.directory_for(run, "adaserve", method, concurrency)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "workload.json"
+            text = json.dumps(manifest, indent=2) + "\n"
+            if path.exists() and path.read_text() != text:
+                raise ValueError(f"Experiment settings differ in {path}; use a new --output-root")
+            path.write_text(text)
+        failures.extend(benchmark.run_points(run, points, resume=args.resume))
     if args.dry_run:
         print("Dry run only." + (" Unmeasured per-dataset SLOs are shown as null until AR calibration."
                                   if args.tbt_slo_ms is None else " P99 TBT evaluation skips C=1 TPOT calibration."), flush=True)

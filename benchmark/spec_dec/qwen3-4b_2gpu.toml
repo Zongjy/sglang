@@ -1,0 +1,87 @@
+# GPU07: DFlash serial and TBO use target GPU0 + draft GPU1, both TP1.
+# AR has no draft model and uses GPU0 + GPU1 with TP2.
+# Input is capped at 1024 tokens; output is exactly 512 with ignore_eos=True.
+# Relative paths resolve against this TOML's directory.
+# Run from /home/liyi/sglang:
+#   .venv/bin/python benchmark/spec_dec/run_benchmark.py prepare --config benchmark/spec_dec/qwen3-4b_2gpu.toml
+#   .venv/bin/python benchmark/spec_dec/run_benchmark.py profile --config benchmark/spec_dec/qwen3-4b_2gpu.toml
+#   .venv/bin/python benchmark/spec_dec/run_benchmark.py run --config benchmark/spec_dec/qwen3-4b_2gpu.toml --resume
+# Full sweeps should keep the same model, placement, fractions and output root.
+[benchmark]
+# methods = ["ar", "dflash-serial", "dflash-serial-cut", "dflash-tbo", "dflash-tbo-cut"]
+# Explicit serial methods keep target and draft on separate GPUs without TBO.
+methods = ["ar", "dflash-serial", "dflash-serial-cut"]
+datasets = ["swebench", "math500", "cnn", "livecodebench", "sharegpt", "arena"]
+concurrency = [32, 64, 96, 128]
+request-rate = "saturated"
+num-requests = 1024
+repeats = 1
+seed = 1
+
+target-model = "Qwen/Qwen3-4B"
+dflash-model = "z-lab/Qwen3-4B-DFlash-b16"
+dflash-draft-tokens = 16
+psd-dflash-backend = "dflash" # The original z-lab checkpoint uses the DFlash executor.
+# Serial and TBO have different batch sizes/schedules and need separate cost tables.
+psd-cost-profile = "results/qwen3-4b_2gpu_1k_in_512_out_cost/{method}_c{concurrency}.json"
+# Prepare with the Qwen3-4B tokenizer in a dedicated 1024-token cache.
+dataset-dir = "dataset/prepared_1k_in_512_out"
+output-root = "results/qwen3-4b_2gpu_1k_in_512_out_serial_baselines"
+
+gpus = "0,1" # Native AR uses both GPUs (TP2).
+psd-gpus = "0" # PSD target stays on GPU0 (TP1); draft stays on GPU1.
+draft-gpus = "1"
+draft-host = "local"
+draft-repo = "/home/liyi/sglang"
+draft-python = "/home/liyi/sglang/.venv/bin/python"
+target-address = "127.0.0.1"
+target-iface = "lo"
+draft-iface = "lo"
+http-port = 31380
+transport-port = 33380
+local-port = 33480
+draft-local-port = 33490
+
+prompt-max-tokens = 1024
+max-tokens = 512
+temperature = 0.0
+top-p = 1.0
+# Both GPU07 workers use a 0.85 static memory budget.
+mem-fraction-static = 0.85
+psd-target-mem-fraction-static = 0.85
+psd-draft-mem-fraction-static = 0.85
+# Keep prefill activations small while reserving enough target KV for C128.
+# This batches whole prompts; it does not truncate or split individual inputs.
+psd-prefill-token-budget = 2048
+# Bound retained target features while waiting for the draft, including prefill.
+psd-pending-packet-mib = 64
+target-kv-offload-fraction = 0.0
+
+warmup-requests = 32
+warmup-max-tokens = 512
+warmup-concurrency = 32
+startup-timeout = 1800
+case-timeout = 7200
+request-timeout-s = 3600
+cooldown-s = 2
+hf-hub-offline = "1"
+auto-profile-contexts = [128, 512, 1024, 1536]
+auto-profile-samples = 3
+
+[prepare]
+seed = 20261111
+max-source-rows = 4096
+# Local raw sources are already cached. Arena is v2.0; LiveCodeBench is release_v6.
+# SWEbench prompts measure serving throughput; this is not an agent patch-solving evaluation.
+[prepare.sources]
+swebench = "dataset/raw/swebench.parquet"
+math500 = "dataset/math500.jsonl"
+cnn = "dataset/CNNDM.jsonl"
+livecodebench = "dataset/raw/livecodebench.jsonl"
+sharegpt = "/home/liyi/.cache/huggingface/hub/datasets--anon8231489123--ShareGPT_Vicuna_unfiltered/snapshots/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json"
+arena = "dataset/raw/arena.jsonl"
+
+[profile]
+# The existing "tbo" profiler handles both remote serial and TBO CUT methods.
+kind = "tbo"
+reuse = true # Reuse only if model, placement, memory budgets and sampling match.

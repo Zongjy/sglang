@@ -70,6 +70,8 @@ def parse_args(argv=None):
     parser.add_argument("--ramp-token-slack", type=int, default=0)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--mem-fraction-static", type=float, default=launch.MEM_FRACTION["sglang"])
+    parser.add_argument("--chunked-prefill-size", type=int,
+                        help="Native prefill token chunk size; -1 disables chunking")
     parser.add_argument("--port", type=int, default=31000)
     parser.add_argument("--startup-timeout", type=int, default=600)
     parser.add_argument("--case-timeout", type=int, default=7200)
@@ -78,6 +80,7 @@ def parse_args(argv=None):
     parser.add_argument("--hf-hub-offline", choices=("0", "1"), default="1")
     parser.add_argument("--output", type=Path,
                         help="New SPS JSON path; default includes draft, target, window, TP, context and a unique UTC timestamp")
+    parser.add_argument("--reuse", action="store_true", help="Validate and reuse an existing complete matching profile")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.draft_tokens < 2:
@@ -90,7 +93,10 @@ def parse_args(argv=None):
         parser.error("--top-p must be in (0, 1]")
     args.two_dimensional = args.two_dimensional or args.fracs is not None or args.verify_caps is not None
     if args.two_dimensional and args.fracs is None and args.verify_caps is None:
-        args.verify_caps = sorted({1, args.draft_tokens, *[2**k for k in range(1, 16) if 2**k < args.draft_tokens]})
+        # A non-power-of-two cap connects B=48/96 graph buckets to the powers-of-two
+        # grid. A disconnected additive fit can predict negative unmeasured costs.
+        args.verify_caps = sorted({1, min(3, args.draft_tokens), args.draft_tokens,
+                                  *[2**k for k in range(1, 16) if 2**k < args.draft_tokens]})
     if any(value < 1 for value in (args.input_len, args.min_steady_steps, args.repeats,
                                   args.startup_timeout, args.case_timeout)):
         parser.error("length, step/repeat counts and timeouts must be positive")
@@ -98,6 +104,8 @@ def parse_args(argv=None):
             or not math.isfinite(args.round_timeout) or args.round_timeout <= 0
             or args.ramp_token_slack < 0):
         parser.error("invalid steady seconds, round timeout or ramp token slack")
+    if args.chunked_prefill_size is not None and (args.chunked_prefill_size == 0 or args.chunked_prefill_size < -1):
+        parser.error("chunked prefill size must be positive or -1")
     if not 0 < args.mem_fraction_static < 1:
         parser.error("--mem-fraction-static must be between 0 and 1")
     devices = [part.strip() for part in args.gpus.split(",")]
@@ -136,6 +144,9 @@ def build_plan(args):
             "--speculative-num-draft-tokens", str(args.draft_tokens),
             # SPS rounds must admit the full requested batch, including tail slots.
             "--min-free-slots-delay", "1",
+            # Leave one request slot for in-flight chunked prefill. Capture
+            # remains capped at max(batch_size); measured rows must still match B.
+            "--cuda-graph-max-bs-decode", str(max(args.batch_size)),
             "--context-length", str(args.input_len + max_tokens + args.draft_tokens + 256),
         ) + ((
             "--speculative-dflash-dcut-mode", "auto",
@@ -153,7 +164,8 @@ def build_plan(args):
         target_model=args.target_model, draft_model=args.draft_model, draft_tokens=args.draft_tokens,
         max_tokens=max_tokens, prompt_max_tokens=args.input_len, gpus=args.gpus,
         python_bin=args.python_bin, sglang_bin=args.sglang_bin, http_port=args.port,
-        mem_fraction_static=args.mem_fraction_static, startup_timeout=args.startup_timeout,
+        mem_fraction_static=args.mem_fraction_static, chunked_prefill_size=args.chunked_prefill_size,
+        startup_timeout=args.startup_timeout,
         case_timeout=args.case_timeout, hf_hub_offline=args.hf_hub_offline,
     )
     profiler = launch.Command(
@@ -183,8 +195,49 @@ def build_plan(args):
     return method, settings, profiler
 
 
-def main():
-    args = parse_args()
+def validate_table(path, *, target_model, draft_model, draft_tokens, target_tp,
+                   batch_sizes, temperature, top_p, input_len=None):
+    """Do not silently use a partial grid or another model/topology's native table."""
+    path = Path(path)
+    table = json.loads(path.read_text())
+    manifest = json.loads(path.with_name(path.name + ".manifest.json").read_text())
+    expected = dict(target_model=target_model, draft_model=draft_model,
+                    verify_num_draft_tokens=draft_tokens, tp_size=target_tp,
+                    ragged_verify_mode="compact")
+    mismatch = {k: (manifest.get(k), v) for k, v in expected.items() if manifest.get(k) != v}
+    if mismatch:
+        raise ValueError(f"Native profile identity mismatch in {path}: {mismatch}")
+    if manifest.get("skipped_cases"):
+        raise ValueError(f"Incomplete profile (skipped cases): {path}")
+    missing = set(batch_sizes) - set(table.get("bs_probes", []))
+    if missing:
+        raise ValueError(f"Profile {path} lacks batch sizes {sorted(missing)}")
+    settings = manifest.get("settings", {})
+    for key, value in dict(temperature=temperature, top_p=top_p, input_len=input_len).items():
+        if value is not None and settings.get(key) != value:
+            raise ValueError(f"Profile {path}: {key}={settings.get(key)}, expected {value}")
+    from sglang.srt.speculative.dspark_components.dspark_sps import SpsAdditiveCostTable
+    fitted = SpsAdditiveCostTable.from_json(path.read_text())
+    grid = sorted(manifest.get("graph_tokens", []))
+    for batch in range(1, max(batch_sizes) + 1):
+        upper = next((m for m in grid if m >= batch * draft_tokens), batch * draft_tokens)
+        for tokens in range(batch, upper + 1):
+            seconds = fitted.step_time(num_reqs=batch, budget=tokens - batch)
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"Profile {path}: non-positive cost at B={batch}, M={tokens}; "
+                                 "reprofile with connected budget probes (include --verify-caps 1,2,3,4,8,16 for W16)")
+    return manifest
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.reuse and args.output.is_file() and not args.dry_run:
+        validate_table(args.output, target_model=args.target_model, draft_model=args.draft_model,
+            draft_tokens=args.draft_tokens, target_tp=len(args.gpus.split(",")),
+            batch_sizes=args.batch_size, temperature=args.temperature, top_p=args.top_p,
+            input_len=args.input_len)
+        print(f"Reusing validated native profile: {args.output}", flush=True)
+        return 0
     work = args.output.with_suffix(".profile")
     paths = [
         args.output, work,
@@ -193,10 +246,10 @@ def main():
         args.output.with_name(args.output.name + ".manifest.json"),
         args.output.with_name(args.output.stem + ".plot.png"),
     ]
-    if any(path.exists() for path in paths):
+    if not args.dry_run and any(path.exists() for path in paths):
         raise FileExistsError(f"Output artifacts already exist; choose a new --output: {args.output}")
     method, settings, profiler = build_plan(args)
-    plan = launch.commands(method, settings, max(args.batch_size), directory=work)
+    plan = launch.commands(method, settings, max(args.batch_size) + 1, directory=work)
     print(f"Output: {args.output}", flush=True)
     print(f"Table binding: target={args.target_model}, draft={args.draft_model}, "
           f"verify_window={args.draft_tokens}, TP={len(args.gpus.split(','))}, context={args.input_len}, "
@@ -224,7 +277,7 @@ def main():
     metadata = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     (work / "args.json").write_text(json.dumps(metadata, indent=2) + "\n")
     # Run server and profiler through the benchmark launcher.
-    with launch.start(method, settings, concurrency=max(args.batch_size), directory=work) as engines:
+    with launch.start(method, settings, concurrency=max(args.batch_size) + 1, directory=work) as engines:
         launch.run_client(profiler, engines, timeout=args.case_timeout, directory=work)
     # The native table stores timing buckets; keep model identity in its manifest.
     # Its existing settings, rounds and conversion details remain intact.
@@ -240,6 +293,11 @@ def main():
         ragged_verify_mode="compact" if args.two_dimensional else "static",
     )
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    if args.two_dimensional:
+        validate_table(args.output, target_model=args.target_model, draft_model=args.draft_model,
+            draft_tokens=args.draft_tokens, target_tp=len(args.gpus.split(",")),
+            batch_sizes=args.batch_size, temperature=args.temperature, top_p=args.top_p,
+            input_len=args.input_len)
 
 
 if __name__ == "__main__":

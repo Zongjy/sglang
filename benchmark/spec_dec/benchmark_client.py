@@ -19,16 +19,11 @@ from pathlib import Path
 
 import httpx
 
+from sweep import LoadPoint
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATASET = ROOT / "dataset" / "sharegpt.jsonl"
 DEFAULT_LOAD_POINTS = "4:2:16,8:4:32,16:8:64,32:16:128,64:32:256,128:64:512"
-
-
-@dataclass(frozen=True)
-class LoadPoint:
-    max_concurrency: int
-    request_rate_rps: float
-    num_requests: int
 
 
 def parse_load_points(value: str) -> list[LoadPoint]:
@@ -38,7 +33,7 @@ def parse_load_points(value: str) -> list[LoadPoint]:
         if len(fields) != 3:
             raise ValueError(f"bad load point {chunk!r}; expected concurrency:qps:num_requests")
         point = LoadPoint(int(fields[0]), float(fields[1]), int(fields[2]))
-        if point.max_concurrency < 1 or point.request_rate_rps <= 0 or point.num_requests < 1:
+        if point.max_concurrency < 1 or math.isnan(point.request_rate_rps) or point.request_rate_rps <= 0 or point.num_requests < 1:
             raise ValueError(f"invalid load point {chunk!r}")
         points.append(point)
     return points
@@ -80,7 +75,7 @@ class RequestResult:
 class PointSummary:
     label: str
     max_concurrency: int
-    request_rate_rps: float
+    request_rate_rps: float | None
     num_requests: int
     completed: int
     measurement_duration_s: float
@@ -252,7 +247,27 @@ def render_chat(tokenizer, user_text: str) -> str:
     )
 
 
-def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer, *, with_metadata=False):
+def render_prompt(tokenizer, messages, max_tokens, *, recent=False):
+    """Cap the final templated prompt, retaining the assistant generation suffix."""
+    text = tokenizer.apply_chat_template(messages, tokenize=False,
+        add_generation_prompt=True, enable_thinking=False)
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    original_tokens = len(ids)
+    if len(ids) > max_tokens:
+        marker = "BENCHMARK_CONTENT_MARKER"
+        template = render_chat(tokenizer, marker)
+        suffix = tokenizer.encode(template.split(marker, 1)[1], add_special_tokens=False)
+        if len(suffix) >= max_tokens:
+            raise ValueError("prompt cap is smaller than the chat generation suffix")
+        ids = ids[-max_tokens:] if recent else ids[:max_tokens - len(suffix)] + suffix
+        text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        while len(tokenizer.encode(text, add_special_tokens=False)) > max_tokens:
+            ids = ids[1:]
+            text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    return text, original_tokens, len(tokenizer.encode(text, add_special_tokens=False))
+
+
+def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer, *, with_metadata=False, warmup=None):
     prompts, metadata = [], []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
@@ -261,24 +276,34 @@ def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer, *, with_met
             row = json.loads(line)
             if row.get("category") != "conversation":
                 continue
-            turns = row.get("turns") or []
-            if not turns or not isinstance(turns[0], str):
+            if warmup is not None and row.get("is_warmup", False) != warmup:
                 continue
-            text = turns[0].strip()
-            ids = tokenizer.encode(text, add_special_tokens=False)
-            if len(ids) > max_tokens:
-                text = tokenizer.decode(ids[:max_tokens], skip_special_tokens=True)
-            if text:
-                prompts.append(render_chat(tokenizer, text))
-                metadata.append({key: row[key] for key in (
-                    "source_dataset", "source_index", "tpot_slo_ms", "tbt_slo_ms", "arrival_offset_s"
-                ) if key in row})
-                labels = [row[key] for key in ("tpot_slo_ms", "tbt_slo_ms") if row.get(key) is not None]
-                if len(labels) > 1 or any(
-                    not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
-                    for value in labels
-                ):
-                    raise ValueError("Use one finite positive TPOT or P99 TBT SLO per request")
+            if isinstance(row.get("rendered_prompt"), str):
+                text = row["rendered_prompt"]
+                size = len(tokenizer.encode(text, add_special_tokens=False))
+                if not text.strip() or not 0 < size <= max_tokens:
+                    raise ValueError(f"Prepared prompt has {size} tokens; limit={max_tokens}")
+                if row.get("prompt_tokens") not in (None, size):
+                    raise ValueError("Prepared prompt tokenizer does not match benchmark tokenizer")
+            else:
+                messages = row.get("messages")
+                if not messages:
+                    turns = row.get("turns") or []
+                    if not turns or not isinstance(turns[0], str) or not turns[0].strip():
+                        continue
+                    messages = [dict(role="user", content=turns[0])]
+                text, _, _ = render_prompt(tokenizer, messages, max_tokens,
+                    recent=row.get("source_dataset") in ("sharegpt", "arena"))
+            labels = [row[key] for key in ("tpot_slo_ms", "tbt_slo_ms") if row.get(key) is not None]
+            if len(labels) > 1 or any(
+                not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
+                for value in labels
+            ):
+                raise ValueError("Use one finite positive TPOT or P99 TBT SLO per request")
+            prompts.append(text)
+            metadata.append({key: row[key] for key in (
+                "source_dataset", "source_index", "tpot_slo_ms", "tbt_slo_ms", "arrival_offset_s"
+            ) if key in row})
             if len(prompts) >= limit:
                 break
     if len(prompts) < limit:
@@ -331,6 +356,8 @@ def arrival_offsets(point, metadata, seed):
                 or any(b < a for a, b in zip(traced, traced[1:]))):
             raise ValueError("trace arrival offsets must be complete, finite, nonnegative and ordered")
         return traced, "trace"
+    if math.isinf(point.request_rate_rps):
+        return [0.0] * point.num_requests, "saturated"
     rng, offset, arrivals = random.Random(seed), 0.0, []
     for _ in range(point.num_requests):
         offset += rng.expovariate(point.request_rate_rps)
@@ -408,6 +435,7 @@ async def run_point(config, point, prompts, metadata=None):
         if verify else None
     )
     slo = slo_metrics(results, duration)
+    summary.request_rate_rps = None if math.isinf(point.request_rate_rps) else point.request_rate_rps
     summary.arrival_process = arrival_process
     summary.slo_requests, summary.slo_attained = slo["requests"], slo["attained"]
     summary.slo_attainment_pct, summary.goodput_tok_s = slo["attainment_pct"], slo["goodput_tok_s"]
@@ -513,7 +541,20 @@ async def main_async(config):
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(config.tokenizer, revision=config.tokenizer_revision, trust_remote_code=True)
     measured_count = max(p.num_requests for p in config.points)
-    prompts, metadata = load_prompts(Path(config.dataset), measured_count + config.warmup_requests, config.prompt_max_tokens, tokenizer, with_metadata=True)
+    path = Path(config.dataset)
+    with path.open() as handle:
+        marked = any("is_warmup" in json.loads(line) for line in handle if line.strip())
+    if marked:
+        prompts, metadata = load_prompts(path, measured_count, config.prompt_max_tokens,
+                                        tokenizer, with_metadata=True, warmup=False)
+        if config.warmup_requests:
+            extra, meta = load_prompts(path, config.warmup_requests, config.prompt_max_tokens,
+                                      tokenizer, with_metadata=True, warmup=True)
+            prompts.extend(extra)
+            metadata.extend(meta)
+    else:
+        prompts, metadata = load_prompts(path, measured_count + config.warmup_requests,
+                                        config.prompt_max_tokens, tokenizer, with_metadata=True)
     if any(row.get("tbt_slo_ms") is not None for row in metadata):
         if config.send_slo:
             raise ValueError("The current SLO-first endpoint consumes mean TPOT, not P99 TBT")

@@ -15,14 +15,9 @@ while (($#)); do
 done
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 export HF_HUB_OFFLINE=1
-mkdir -p "$OUT"
-IFS=, read -ra probes <<< "$BATCHES"
-for B in "${probes[@]}"; do
-  [[ "$B" =~ ^[1-9][0-9]*$ ]] || { echo "Batch sizes must be positive integers" >&2; exit 2; }
-done
 # SPS step cost depends on the running batch, not on benchmark concurrency, so
 # Include small batches reached during Poisson ramp-up and drain.
-"${PYTHON_BIN:-.venv/bin/python}" benchmark/spec_dec/profile_dspark_sps.py \
+"${PYTHON_BIN:-.venv/bin/python}" benchmark/spec_dec/run_benchmark.py profile \
   --target-model Qwen/Qwen3-8B \
   --draft-model z-lab/Qwen3-8B-DFlash-b16 \
   --draft-kind dflash --draft-tokens 16 --2d \
@@ -30,16 +25,4 @@ done
   --batch-size "$BATCHES" --input-len 1024 \
   --min-steady-steps 32 --min-steady-seconds 1 --repeats 3 \
   "${forward[@]}" --output "$OUT/dflash.json"
-if [[ " ${forward[*]} " != *" --dry-run "* ]]; then
-  "${PYTHON_BIN:-.venv/bin/python}" - "$OUT/dflash.json" "$BATCHES" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-table = json.loads(Path(sys.argv[1]).read_text())
-missing = set(map(int, sys.argv[2].split(','))) - set(table["bs_probes"])
-if missing:
-    raise SystemExit(f"Profile is missing batch sizes {sorted(missing)}; inspect the manifest before benchmarking")
-PY
-fi
 echo "Cost table: $OUT/dflash.json"

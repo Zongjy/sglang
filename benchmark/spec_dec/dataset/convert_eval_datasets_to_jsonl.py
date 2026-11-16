@@ -337,3 +337,115 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def source_rows(path):
+    """Read local converted JSONL, cached ShareGPT JSON, or a parquet source."""
+    if path.suffix == ".parquet":
+        import pyarrow.parquet as pq
+        return pq.read_table(path).to_pylist()
+    with path.open("rb") as handle:
+        is_array = handle.read(4096).lstrip().startswith(b"[")
+    if is_array:
+        import msgspec
+        return msgspec.json.decode(path.read_bytes())
+    with path.open() as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def source_messages(name, row):
+    """Reuse the dataset templates above; retain supplied conversation roles."""
+    if "messages" in row:
+        messages = [dict(m) for m in row["messages"]]
+    elif "conversations" in row:
+        roles = {"human": "user", "gpt": "assistant", "system": "system"}
+        messages = [dict(role=roles[t["from"]], content=t["value"])
+                    for t in row["conversations"] if t.get("from") in roles
+                    and isinstance(t.get("value"), str)]
+    elif row.get("turns"):
+        turns = row["turns"]
+        # Legacy turns exports contain user questions, not alternating answers.
+        messages = [dict(role="user", content="\n\n".join(
+            t if isinstance(t, str) else t["content"] for t in turns))]
+    elif name == "arena":
+        messages = [dict(role="user", content=row["prompt"])]
+    else:
+        alias = {"swebench": "swe-bench"}.get(name, name)
+        spec = next((spec for spec in DATASET_SPECS if spec.output_name == alias), None)
+        if spec is None:
+            raise ValueError(f"{name}: use a converted turns/messages JSONL source")
+        messages = [dict(role="user", content="\n\n".join(spec.format_turns(row)))]
+    while messages and messages[-1]["role"] != "user":
+        messages.pop()
+    if not messages or messages[0]["role"] not in ("system", "user"):
+        return []
+    if any(m["role"] not in ("system", "user", "assistant")
+           or not isinstance(m.get("content"), str) for m in messages):
+        raise ValueError(f"{name}: invalid conversation roles/content")
+    return messages
+
+
+def prepare_datasets(args, options):
+    """Generate missing datasets; reuse existing prepared files directly."""
+    import random
+    from benchmark_client import render_prompt
+    import sweep
+
+    unknown = set(options) - {"sources", "seed", "max-source-rows"}
+    if unknown:
+        raise ValueError(f"Unknown prepare keys: {sorted(unknown)}")
+    seed, maximum = options.get("seed", args.seed), options.get("max-source-rows", 4096)
+    if not isinstance(maximum, int) or maximum < 1:
+        raise ValueError("prepare.max-source-rows must be positive")
+    sources = {}
+    for name in args.datasets:
+        destination = args.dataset_dir / sweep.DATASETS[name]
+        if destination.is_file():
+            print(f"reuse {name}: {destination}", flush=True)
+            continue
+        source = Path(options.get("sources", {}).get(name, destination))
+        if not source.is_file():
+            raise FileNotFoundError(f"Missing {name} source: {source}; set [prepare.sources]")
+        if source.resolve() == destination.resolve():
+            raise ValueError(f"prepare source and destination coincide for {name}; set [prepare.sources]")
+        sources[name] = source
+        print(f"prepare {name}: {source} -> {destination}", flush=True)
+    if args.dry_run or not sources:
+        return 0
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(args.target_model, local_files_only=args.hf_hub_offline == "1")
+    args.dataset_dir.mkdir(parents=True, exist_ok=True)
+    for name, source in sources.items():
+        pool = []
+        for index, row in enumerate(source_rows(source)):
+            messages = [] if row.get("rendered_prompt") else source_messages(name, row)
+            if messages or row.get("rendered_prompt"):
+                pool.append((index, row, messages))
+        random.Random(seed).shuffle(pool)
+        if not pool:
+            raise ValueError(f"No usable prompts in {source}")
+        records, sizes, multiround, truncated = [], [], 0, 0
+        for index, row, messages in pool[:maximum]:
+            if row.get("rendered_prompt"):
+                text = row["rendered_prompt"]
+                original = size = len(tokenizer.encode(text, add_special_tokens=False))
+                if not 0 < size <= args.prompt_max_tokens or row.get("prompt_tokens") not in (None, size):
+                    raise ValueError(f"Prepared input has incompatible tokenizer/cap: {source}:{index}")
+            else:
+                text, original, size = render_prompt(tokenizer, messages, args.prompt_max_tokens,
+                                                    recent=name in ("sharegpt", "arena"))
+            source_id = next((row[k] for k in ("source_id", "instance_id", "question_id", "uid", "id") if k in row), index)
+            records.append(dict(category="conversation", source_dataset=name,
+                source_index=index, source_id=str(source_id), rendered_prompt=text, prompt_tokens=size,
+                **{k: row[k] for k in ("tpot_slo_ms", "tbt_slo_ms", "arrival_offset_s") if k in row}))
+            sizes.append(size)
+            multiround += len(messages) > 1
+            truncated += original > args.prompt_max_tokens
+        path = args.dataset_dir / sweep.DATASETS[name]
+        content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records)
+        with path.open("x") as handle:
+            handle.write(content)
+        stats = dict(rows=len(records), min_tokens=min(sizes), max_tokens=max(sizes),
+                     multi_turn_rows=multiround, truncated_rows=truncated)
+        print(f"{name}: {stats}", flush=True)
+    return 0
