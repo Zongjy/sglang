@@ -1,21 +1,19 @@
 # Run on GPU07-R from /home/liyi/sglang. SSH uses GPU07 local key over Tailscale.
 # All local relative paths are relative to THIS TOML file; CLI paths are relative to cwd.
-# prepare/profile/run/report use the same config; CLI flags override this file.
+# profile/run/report use this config; datasets use the shared benchmark defaults.
 [benchmark]
 methods = ["ar", "dflash", "dflash-cut", "dflash-tbo", "dflash-tbo-cut"]
-datasets = ["swebench", "math500", "cnn", "livecodebench", "sharegpt", "arena"]
 concurrency = [32, 64, 96, 128]
 request-rate = "saturated"
-num-requests = 1024
+num-requests = 256
 repeats = 1
 seed = 1
 target-model = "Qwen/Qwen3-8B"
 dflash-model = "z-lab/Qwen3-8B-DFlash-b16"
 dflash-draft-tokens = 16  # Verify window includes the anchor.
-dflash-sps-table = "results/dflash_cost/dflash.json"
-psd-cost-profile = "results/dflash_cost/dflash_tbo_c{concurrency}.json"
-dataset-dir = "dataset/prepared"
-output-root = "results/dflash_benchmark"
+dflash-sps-table = "results/qwen3-8b_111723/cost/dflash.json"
+psd-cost-profile = "results/qwen3-8b_111723/cost/{method}_c{concurrency}.json"
+output-root = "results/qwen3-8b_111723"
 gpus = "0,1"
 draft-gpus = "1"
 draft-host = "liyi@100.64.0.8"  # GPU10-R SSH address; model transport uses IB below.
@@ -30,14 +28,14 @@ http-port = 31180
 transport-port = 32780
 local-port = 32880
 draft-local-port = 32890
-max-tokens = 2048
-prompt-max-tokens = 2048
+max-tokens = 1024
+prompt-max-tokens = 0 # Preserve complete inputs, including the chat template.
+ignore-eos = false
 temperature = 0.0
 top-p = 1.0
-# ignore_eos=True and enable_thinking=False are shared benchmark defaults.
 mem-fraction-static = 0.7
 warmup-requests = 32
-warmup-max-tokens = 2048
+warmup-max-tokens = 1024
 warmup-concurrency = 32
 startup-timeout = 1800
 case-timeout = 7200
@@ -47,19 +45,6 @@ hf-hub-offline = "1"
 # Used by the centralized profile command; run reads the saved per-concurrency tables.
 auto-profile-contexts = [128, 512, 2048]
 auto-profile-samples = 3
-
-[prepare]
-seed = 20261111
-max-source-rows = 4096
-# Local raw sources are already cached. Arena is v2.0; LiveCodeBench is release_v6.
-# SWEbench prompts measure serving throughput; this is not an agent patch-solving evaluation.
-[prepare.sources]
-swebench = "dataset/raw/swebench.parquet"
-math500 = "dataset/math500.jsonl"
-cnn = "dataset/CNNDM.jsonl"
-livecodebench = "dataset/raw/livecodebench.jsonl"
-sharegpt = "/home/liyi/.cache/huggingface/hub/datasets--anon8231489123--ShareGPT_Vicuna_unfiltered/snapshots/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json"
-arena = "dataset/raw/arena.jsonl"
 
 [profile]
 kind = "all"  # Native + TBO; use --kind chain or --kind tbo to profile only one.

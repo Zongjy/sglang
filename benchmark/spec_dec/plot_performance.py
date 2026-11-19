@@ -29,7 +29,17 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+NATIVE_COLOR = "#2a78d6"
+TBO_COLOR = "#eb6834"
+AR_LABELS = ("AR", "AR-1gpu", "AR-2gpu", "ar-1gpu")
+
 STYLES = {
+    # AR baselines stay neutral so the method hues carry the comparison.
+    "AR-2gpu": dict(color="#0b0b0b", linestyle="-", marker="o"),
+    "AR-1gpu": dict(
+        color="#898781", linestyle="--", marker="s", markerfacecolor="none"
+    ),
+    # Legacy labels, kept for older result directories.
     "AR": dict(color="gray", linestyle="-", marker="x"),
     "ar-1gpu": dict(color="dimgray", linestyle="--", marker="+"),
     "Standalone": dict(color="tab:blue", linestyle="-", marker="o"),
@@ -40,16 +50,16 @@ STYLES = {
     "EAGLE3+SBO-spectre": dict(
         color="tab:orange", linestyle="--", marker="s", markerfacecolor="none"
     ),
-    "dflash": dict(color="tab:green", linestyle="-", marker="^"),
+    "dflash": dict(color=NATIVE_COLOR, linestyle="-", marker="^"),
     "dflash+cut": dict(
-        color="tab:green", linestyle="--", marker="^", markerfacecolor="none"
+        color=NATIVE_COLOR, linestyle="--", marker="^", markerfacecolor="none"
     ),
     "dspark": dict(color="tab:brown", linestyle="-", marker="h"),
     "dspark+cut": dict(
         color="tab:brown", linestyle="--", marker="h", markerfacecolor="none"
     ),
     "dflash+tbo+cut": dict(
-        color="tab:green", linestyle=":", marker="v", markerfacecolor="none"
+        color=TBO_COLOR, linestyle=":", marker="v", markerfacecolor="none"
     ),
     "dspark+tbo+cut": dict(
         color="tab:brown", linestyle=":", marker="v", markerfacecolor="none"
@@ -87,10 +97,8 @@ def parse_labels(items):
 def style_for(label):
     if label in STYLES:
         return STYLES[label]
-    if "+serial" in label:
-        return dict(style_for(label.replace("+serial", "")), marker="D")
-    if label == "DFlash+SBO-suffix+Cut-auto":
-        return dict(STYLES["dflash+cut"], marker="*")
+    if label in ("pre_draft", "pre_draft+cut"):
+        return dict(STYLES["dflash+cut" if label.endswith("+cut") else "dflash"], marker="*")
     if label.endswith("-online"):
         return dict(style_for(label.removesuffix("-online")), marker="P")
     policy = cut_variant(label)
@@ -109,10 +117,12 @@ def style_for(label):
     if parts[0] in ("dflash", "dspark") and (budget or parts[1:] == ["tbo"]):
         style = dict(STYLES[parts[0]])
         cut, parallel = "cut" in parts, "tbo" in parts
+        if parts[0] == "dflash" and parallel:
+            style["color"] = TBO_COLOR
         style["linestyle"] = (
             ":" if cut and parallel else "--" if cut else "-." if parallel else "-"
         )
-        style["marker"] = {8: "o", 16: "s", 32: "D"}.get(budget, "P")
+        style["marker"] = {8: "o", 16: "s", 32: "D"}.get(budget, "v")
         if cut:
             style["markerfacecolor"] = "none"
         return style
@@ -364,6 +374,25 @@ def style_load_axis(ax, args, groups):
         ax.set_xlabel("Request rate (requests/s)")
 
 
+GRID_COLUMNS = 3
+
+
+def dataset_axes(datasets, *, panel_width, panel_height, footer_inches=0.0):
+    """Lay dataset panels out in GRID_COLUMNS-wide rows; hide unused cells."""
+    ncols = min(GRID_COLUMNS, len(datasets))
+    nrows = math.ceil(len(datasets) / ncols)
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(panel_width * ncols, panel_height * nrows + footer_inches),
+        squeeze=False,
+    )
+    axes = list(axes.flat)
+    for ax in axes[len(datasets):]:
+        ax.set_visible(False)
+    return fig, axes
+
+
 def plot_throughput_per_gpu(args, datasets, labels):
     batches = sorted(
         {
@@ -373,10 +402,11 @@ def plot_throughput_per_gpu(args, datasets, labels):
             for r in rows
         }
     )
-    fig, axes = plt.subplots(
-        1, len(datasets), figsize=(7.5 * len(datasets), 6.5), squeeze=False
+    footer_inches = 0.65
+    fig, axes = dataset_axes(
+        datasets, panel_width=5.6, panel_height=4.2, footer_inches=footer_inches
     )
-    for ax, (dataset, groups) in zip(axes[0], datasets.items()):
+    for ax, (dataset, groups) in zip(axes, datasets.items()):
         for label in labels:
             rows = groups.get(label, [])
             if not rows:
@@ -406,8 +436,6 @@ def plot_throughput_per_gpu(args, datasets, labels):
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.2)
         ax.spines[["top", "right"]].set_visible(False)
-    footer_inches = 0.65
-    fig.set_size_inches(7.5 * len(datasets), 4.8 + footer_inches)
     height = fig.get_figheight()
     fig.tight_layout(rect=(0, footer_inches / height, 1, 1))
     sources = {
@@ -432,7 +460,7 @@ def plot_throughput_per_gpu(args, datasets, labels):
         ha="center",
         fontsize=8,
     )
-    add_shared_legend(fig, axes[0])
+    add_shared_legend(fig, axes)
     save_figure(fig, args.output_dir, "throughput_per_gpu")
     fields = [
         "dataset",
@@ -459,10 +487,8 @@ def plot_throughput_per_gpu(args, datasets, labels):
 def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
                      zero_origin=True):
     """Draw one saved metric using the common load axis, styles and filters."""
-    fig, axes = plt.subplots(
-        1, len(datasets), figsize=(7 * len(datasets), 5), squeeze=False
-    )
-    for ax, (dataset, groups) in zip(axes[0], datasets.items()):
+    fig, axes = dataset_axes(datasets, panel_width=5.6, panel_height=4.2)
+    for ax, (dataset, groups) in zip(axes, datasets.items()):
         x_column = load_axis(args, groups)
         for label in labels:
             for curve_name, curve in load_curves(args, groups, label):
@@ -482,7 +508,7 @@ def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
             ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
     fig.tight_layout()
-    add_shared_legend(fig, axes[0])
+    add_shared_legend(fig, axes)
     save_figure(fig, args.output_dir, name)
 
 
@@ -524,16 +550,14 @@ def plot_latency(args, datasets, labels):
 
 
 def plot_accept_length(args, datasets, labels):
-    fig, axes = plt.subplots(
-        1, len(datasets), figsize=(7 * len(datasets), 5), squeeze=False
-    )
-    for ax, (dataset, groups) in zip(axes[0], datasets.items()):
+    fig, axes = dataset_axes(datasets, panel_width=5.6, panel_height=4.2)
+    for ax, (dataset, groups) in zip(axes, datasets.items()):
         x_column = load_axis(args, groups)
         for label in labels:
             for curve_name, curve in load_curves(args, groups, label):
                 rows, values = [], []
                 for row in curve:
-                    value = 1 if label in ("AR", "ar-1gpu") else row.get("mean_accept_length")
+                    value = 1 if label in AR_LABELS else row.get("mean_accept_length")
                     if value not in (None, ""):
                         rows.append(row)
                         values.append(positive_number(value))
@@ -551,7 +575,7 @@ def plot_accept_length(args, datasets, labels):
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
     fig.tight_layout()
-    add_shared_legend(fig, axes[0])
+    add_shared_legend(fig, axes)
     save_figure(fig, args.output_dir, "accept_length")
 
 

@@ -105,8 +105,8 @@ class Frontend:
 
         @app.post("/reset_metrics")
         async def reset_metrics():
-            if self.args.execution_mode not in ("psd_tbo", "psd_serial"):
-                raise HTTPException(400, "metrics reset requires psd_tbo or psd_serial")
+            if self.args.execution_mode not in ("psd_tbo", "pre_draft"):
+                raise HTTPException(400, "metrics reset requires psd_tbo or pre_draft")
             return await request_metrics("reset_metrics")
 
         @app.post("/generate")
@@ -141,7 +141,11 @@ class Frontend:
                 not tokens
                 or len(tokens)
                 + limit
-                + max(self.args.block_size, getattr(self.args, "tree_budget", 0))
+                + max(
+                    self.args.block_size,
+                    getattr(self.args, "tree_budget", 0),
+                    getattr(self.args, "pre_draft_query_width", 0),
+                )
                 + (
                     self.args.block_size
                     if self.args.execution_mode == "sbo_spectre"

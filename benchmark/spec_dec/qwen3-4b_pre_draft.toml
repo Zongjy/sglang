@@ -1,0 +1,81 @@
+# GPU07: native methods use GPU0 + GPU1 (TP2).
+# Pre-draft uses target GPU0 and draft GPU1, both TP1.
+# Datasets use the shared benchmark defaults; prepare them once with run_benchmark.py prepare.
+# Relative paths resolve against this TOML's directory.
+# Run from /home/liyi/sglang:
+#   .venv/bin/python benchmark/spec_dec/run_benchmark.py profile --config benchmark/spec_dec/qwen3-4b_pre_draft.toml
+#   .venv/bin/python benchmark/spec_dec/run_benchmark.py run --config benchmark/spec_dec/qwen3-4b_pre_draft.toml --resume
+# Full sweeps should keep the same model, placement, fractions and output root.
+[benchmark]
+# pre_draft and pre_draft+cut use the same DFlash checkpoint.
+methods = ["ar", "dflash", "dflash-cut", "pre_draft", "pre_draft+cut"]
+pre-draft-branches = "auto"
+concurrency = [1, 2, 4, 8, 16]
+request-rate = "saturated"
+num-requests = 64
+repeats = 1
+seed = 1
+
+target-model = "Qwen/Qwen3-4B"
+dflash-model = "z-lab/Qwen3-4B-DFlash-b16"
+dflash-draft-tokens = 16
+psd-dflash-backend = "dflash" # The original z-lab checkpoint uses the DFlash executor.
+# Native CUT uses an SPS table; pre-draft uses per-concurrency stage-cost tables.
+dflash-sps-table = "results/qwen3-4b_pre_draft/cost/dflash.json"
+psd-cost-profile = "results/qwen3-4b_pre_draft/cost/{method}_c{concurrency}.json"
+output-root = "results/qwen3-4b_pre_draft"
+
+gpus = "0,1" # Native AR and DFlash use both GPUs (TP2).
+psd-gpus = "0" # PSD target stays on GPU0 (TP1); draft stays on GPU1.
+draft-gpus = "1"
+draft-host = "local"
+draft-repo = "/home/liyi/sglang"
+draft-python = "/home/liyi/sglang/.venv/bin/python"
+target-address = "127.0.0.1"
+target-iface = "lo"
+draft-iface = "lo"
+http-port = 31380
+transport-port = 33380
+local-port = 33480
+draft-local-port = 33490
+
+prompt-max-tokens = 0 # Preserve complete inputs, including the chat template.
+max-tokens = 1024
+ignore-eos = false
+temperature = 0.0
+top-p = 1.0
+# Native TP2 hosts target + draft together; reserve space for both CUDA graphs.
+mem-fraction-static = 0.80
+# Pre-draft workers are on separate GPUs.
+psd-target-mem-fraction-static = 0.85
+psd-draft-mem-fraction-static = 0.85
+# Keep prefill activations small.
+# This batches whole prompts; it does not truncate or split individual inputs.
+psd-prefill-token-budget = 2048
+# Bound retained target features while waiting for the draft, including prefill.
+psd-pending-packet-mib = 64
+target-kv-offload-fraction = 0.0
+
+warmup-requests = 32
+warmup-max-tokens = 1024
+warmup-concurrency = 0  # Match each measured concurrency.
+startup-timeout = 1800
+case-timeout = 7200
+request-timeout-s = 3600
+cooldown-s = 2
+hf-hub-offline = "1"
+auto-profile-contexts = [128, 512, 1024, 1536]
+auto-profile-samples = 3
+
+[profile]
+# Measure native DFlash CUT and both pre-draft methods; reuse matching tables.
+kind = "all"
+draft-kind = "dflash"
+2d = true
+batch-size = [1, 2, 4, 8, 16]
+verify-caps = [1, 2, 3, 4, 8, 16]
+input-len = 1024
+min-steady-steps = 32
+min-steady-seconds = 1.0
+repeats = 1
+reuse = true

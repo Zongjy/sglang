@@ -74,7 +74,7 @@ def baseline_reference(args, root, settings, dataset_name):
     """AR C=1 mean TPOT, reused across methods and request rates."""
     fingerprint = dict(target_model=args.target_model, target_tp=launch.target_tp(settings), target_gpus=args.gpus,
                        max_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
-                       temperature=args.temperature, top_p=args.top_p,
+                       temperature=args.temperature, top_p=args.top_p, ignore_eos=args.ignore_eos,
                        requests=args.baseline_requests)
     path = root / f"baseline_reference_{dataset_name}.json"
     if path.exists():
@@ -146,7 +146,7 @@ def run(args, methods):
             source_nominal_rps=args.adaserve_trace_rps, target_rps=rate,
             timestamp_scale=args.adaserve_trace_rps / rate, **workload,
             output_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
-            sampling=dict(temperature=args.temperature, top_p=args.top_p, ignore_eos=True),
+            sampling=dict(temperature=args.temperature, top_p=args.top_p, ignore_eos=args.ignore_eos),
             baseline_reference=reference_info,
             slo_ms=slo_ms,
             slo_metric="request_mean_tpot",

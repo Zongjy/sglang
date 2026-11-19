@@ -17,7 +17,15 @@ import msgspec
 BENCH = Path(__file__).resolve().parent
 REPO = BENCH.parents[1]
 
+# Shared workload for every model configuration.
+DEFAULT_DATASETS = ("gsm8k", "math500", "humaneval", "mbpp", "mtbench")
+DEFAULT_DATASET_DIR = BENCH / "dataset" / "prepared_dcut"
+DATASET_PREPARE_SEED = 20261111
+
 DATASETS = dict(
+    gsm8k="gsm8k.jsonl",
+    mbpp="mbpp.jsonl",
+    mtbench="mtbench.jsonl",
     swebench="swebench.jsonl",
     livecodebench="livecodebench.jsonl",
     arena="arena.jsonl",
@@ -27,10 +35,6 @@ DATASETS = dict(
     humaneval="humaneval.jsonl",
     alpaca="alpaca.jsonl",
 )
-
-# Fixed-length decode, as in SBO-spectre (arXiv:2605.08151 E.1): every request emits
-# exactly max_tokens tokens, so all methods run the same number of decode steps.
-IGNORE_EOS = True
 
 FAMILIES = (
     "ar",
@@ -45,13 +49,6 @@ FAMILIES = (
     "dflash-tbo-cut",
     "dflash-tbo-cut-online",
     "dflash-cut-online",
-    "dflash-cut-adaserve",
-    "dflash-cut-greedy",
-    "dflash-cut-feedback",
-    "dflash-cut-goodput",
-    "dflash-cut-online-adaserve",
-    "dflash-cut-online-greedy",
-    "dflash-cut-online-goodput",
     "dflash-tbo-cut-adaserve",
     "dflash-tbo-cut-greedy",
     "dflash-tbo-cut-feedback",
@@ -72,13 +69,11 @@ FAMILIES = (
     "dspark-tree-tbo",
     "dflash-tree-tbo-cut",
     "dspark-tree-tbo-cut",
-    "sbo_suffix",
+    "pre_draft",
+    "pre_draft+cut",
     "sbo_spectre-standalone",
     "sbo_spectre-eagle3",
 )
-# Explicit serial names leave native DFlash independent of the draft host.
-FAMILIES += tuple(name.replace("dflash", "dflash-serial", 1) for name in FAMILIES
-                  if name == "dflash" or name.startswith("dflash-cut"))
 
 _PLAIN_STEMS = {
     "ar": "AR",
@@ -112,7 +107,6 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Global knobs the method table reads; everything else is decided per family."""
 
     standalone_draft_tokens: int = 4
-    remote_draft: bool = False
     eagle3_draft_tokens: int = 4
     standalone_model: str = "Qwen/Qwen3-0.6B"
     eagle3_model: str = "AngelSlim/Qwen3-8B_eagle3"
@@ -204,7 +198,7 @@ def _draft_tokens(family, options):
         return options.standalone_draft_tokens
     if family in ("eagle3", "sbo_spectre-eagle3"):
         return options.eagle3_draft_tokens
-    if family.startswith("dflash") or family == "sbo_suffix":
+    if family.startswith("dflash") or family in ("pre_draft", "pre_draft+cut"):
         return options.dflash_draft_tokens
     if family.startswith("dspark"):
         return options.dspark_draft_tokens
@@ -427,21 +421,17 @@ def cut_family(name):
 
 def _method(family, options):
     family, policy = cut_family(family)
-    explicit_online = family in ("dflash-cut-online", "dflash-serial-cut-online", "dflash-tbo-cut-online")
+    explicit_online = family in ("dflash-cut-online", "dflash-tbo-cut-online")
     if explicit_online:
         family = family.removesuffix("-online")
-    serial = family.startswith("dflash-serial") or (
-        options.remote_draft and family in ("dflash", "dflash-cut"))
-    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut") or serial:
+    if family in ("dflash-tbo", "dspark-tbo", "dflash-tbo-cut", "dspark-tbo-cut"):
         model_kind = family.split("-", 1)[0]
         tokens = _draft_tokens(family, options)
         if tokens < 2:
             raise ValueError(
                 f"--{model_kind}-draft-tokens must be >= 2 (draft positions + anchor)"
             )
-        online = policy == "cut-feedback" or (explicit_online or options.dflash_online_calibration) and family in (
-            "dflash-tbo-cut", "dflash-cut", "dflash-serial-cut"
-        )
+        online = policy == "cut-feedback" or (explicit_online or options.dflash_online_calibration) and family == "dflash-tbo-cut"
         period = family in (
             "dflash-tbo-cut", "dspark-tbo-cut"
         )
@@ -450,7 +440,7 @@ def _method(family, options):
                   + ("+" + policy) if family.endswith("-cut")
                   else family.replace("-", "+")) + ("-online" if online and policy != "cut-feedback" else ""),
             engine="psd",
-            execution_mode="psd_serial" if serial else "psd_tbo",
+            execution_mode="psd_tbo",
             # Preserve the unified DeepSpec default; original z-lab DFlash
             # checkpoints can explicitly request their anchor-input executor.
             draft_algorithm=(options.psd_dflash_backend or "dspark")
@@ -461,7 +451,7 @@ def _method(family, options):
             draft_tokens=tokens,
             args=("--dcut", "auto" if family.endswith("-cut") else "off")
                  + (("--target-kv-offload-fraction", str(options.target_kv_offload_fraction))
-                    if options.target_kv_offload_fraction and not serial else ())
+                    if options.target_kv_offload_fraction else ())
                  + (("--online-calibration",) if online else ())
                  + (("--tbo-cut-objective", "period") if period else ())
                  + (("--cut-policy", policy, "--slo-max-tokens", str(options.slo_max_tokens)) if policy != "cut" else ())
@@ -471,19 +461,18 @@ def _method(family, options):
                     if policy == "cut-goodput" else ()),
         )
     if policy != "cut":
-        raise ValueError("SLO CUT requires a serial or TBO method")
+        raise ValueError("SLO CUT requires a TBO method")
     if explicit_online:
         options = msgspec.structs.replace(options, dflash_online_calibration=True)
-    if family == "sbo_suffix":
-        # SBO-suffix owns its auto cut and per-step cap; the worker rejects other modes.
+    if family in ("pre_draft", "pre_draft+cut"):
         return Method(
-            name="DFlash+SBO-suffix+Cut-auto",
+            name=family,
             engine="psd",
-            execution_mode="sbo_suffix",
+            execution_mode="pre_draft",
             draft_algorithm="dflash",
             draft_model=options.dflash_model,
             draft_tokens=_draft_tokens(family, options),
-            args=("--dcut", "auto"),
+            args=("--dcut", "auto" if family.endswith("+cut") else "off"),
         )
     if family in ("sbo_spectre-standalone", "sbo_spectre-eagle3"):
         algorithm = family.removeprefix("sbo_spectre-")
@@ -540,13 +529,13 @@ def select_cut_policy(names, policy):
     selected = []
     for name in names:
         base, _ = cut_family(name)
-        if base.removesuffix("-online") in ("dflash-cut", "dflash-serial-cut", "dflash-tbo-cut", "dspark-tbo-cut"):
+        if base.removesuffix("-online") in ("dflash-tbo-cut", "dspark-tbo-cut"):
             variants = tuple(base if variant == "cut" else
                              (base.removesuffix("-online") if variant == "cut-feedback" else base)
                              + "-" + variant.removeprefix("cut-")
                              for variant in (CUT_POLICIES if policy == "all" else (policy,)))
         elif "cut" in name.split("-") and policy != "cut":
-            raise ValueError("SLO policies support DFlash chain CUT and DSpark TBO CUT")
+            raise ValueError("SLO policies require DFlash or DSpark TBO CUT")
         else:
             variants = (name,)
         for variant in variants:
@@ -559,7 +548,7 @@ def methods(names, options):
     """Build one Method per family, rejecting obsolete names and duplicate labels."""
     base_names = {cut_family(name)[0].removesuffix("-online") for name in names}
     if options.dflash_online_calibration and not base_names.intersection(
-        {"dflash-cut", "dflash-serial-cut", "dflash-tbo-cut"}
+        {"dflash-cut", "dflash-tbo-cut"}
     ):
         raise ValueError("--dflash-online-calibration requires a DFlash chain CUT method")
     if options.tbo_cut_objective not in (None, "period"):

@@ -8,6 +8,9 @@
 Only accepted drafts and the first *verified* rejection are observations.
 Prediction and observation are paired within one worker decode, before the
 next proposal can overwrite its buffers. No labels cross request reordering.
+
+Refit semantics match SGLang PR #46187 at
+2ea17935a93d4a0443d47ee44626ab5accc6ffe6 (eight slope halvings).
 """
 
 import logging
@@ -65,8 +68,8 @@ def _accumulate(
         accepted = tl.load(correct + r, r < bs, other=0)
         cap = tl.load(verify_lens + r, r < bs, other=1) - 1
         observed = (r < bs) & (pos < cap) & (pos <= accepted)
-        f = tl.load(features + r * GAMMA + pos, r < bs, other=0)
-        p = tl.load(predictions + r * GAMMA + pos, r < bs, other=0)
+        f = tl.load(features + r * GAMMA + pos, observed, other=0)
+        p = tl.load(predictions + r * GAMMA + pos, observed, other=0)
         weight = tl.where(observed, p * (1.0 - p), 0.0)
         resid = tl.where(observed, (pos < accepted).to(tl.float32) - p, 0.0)
         aa += weight * f * f
@@ -107,10 +110,14 @@ def _refit(slope, bias, stats, GAMMA: tl.constexpr, BLOCK: tl.constexpr):
     dw = (g0 - tl.sum(b * g1 / c, 0)) / (a - tl.sum(b * b / c, 0))
     total = tl.sum(n, 0)
     dw *= total / (total + 50.0)
-    dw = tl.where((dw == dw) & (w + dw >= 0.0), dw, 0.0)
+    # Match upstream: saturated fits can overshoot zero on every refit.
+    # Keep the largest positive-slope step reachable in at most eight halvings.
+    for _ in tl.static_range(8):
+        dw = tl.where(w + dw > 0.0, dw, dw * 0.5)
+    dw = tl.where((tl.abs(dw) < float("inf")) & (w + dw > 0.0), dw, 0.0)
     db = (g1 - b * dw) / c
     db *= n / (n + 50.0)
-    db = tl.where(db == db, db, 0.0)
+    db = tl.where(tl.abs(db) < float("inf"), db, 0.0)
     tl.store(slope, w + dw)
     tl.store(bias + pos, tl.load(bias + pos, valid, 0) + db, valid)
     for col in tl.static_range(6):

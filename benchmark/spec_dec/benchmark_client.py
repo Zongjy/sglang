@@ -3,8 +3,8 @@
 
 Requests arrive according to a Poisson process and are admitted through a
 client-side FIFO concurrency cap. Prompts come from converted ShareGPT JSONL,
-are truncated by tokenizer length, and use configurable sampling: fixed-length by
-default, or stopping at EOS with `--no-ignore-eos`.
+keep their full length unless a positive token cap is supplied. Generation stops
+at EOS by default; `--ignore-eos` explicitly requests fixed-length output.
 """
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ class MetricState:
             return None
         return (self.last_token_s - self.first_token_s) / (self.completion_tokens - 1)
 
-    def error(self, expected_tokens: int, ignore_eos: bool = True) -> str | None:
+    def error(self, expected_tokens: int, ignore_eos: bool = False) -> str | None:
         if not self.finished:
             return "stream ended without finish_reason"
         reason = self.finish_reason.get("type") if isinstance(self.finish_reason, dict) else self.finish_reason
@@ -182,7 +182,7 @@ class MetricState:
                 return f"unexpected finish_reason type {reason!r}"
             return None
         # An EOS-stopped request is complete at any length up to the cap.
-        if self.completion_tokens is None or self.completion_tokens > expected_tokens:
+        if self.completion_tokens is None or not 0 < self.completion_tokens <= expected_tokens:
             return f"completion_tokens={self.completion_tokens}, expected at most {expected_tokens}"
         if reason not in ("length", "stop"):
             return f"unexpected finish_reason type {reason!r}"
@@ -248,12 +248,14 @@ def render_chat(tokenizer, user_text: str) -> str:
 
 
 def render_prompt(tokenizer, messages, max_tokens, *, recent=False):
-    """Cap the final templated prompt, retaining the assistant generation suffix."""
+    """Render the full prompt; a positive cap optionally truncates its tokens."""
+    if max_tokens < 0:
+        raise ValueError("prompt cap must be nonnegative (0 means unlimited)")
     text = tokenizer.apply_chat_template(messages, tokenize=False,
         add_generation_prompt=True, enable_thinking=False)
     ids = tokenizer.encode(text, add_special_tokens=False)
     original_tokens = len(ids)
-    if len(ids) > max_tokens:
+    if max_tokens and len(ids) > max_tokens:
         marker = "BENCHMARK_CONTENT_MARKER"
         template = render_chat(tokenizer, marker)
         suffix = tokenizer.encode(template.split(marker, 1)[1], add_special_tokens=False)
@@ -281,7 +283,7 @@ def load_prompts(path: Path, limit: int, max_tokens: int, tokenizer, *, with_met
             if isinstance(row.get("rendered_prompt"), str):
                 text = row["rendered_prompt"]
                 size = len(tokenizer.encode(text, add_special_tokens=False))
-                if not text.strip() or not 0 < size <= max_tokens:
+                if not text.strip() or size < 1 or (max_tokens and size > max_tokens):
                     raise ValueError(f"Prepared prompt has {size} tokens; limit={max_tokens}")
                 if row.get("prompt_tokens") not in (None, size):
                     raise ValueError("Prepared prompt tokenizer does not match benchmark tokenizer")
@@ -457,7 +459,7 @@ async def warmup(config, point, prompts, output):
     report = {
         "requests": len(prompts), "max_tokens": config.warmup_max_tokens,
         "concurrency": concurrency, "temperature": config.temperature,
-        "top_p": config.top_p, "top_k": -1, "metrics_reset": False,
+        "top_p": config.top_p, "top_k": -1, "ignore_eos": config.ignore_eos, "metrics_reset": False,
     }
     started = time.perf_counter()
     async with httpx.AsyncClient(
@@ -473,13 +475,16 @@ async def warmup(config, point, prompts, output):
                     "sampling_params": {
                         "temperature": config.temperature, "top_p": config.top_p,
                         "top_k": -1,
-                        "max_new_tokens": config.warmup_max_tokens, "ignore_eos": True,
+                        "max_new_tokens": config.warmup_max_tokens, "ignore_eos": config.ignore_eos,
                     },
                 })
                 response.raise_for_status()
                 meta = response.json().get("meta_info", {})
-                if meta.get("completion_tokens") != config.warmup_max_tokens:
-                    raise RuntimeError(f"Incomplete warmup request: {meta}")
+                metrics = MetricState()
+                metrics.observe(meta, 0.0)
+                error = metrics.error(config.warmup_max_tokens, config.ignore_eos)
+                if error:
+                    raise RuntimeError(f"Incomplete warmup request: {error}; {meta}")
 
         await asyncio.gather(*(generate(prompt) for prompt in prompts))
         report["wall_seconds"] = time.perf_counter() - started
@@ -595,10 +600,10 @@ def main():
     parser.add_argument(
         "--ignore-eos",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="keep decoding to max_new_tokens instead of stopping at EOS",
     )
-    parser.add_argument("--prompt-max-tokens", type=int, default=2048)
+    parser.add_argument("--prompt-max-tokens", type=int, default=0, help="0 preserves full prompts")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--warmup-requests", type=int, default=4)
@@ -619,6 +624,8 @@ def main():
         parser.error("--top-p must be in (0, 1]")
     if config.warmup_requests < 0 or config.warmup_concurrency < 0 or config.warmup_max_tokens < 1:
         parser.error("invalid warmup request/concurrency/token counts")
+    if config.prompt_max_tokens < 0 or config.max_tokens < 1:
+        parser.error("prompt cap must be nonnegative and output cap must be positive")
     summaries = asyncio.run(main_async(config))
     incomplete = [item for item in summaries if item.completed != item.num_requests]
     if incomplete:

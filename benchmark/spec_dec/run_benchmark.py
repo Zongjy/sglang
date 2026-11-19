@@ -65,7 +65,7 @@ def split(text):
     return tuple(value.strip() for value in text.split(",") if value.strip())
 
 
-def parse_args(argv=None, *, legacy=False, allow_unknown=False):
+def parse_args(argv=None, *, allow_unknown=False):
     parser = argparse.ArgumentParser(description=__doc__)
 
     what = parser.add_argument_group("what to measure")
@@ -74,13 +74,11 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
         default="ar,standalone,eagle3,dflash,dflash-cut",
         help="Comma-separated methods; remote CUT variants accept -online individually",
     )
-    what.add_argument("--datasets", default="sharegpt,math500")
+    what.add_argument("--datasets", default=",".join(sweep.DEFAULT_DATASETS))
     what.add_argument("--request-rate-divisor", type=int, default=4,
                       help="Legacy Poisson default C/divisor; ignored with --request-rate")
     what.add_argument("--repeats", type=int, default=1)
     what.add_argument("--seed", type=int, default=1)
-    what.add_argument("--legacy-remote-methods", action="store_true",
-                      help="Compatibility: interpret dflash[-cut] as remote serial methods")
     what.add_argument("--request-rate", type=lambda v: math.inf if v == "saturated" else float(v),
                       help="Offered requests/s; inf keeps the client concurrency cap saturated")
     what.add_argument("--num-requests", type=int,
@@ -241,8 +239,10 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
     limits.add_argument(
         "--prompt-max-tokens",
         type=int,
-        default=int(os.getenv("PROMPT_MAX_TOKENS", "2048")),
+        default=int(os.getenv("PROMPT_MAX_TOKENS", "0")),
+        help="0 preserves full input prompts; positive values enable truncation",
     )
+    limits.add_argument("--ignore-eos", action=argparse.BooleanOptionalAction, default=False)
     limits.add_argument("--mem-fraction-static", type=float)
     limits.add_argument("--chunked-prefill-size", type=int,
                         help="Native prefill token chunk size; -1 disables chunking; unset uses engine default")
@@ -268,6 +268,10 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
     )
     limits.add_argument("--auto-profile-samples", type=int, default=3)
     limits.add_argument("--auto-overlap-margin", type=float, default=1.0)
+    from sglang.srt.speculative.psd_tbo.pre_draft_budget import parse_branch_setting
+
+    limits.add_argument("--pre-draft-branches", type=parse_branch_setting, default="auto",
+                        help="auto fits the most branches into verify time; an integer fixes the count")
     limits.add_argument("--sbo-spectre-retry-fail-ratio", default="auto")
     limits.add_argument("--sbo-spectre-retry-min-count", type=int, default=4)
     limits.add_argument(
@@ -279,7 +283,7 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
     limits.add_argument("--disable-draft-cuda-graph", action="store_true")
 
     control = parser.add_argument_group("run control")
-    control.add_argument("--dataset-dir", type=Path, default=BENCH / "dataset")
+    control.add_argument("--dataset-dir", type=Path, default=sweep.DEFAULT_DATASET_DIR)
     control.add_argument("--output-root", type=Path, default=os.getenv("OUTPUT_ROOT"))
     control.add_argument("--hf-hub-offline", default=os.getenv("HF_HUB_OFFLINE", "1"))
     control.add_argument(
@@ -297,8 +301,8 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
         parser.error("--request-rate must be positive (inf is allowed)")
     if args.num_requests is not None and args.num_requests < 1:
         parser.error("--num-requests must be positive")
-    if args.repeats < 1 or args.request_rate_divisor < 1 or args.max_tokens < 1 or args.prompt_max_tokens < 1:
-        parser.error("repeat counts, rate divisor and token limits must be positive")
+    if args.repeats < 1 or args.request_rate_divisor < 1 or args.max_tokens < 1 or args.prompt_max_tokens < 0:
+        parser.error("repeat counts, rate divisor and output cap must be positive; prompt cap must be nonnegative")
     if args.repeat_subdir not in ("", "compare"):
         parser.error("repeat-subdir only supports the legacy 'compare' layout")
     args.methods = split(args.methods)
@@ -307,9 +311,6 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
         args.methods = sweep.select_cut_policy(args.methods, args.cut_policy)
     except ValueError as error:
         parser.error(str(error))
-    if (legacy or args.legacy_remote_methods) and args.draft_host not in ("local", "localhost", "127.0.0.1"):
-        args.methods = tuple(name.replace("dflash", "dflash-serial", 1)
-            if name == "dflash" or name.startswith("dflash-cut") else name for name in args.methods)
     if not args.methods or not args.datasets:
         parser.error("methods and datasets must be nonempty")
     if len(set(args.concurrency)) != len(args.concurrency) or len(set(args.datasets)) != len(args.datasets):
@@ -318,6 +319,13 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
         parser.error("--temperature must be finite and nonnegative")
     if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
+    if any(name in ("pre_draft", "pre_draft+cut") for name in args.methods):
+        from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
+
+        try:
+            branch_grid(args.dflash_draft_tokens, args.pre_draft_branches)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.warmup_requests < 0 or args.warmup_concurrency < 0 or args.warmup_max_tokens < 1:
         parser.error("warmup requests/concurrency must be nonnegative and tokens positive")
     if not args.concurrency or any(c < 1 for c in args.concurrency):
@@ -364,7 +372,6 @@ def parse_args(argv=None, *, legacy=False, allow_unknown=False):
 
 def method_options(args):
     return sweep.MethodOptions(
-        remote_draft=False,
         standalone_draft_tokens=args.standalone_draft_tokens,
         eagle3_draft_tokens=args.eagle3_draft_tokens,
         standalone_model=args.standalone_model,
@@ -399,6 +406,35 @@ def method_options(args):
     )
 
 
+def dataset_prompt_capacity(args):
+    """Size PSD buffers from full prepared inputs without truncating requests."""
+    if args.prompt_max_tokens:
+        return args.prompt_max_tokens
+    maximum = 0
+    tokenizer = None
+    from benchmark_client import render_prompt
+    for name in args.datasets:
+        path = args.dataset_dir / sweep.DATASETS[name]
+        if not path.is_file():
+            raise FileNotFoundError(f"Prepare full-length datasets first: {path}")
+        for row in sweep._prompts(path):
+            size = row.get("prompt_tokens")
+            if not isinstance(size, int) or size < 1:
+                if tokenizer is None:
+                    from transformers import AutoTokenizer
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        args.target_model, local_files_only=args.hf_hub_offline == "1")
+                if row.get("rendered_prompt"):
+                    size = len(tokenizer.encode(row["rendered_prompt"], add_special_tokens=False))
+                else:
+                    messages = row.get("messages") or [dict(role="user", content=row["turns"][0])]
+                    _, _, size = render_prompt(tokenizer, messages, 0)
+            maximum = max(maximum, size)
+    if maximum < 1:
+        raise ValueError("No nonempty input prompts found")
+    return maximum
+
+
 def launcher_for(args, options):
     return launch.LaunchSettings(
         target_model=args.target_model,
@@ -406,6 +442,8 @@ def launcher_for(args, options):
         draft_tokens=options.dflash_draft_tokens,
         max_tokens=args.max_tokens,
         prompt_max_tokens=args.prompt_max_tokens,
+        prompt_capacity=dataset_prompt_capacity(args),
+        ignore_eos=args.ignore_eos,
         gpus=args.gpus,
         draft_gpus=args.draft_gpus,
         http_port=args.http_port,
@@ -426,6 +464,7 @@ def launcher_for(args, options):
         auto_profile_samples=args.auto_profile_samples,
         auto_overlap_margin=args.auto_overlap_margin,
         psd_cost_profile=args.psd_cost_profile,
+        pre_draft_branches=args.pre_draft_branches,
         sbo_spectre_retry_fail_ratio=args.sbo_spectre_retry_fail_ratio,
         sbo_spectre_retry_min_count=args.sbo_spectre_retry_min_count,
         sbo_spectre_eagle_feature_policy=args.sbo_spectre_eagle_feature_policy,
@@ -494,7 +533,7 @@ def run_point(run, dataset, method, concurrency, directory):
             dataset=run.datasets[dataset],
             concurrency=concurrency,
             directory=directory,
-            ignore_eos=sweep.IGNORE_EOS,
+            ignore_eos=settings.ignore_eos,
             point=load_for(run, concurrency), seed=run.seed,
         )
         with (directory / "command.sh").open("a") as handle:
@@ -502,7 +541,7 @@ def run_point(run, dataset, method, concurrency, directory):
         launch.run_client(
             client, engines, timeout=settings.case_timeout, directory=directory
         )
-        if method.execution_mode in ("psd_tbo", "psd_serial", "sbo_spectre"):
+        if method.execution_mode in ("psd_tbo", "pre_draft", "sbo_spectre"):
             capture_diagnostics(engines.url, directory)
         if method.engine == "sglang" and method.draft_algorithm in ("dflash", "dspark"):
             capture_dspark_info(engines.url, directory)
@@ -553,7 +592,7 @@ def print_plan(run, points):
                 dataset=run.datasets[dataset],
                 concurrency=concurrency,
                 directory=directory,
-                ignore_eos=sweep.IGNORE_EOS,
+                ignore_eos=run.launcher.ignore_eos,
                 point=load_for(run, concurrency), seed=run.seed,
             ),
         ]
@@ -572,13 +611,14 @@ def run_points(run, points, *, resume):
         if identity_path.exists() and json.loads(identity_path.read_text()) != fingerprint:
             raise ValueError(f"Point configuration changed: {directory}; use a new output root")
         if resume and sweep.done(directory, method) and identity_path.exists():
-            from summarize_remote_cut_compare import validate_case
+            from report import validate_case
             try:
                 rows = json.loads(sweep.summary_path(directory, method).read_text())
                 if len(rows) != 1:
                     raise ValueError("expected one load point per directory")
                 validate_case(rows[0], directory, run.launcher.max_tokens,
-                              point_record(run, dataset, method, concurrency))
+                              point_record(run, dataset, method, concurrency),
+                              ignore_eos=run.launcher.ignore_eos)
             except (ValueError, KeyError, TypeError, OSError) as error:
                 print(f"rerun invalid point: {directory}: {error}", flush=True)
             else:
@@ -715,7 +755,7 @@ def point_identity(run, dataset, method, concurrency):
         profiles[str(profile)] = file_hash(profile)
     return json_value(dict(schema=1, dataset=dataset,
         dataset_sha256=file_hash(run.datasets[dataset]), method=method, launcher=settings,
-        profiles=profiles, load=vars(load_for(run, concurrency)), seed=run.seed, ignore_eos=sweep.IGNORE_EOS))
+        profiles=profiles, load=vars(load_for(run, concurrency)), seed=run.seed, ignore_eos=settings.ignore_eos))
 
 
 def config_values(argv):
@@ -752,6 +792,8 @@ def cli_values(options):
         if isinstance(value, bool):
             if value:
                 result.append(flag)
+            elif key == "ignore-eos":
+                result.append("--no-ignore-eos")
         elif isinstance(value, list):
             result.extend((flag, ",".join(map(str, value))))
         elif isinstance(value, (str, int, float)):
@@ -803,8 +845,15 @@ def validate_psd_profile(profile, method, settings, concurrency):
         draft_algorithm=method.draft_algorithm,
         block_size=method.draft_tokens or settings.draft_tokens,
         target_tp=launch.target_tp(settings), execution_mode=method.execution_mode,
-        microbatch=concurrency if method.execution_mode == "psd_serial" else (concurrency + 1) // 2,
+        microbatch=concurrency if method.execution_mode == "pre_draft" else (concurrency + 1) // 2,
         context_capacity=launch._context_capacity(settings, method))
+    if method.execution_mode == "pre_draft":
+        from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
+
+        grid = branch_grid(expected["block_size"], settings.pre_draft_branches)
+        expected.update(pre_draft_branches=settings.pre_draft_branches,
+                        pre_draft_branch_grid=grid,
+                        draft_query_width=expected["block_size"] * (grid[-1] + 1))
     flag = "--target-kv-offload-fraction"
     fraction = float(method.args[method.args.index(flag) + 1]) if flag in method.args else 0.
     if fraction or "target_kv_offload_fraction" in profile:
@@ -825,10 +874,10 @@ def validate_psd_profile(profile, method, settings, concurrency):
 def profile_psd(args, *, reuse):
     # Do not construct native CUT methods here: their table may not exist yet.
     names = [name for name in args.methods
-             if ("-tbo" in name or "-serial" in name) and "tree" not in name]
-    methods = [m for m in sweep.methods(names, method_options(args)) if launch.uses_psd_cost_profile(m)]
+             if name in ("pre_draft", "pre_draft+cut") or ("-tbo" in name and "tree" not in name)]
+    methods = [m for m in sweep.methods(names, method_options(args)) if launch.uses_psd_cost_profile(m, args.pre_draft_branches)]
     if not methods:
-        print("No remote chain CUT methods selected for profiling.", flush=True)
+        print("No remote CUT methods selected for profiling.", flush=True)
         return 0
     run = Run(root=Path(), datasets={}, launcher=launcher_for(args, method_options(args)),
               psd_gpus=args.psd_gpus)
@@ -954,6 +1003,7 @@ def execute(args, *, legacy=False):
         print(f"{len(expected)} points ({args.repeats} repetitions); output={run.root}", flush=True)
         return 0
     manifest = dict(schema=1, max_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
+        ignore_eos=args.ignore_eos,
         warmup_requests=args.warmup_requests, expected=expected,
         resolved_args=json_value({k: v for k, v in vars(args).items() if k not in ("resume", "dry_run", "no_plot")}),
         datasets={k: file_hash(v) for k, v in run.datasets.items()})
@@ -975,7 +1025,7 @@ def execute(args, *, legacy=False):
         print(f"FAILED: {failure}", file=sys.stderr)
     if failures:
         return 1
-    from summarize_remote_cut_compare import report_experiment
+    from report import report_experiment
     report_experiment(run.root, allow_incomplete=False, make_plots=not args.no_plot)
     return 0
 
@@ -999,10 +1049,10 @@ def main(argv=None):
             parser.add_argument("--allow-incomplete", action="store_true")
             parser.add_argument("--no-plot", action="store_true")
             args = parser.parse_args(remaining)
-            from summarize_remote_cut_compare import report_experiment
+            from report import report_experiment
             report_experiment(args.output_root, allow_incomplete=args.allow_incomplete, make_plots=not args.no_plot)
             return 0
-        args = parse_args(cli_values(benchmark) + remaining, legacy=command is None)
+        args = parse_args(cli_values(benchmark) + remaining)
         if command == "prepare":
             from dataset.convert_eval_datasets_to_jsonl import prepare_datasets
             return prepare_datasets(args, config.get("prepare", {}))

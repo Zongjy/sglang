@@ -1,4 +1,4 @@
-"""Paired cache-reuse probes on real prompts, before serving any requests."""
+"""Compare precomputed and fresh DFlash proposals on the same verified prefix."""
 
 import json
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from .acceptance import AcceptanceCalibration
+from .pre_draft import pre_draft_packet, select_branch, top_boundaries
 from .sbo import CandidateWindow, padded
 
 
@@ -50,14 +51,17 @@ def probe(executor, client, args, rank, shared):
     """
     calibration = AcceptanceCalibration()
     report = dict(
-        format="sbo_suffix_quality_v1",
-        correction="absolute-position rebase and true bonus; no DFlash logit correction",
+        format="pre_draft_quality_v1",
+        correction="select the accepted anchor branch and install the true bonus",
         cut=args.quality_cut,
         model=args.model,
         draft_model=args.draft_model,
         block_size=args.block_size,
         steps_per_prompt=args.quality_steps,
         greedy_prefix_checks=0,
+        branch_hits=0,
+        branch_misses=0,
+        pre_draft_branches=args.pre_draft_branches,
         datasets=[],
     )
     window = args.block_size
@@ -65,8 +69,7 @@ def probe(executor, client, args, rank, shared):
         methods, groups = {}, {}
 
         def record(name, candidate, kept, committed):
-            # Group every method by the SAME stale candidate's state so fresh
-            # vs rebase remains a paired comparison even after a mismatch.
+            # Use the same branch's bonus-match label for both methods.
             keys = [
                 name,
                 f"{name}/{'mismatch' if candidate.repaired else 'match'}/shift{candidate.offset}",
@@ -80,14 +83,15 @@ def probe(executor, client, args, rank, shared):
                 row["accepted"] += committed - 1
                 row["verified"] += kept
 
-        def draft(batch):
+        def rpc(packet, tensors):
             payload = None
             if rank == 0:
-                response, values = client.submit(
-                    batch["packet"], batch["tensors"]
-                ).result()
+                response, values = client.submit(packet, tensors).result()
                 payload = (response["confidence"], values["candidates"].cpu().tolist())
-            scores, rows = shared(payload, rank)
+            return shared(payload, rank)
+
+        def draft(batch):
+            scores, rows = rpc(batch["packet"], batch["tensors"])
             return [
                 CandidateWindow(tuple(row), tuple(score))
                 for row, score in zip(rows, scores)
@@ -102,68 +106,54 @@ def probe(executor, client, args, rank, shared):
         for start in range(0, len(prompts), args.microbatch):
             selected = prompts[start : start + args.microbatch]
             batch = executor.prefill(list(range(len(selected))), selected)
-            carry = None
-            for step in range(args.quality_steps):
+            for _ in range(args.quality_steps):
                 fresh = draft(batch)
-                starts = [len(x) for x in batch["output"]]
-                anchor = batch["bonus"].cpu().tolist()
-                stage = carry or fresh
-                verify(
-                    batch, stage, [min(args.quality_cut, len(c.tokens)) for c in stage]
+                boundaries = [
+                    top_boundaries(calibration.survival(c), args.quality_cut, args.pre_draft_branch_grid[-1])
+                    for c in fresh
+                ]
+                anchors = torch.tensor(
+                    [padded(c.tokens[:max(positions)], window, 0)
+                     for c, positions in zip(fresh, boundaries)],
+                    device=executor.device, dtype=torch.int64,
                 )
-                stale, strict = [], []
-                for i, candidate in enumerate(fresh):
-                    generated = batch["output"][i][starts[i] :]
-                    inputs, bonus = [anchor[i]] + generated[:-1], generated[-1]
-                    fallback = CandidateWindow((bonus,), ())
-                    stale.append(candidate.advance(inputs, bonus) or fallback)
-                    strict.append(
-                        candidate.advance(inputs, bonus, strict=True) or fallback
+                packet, tensors = pre_draft_packet(
+                    batch["packet"], batch["tensors"], anchors, boundaries,
+                )
+                scores, rows = rpc(packet, tensors)
+                stage = verify(batch, fresh, [args.quality_cut] * len(fresh))
+                precomputed = [
+                    select_branch(row, score, positions, n, output[-1])
+                    for row, score, positions, n, output in zip(
+                        rows, scores, boundaries, stage["per_request_commits"], batch["output"]
                     )
+                ]
                 refreshed = draft(batch)
-                # Rebase vs fresh uses identical lengths, including graph shape.
-                budget = [min(len(c.tokens), window // 2) for c in stale]
-                stale_batch, strict_batch = clone_batch(batch), clone_batch(batch)
-                stale_result = verify(stale_batch, stale, budget)
-                strict_result = verify(
-                    strict_batch,
-                    strict,
-                    [min(n, len(c.tokens)) for n, c in zip(budget, strict)],
-                )
+                report["branch_hits"] += sum(c is not None for c in precomputed)
+                report["branch_misses"] += sum(c is None for c in precomputed)
+                effective = [c or fresh for c, fresh in zip(precomputed, refreshed)]
+                budget = [args.quality_cut] * len(fresh)
+                shadow = clone_batch(batch)
+                pre_result = verify(shadow, effective, budget)
                 base_lengths = list(map(len, batch["output"]))
-                base_bonus = batch["bonus"].cpu().tolist()
                 fresh_result = verify(batch, refreshed, budget)
-                carry = []
-                for i, (old, new, aligned) in enumerate(zip(stale, refreshed, strict)):
+                for i, (old, new) in enumerate(zip(effective, refreshed)):
                     for name, candidate, result in (
-                        ("rebase", old, stale_result),
+                        ("pre_draft", old, pre_result),
                         ("fresh", new, fresh_result),
-                        ("strict", aligned, strict_result),
                     ):
-                        record(
-                            name,
-                            old,
-                            result["per_request_keep"][i],
-                            result["per_request_commits"][i],
-                        )
-                    for candidate, result in ((old, stale_result), (new, fresh_result)):
-                        calibration.observe(
-                            candidate,
-                            result["per_request_keep"][i],
-                            result["per_request_commits"][i],
-                        )
-                    a = stale_batch["output"][i][base_lengths[i] :]
+                        kept = result["per_request_keep"][i]
+                        committed = result["per_request_commits"][i]
+                        record(name, old, kept, committed)
+                        calibration.observe(candidate, kept, committed)
+                    a = shadow["output"][i][base_lengths[i] :]
                     b = batch["output"][i][base_lengths[i] :]
                     common = min(len(a), len(b))
                     if a[:common] != b[:common]:
                         raise RuntimeError(
-                            "rebased and fresh verification disagree on greedy output"
+                            "precomputed and fresh verification disagree on greedy output"
                         )
                     report["greedy_prefix_checks"] += 1
-                    carry.append(
-                        new.advance([base_bonus[i]] + b[:-1], b[-1])
-                        or CandidateWindow((b[-1],), ())
-                    )
             if rank == 0:
                 print(
                     json.dumps(

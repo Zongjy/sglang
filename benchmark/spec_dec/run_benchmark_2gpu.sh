@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
-METHODS=ar,dflash,dflash-cut,dspark,dspark-cut,dflash-tbo-cut,dspark-tbo-cut,sbo_suffix
+METHODS=ar,dflash,dflash-cut,dspark,dspark-cut,dflash-tbo-cut,dspark-tbo-cut,pre_draft,pre_draft+cut
 # Historical bare method names at the start remain accepted; --methods also works.
 if (($#)) && [[ "$1" != -* ]]; then
   names=()

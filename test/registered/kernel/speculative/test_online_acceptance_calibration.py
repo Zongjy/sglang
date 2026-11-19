@@ -95,7 +95,11 @@ class TestOnlineAcceptanceCalibration(unittest.TestCase):
         g = x.T @ residual
         full_step = torch.linalg.solve(h, g)
         dw = full_step[0] * counts.sum() / (counts.sum() + 50)
-        if 0.5 + dw < 0:
+        for _ in range(8):
+            if 0.5 + dw > 0:
+                break
+            dw *= 0.5
+        if not torch.isfinite(dw) or 0.5 + dw <= 0:
             dw = torch.tensor(0.0, dtype=torch.float64)
         db = (g[1:] - h[1:, 0] * dw) / h.diag()[1:]
         db *= counts / (counts + 50)
@@ -136,6 +140,61 @@ class TestOnlineAcceptanceCalibration(unittest.TestCase):
             torch.zeros(1, dtype=torch.int32, device="cuda"),
             torch.ones(1, dtype=torch.int32, device="cuda"),
         )
+
+    def test_cpu_gpu_backtracking_and_nonfinite_steps_agree(self):
+        import numpy as np
+        from sglang.srt.speculative.psd_tbo.online_calibration import (
+            OnlineAcceptanceCalibrator as CPUCalibrator,
+        )
+
+        for gradient, expected in [(-2., .25), (-1.e6, .5),
+                                   (float("inf"), .5), (float("nan"), .5)]:
+            cpu = CPUCalibrator(1)
+            gpu = OnlineAcceptanceCalibrator(1, "cuda")
+            cpu.stats[:] = [[.999, 0., .999, gradient, .2, 50.]]
+            gpu.stats.copy_(torch.tensor(cpu.stats, device="cuda", dtype=torch.float32))
+            with np.errstate(invalid="ignore"):
+                cpu._refit()
+            gpu._refit()
+            self.assertAlmostEqual(cpu.slope, expected)
+            self.assertAlmostEqual(gpu.slope.item(), expected, places=5)
+            torch.testing.assert_close(
+                gpu.intercepts.cpu(), torch.tensor(cpu.intercepts, dtype=torch.float32)
+            )
+            self.assertEqual(torch.count_nonzero(gpu.stats).item(), 0)
+
+    def test_cpu_gpu_saturated_fit_recovers(self):
+        import numpy as np
+        from sglang.srt.speculative.psd_tbo.online_calibration import (
+            OnlineAcceptanceCalibrator as CPUCalibrator,
+        )
+
+        cpu = CPUCalibrator(1)
+        gpu = OnlineAcceptanceCalibrator(1, "cuda")
+        cpu.slope = 3.
+        gpu.slope.fill_(3.)
+        cpu.REFIT_INTERVAL = gpu.REFIT_INTERVAL = 1
+        rng = np.random.default_rng(41)
+        for _ in range(10):
+            x = rng.normal(size=(4096, 1)) * 2
+            q = 1 / (1 + np.exp(-x))
+            accepted = (rng.random(4096) < 1 / (1 + np.exp(-x[:, 0] + .2))).astype(int)
+            cpu.predict(q)
+            gpu.predict(torch.tensor(np.log(q), device="cuda", dtype=torch.float32))
+            cpu.observe(accepted + 1, np.full(4096, 2))
+            gpu.observe(torch.tensor(accepted, device="cuda", dtype=torch.int32),
+                        torch.full((4096,), 2, device="cuda", dtype=torch.int32))
+            self.assertAlmostEqual(gpu.slope.item(), cpu.slope, places=4)
+        self.assertLess(abs(gpu.slope.item() - 1.), .15)
+
+    def test_unobserved_features_do_not_contaminate_statistics(self):
+        c = OnlineAcceptanceCalibrator(3, "cuda")
+        c.predict(torch.zeros((1, 3), device="cuda"))
+        c._pending[0].fill_(float("nan"))
+        c._pending[1].fill_(float("nan"))
+        c.observe(torch.zeros(1, device="cuda", dtype=torch.int32),
+                  torch.ones(1, device="cuda", dtype=torch.int32))
+        self.assertEqual(torch.count_nonzero(c.stats).item(), 0)
 
     def test_empty_and_extreme_probabilities_are_finite(self):
         c = OnlineAcceptanceCalibrator(3, "cuda")

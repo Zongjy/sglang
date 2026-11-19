@@ -126,15 +126,15 @@ class RemoteDraftClient:
         self.closed = False
         self.profile_rpc = os.getenv("SGLANG_PSD_PROFILE_RPC", "0") == "1"
 
-    def submit(self, metadata, tensors):
+    def submit(self, metadata, tensors, *, plan_response=None):
         if self.closed:
             raise RuntimeError("remote drafter client is closed")
         # The caller owns/must retain an immutable packet until completion.
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.channel.device))
-        return self.executor.submit(self._exchange, metadata, tensors, ready)
+        return self.executor.submit(self._exchange, metadata, tensors, ready, plan_response)
 
-    def _exchange(self, metadata, tensors, ready):
+    def _exchange(self, metadata, tensors, ready, plan_response):
         torch.cuda.set_device(self.channel.device)
         if self.socket is None:
             self.socket = self.context.socket(zmq.REQ)
@@ -179,6 +179,12 @@ class RemoteDraftClient:
                 draft_process_ms=response.pop("draft_process_ms", None),
                 download_ms=timing[2].elapsed_time(timing[3]),
             )
+        if plan_response is not None:
+            # Run on the RPC thread while the target thread verifies the other lane.
+            # Keep the measured RPC duration independent of CPU planning.
+            response["cut_plan_start_ns"] = time.monotonic_ns()
+            response["cut_decision"] = plan_response(response)
+            response["cut_plan_end_ns"] = time.monotonic_ns()
         return response, values
 
     def close(self):

@@ -38,7 +38,7 @@ class CostModel:
     def __init__(self, profile):
         if profile.get("format") != PROFILE_FORMAT:
             raise ValueError(
-                "auto requires a PSD stage-cost profile; original serial SPS tables are incompatible"
+                "auto requires a PSD stage-cost profile"
             )
         self.profile = profile
         self.scales = {}
@@ -167,24 +167,23 @@ class CostModel:
         historical reference: maximize MAT/V subject to V>=margin*D.
         TBO's standard 'tbo_period' uses the SAME contention model but has
         no V>=D feasibility restriction.
-        Serial execution uses MAT/(V+D), with the independent measured draft RPC.
         """
         selection_started = time.perf_counter() if slo is not None else None
         bs = len(confidence)
         if (
-            objective not in ("verify", "tbo_period", "period", "serial")
+            objective not in ("verify", "tbo_period", "period")
             or not math.isfinite(overhead_ms)
             or overhead_ms < 0
         ):
             raise ValueError("invalid auto objective or overhead")
-        if objective in ("period", "serial") and peer is None:
+        if objective == "period" and peer is None:
             raise ValueError("pipeline period requires a draft geometry")
         if survival is not None and len(survival) != bs:
             raise ValueError("invalid survival rows")
         if not bs or len(limits) != bs or any(n < 1 for n in limits):
             raise ValueError("invalid request lengths for auto")
-        if slo is not None and (len(slo) != bs or objective not in ("serial", "tbo_period")):
-            raise ValueError("SLO allocation requires matching chain serial/TBO request states")
+        if slo is not None and (len(slo) != bs or objective != "tbo_period"):
+            raise ValueError("SLO allocation requires matching chain TBO request states")
         if slo is not None and cut_policy not in (
                 "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput"):
             raise ValueError("SLO allocation requires a SLO CUT policy")
@@ -220,7 +219,7 @@ class CostModel:
         )
 
         def draft_cost(length):
-            if objective in ("period", "serial") or peer is None:
+            if objective == "period" or peer is None:
                 return base_draft
             # Preserve TBO's measured contention model. SBO charges independent
             # D and measures residual cycle overhead separately.
@@ -255,8 +254,7 @@ class CostModel:
         plans = [] if slo is not None and cut_policy == "cut-greedy" else None
 
         def period_cost(verify_ms, draft_ms):
-            stages = verify_ms + draft_ms if objective == "serial" else max(verify_ms, draft_ms)
-            return stages + overhead_ms
+            return max(verify_ms, draft_ms) + overhead_ms
 
         def candidate(index, executed, verify_ms, draft_ms):
             gain = gains[index]
@@ -339,10 +337,9 @@ class CostModel:
                     > best_period["expected_mat"] / best_period["estimated_period_ms"]
                 ):
                     best_period = c
-        if objective in ("period", "serial", "tbo_period"):
+        if objective in ("period", "tbo_period"):
             selected = best_period
-            reason = ("max_mat_per_serial_step" if objective == "serial"
-                      else "max_mat_per_tbo_period" if objective == "tbo_period"
+            reason = ("max_mat_per_tbo_period" if objective == "tbo_period"
                       else "max_mat_per_period")
         else:
             selected = best or best_period
@@ -390,7 +387,7 @@ class CostModel:
                 request_gains, slo, keep,
                 selected["estimated_verify_ms"] + planning_ms,
                 selected["estimated_period_ms"],
-                1 if objective == "serial" else 2, slo_max_tokens,
+                2, slo_max_tokens,
             )
             selected["feedback"] = feedback
             selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
@@ -408,7 +405,7 @@ class CostModel:
                 request_gains, slo, keep,
                 selected["estimated_verify_ms"] + planning_ms,
                 selected["estimated_period_ms"],
-                1 if objective == "serial" else 2, slo_max_tokens,
+                2, slo_max_tokens,
                 reserve_ratio=slo_reserve_ratio,
                 max_rescue=slo_rescue_max,
                 max_extra=slo_rescue_extra,
@@ -424,7 +421,7 @@ class CostModel:
             for negative, _, request in ranked:
                 request_gains[request].append(request_gains[request][-1] - negative)
             planning_ms = (time.perf_counter() - selection_started) * 1000
-            lanes = 1 if objective == "serial" else 2
+            lanes = 2
             targets, cycles = requirements(
                 request_gains, slo, selected["estimated_verify_ms"] + planning_ms,
                 selected["estimated_period_ms"], lanes,
@@ -485,7 +482,7 @@ class CostModel:
             peer_geometry=peer,
             verify_context=context,
         )
-        if objective in ("period", "serial"):
+        if objective == "period":
             selected["draft_time_basis"] = "unblocked_rpc"
         return selected
 

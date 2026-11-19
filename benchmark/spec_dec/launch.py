@@ -50,6 +50,8 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     prompt_max_tokens: int
     gpus: str
     draft_gpus: str | None = None
+    ignore_eos: bool = False
+    prompt_capacity: int = 0
     python_bin: str = sys.executable
     sglang_bin: str = str(REPO / ".venv/bin/sglang")
     http_port: int = 31000
@@ -70,7 +72,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     auto_profile_samples: int = 3
     auto_overlap_margin: float = 1.0
     psd_cost_profile: Path | None = None
-    sbo_suffix_verify_cap: int = 0
+    pre_draft_branches: int | str = "auto"
     sbo_spectre_retry_fail_ratio: str = "auto"
     sbo_spectre_retry_min_count: int = 4
     sbo_spectre_eagle_feature_policy: str = "rollback"
@@ -145,16 +147,18 @@ def gpu_count(method, settings):
     return total if method.engine == "sglang" else total + len(draft_devices(settings))
 
 
-def uses_psd_cost_profile(method):
+def uses_psd_cost_profile(method, pre_draft_branches="auto"):
+    if method.execution_mode == "pre_draft" and pre_draft_branches == "auto":
+        return True
     return (method.engine == "psd"
-            and method.execution_mode in ("psd_tbo", "psd_serial")
+            and method.execution_mode in ("psd_tbo", "pre_draft")
             and "--tree-budget" not in method.args
             and "--dcut" in method.args
             and method.args[method.args.index("--dcut") + 1] == "auto")
 
 
 def cost_profile_path(method, settings, concurrency):
-    if not uses_psd_cost_profile(method) or settings.psd_cost_profile is None:
+    if not uses_psd_cost_profile(method, settings.pre_draft_branches) or settings.psd_cost_profile is None:
         return None
     try:
         return Path(str(settings.psd_cost_profile).format(
@@ -206,12 +210,17 @@ def _context_capacity(settings, method=None):
     probe = 0
     if settings.quality_only:
         probe = 2 * settings.draft_tokens * settings.quality_steps
-    return (
-        settings.prompt_max_tokens
-        + max(settings.warmup_max_tokens, settings.max_tokens, probe)
-        + (method.draft_tokens if method and method.draft_tokens else settings.draft_tokens)
-        + 256
-    )
+    prompt_capacity = settings.prompt_max_tokens or settings.prompt_capacity
+    if prompt_capacity < 1:
+        raise ValueError("Prepare datasets to determine the full prompt capacity")
+    window = method.draft_tokens if method and method.draft_tokens else settings.draft_tokens
+    reserve = window + 256
+    if method and method.execution_mode == "pre_draft":
+        from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
+
+        grid = branch_grid(window, settings.pre_draft_branches)
+        reserve = max(reserve, window * (grid[-1] + 1))
+    return prompt_capacity + max(settings.warmup_max_tokens, settings.max_tokens, probe) + reserve
 
 
 def _server_command(method, settings, concurrency):
@@ -286,7 +295,7 @@ def _quality_args(settings, directory):
         "--quality-cut",
         str(settings.quality_cut),
         "--quality-prompt-max-tokens",
-        str(settings.prompt_max_tokens),
+        str(settings.prompt_max_tokens or settings.prompt_capacity),
         "--quality-output",
         str(directory / "quality_profile.json"),
     ]
@@ -356,8 +365,8 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
     profile = cost_profile_path(method, settings, concurrency)
     if role == "target" and profile is not None:
         argv += ["--cost-profile", str(profile)]
-    if method.execution_mode == "sbo_suffix":
-        argv += ["--sbo-suffix-verify-cap", str(settings.sbo_suffix_verify_cap)]
+    if method.execution_mode == "pre_draft":
+        argv += ["--pre-draft-branches", str(settings.pre_draft_branches)]
         if role == "target" and settings.acceptance_profile:
             argv += ["--acceptance-profile", str(settings.acceptance_profile)]
         if role == "target" and settings.quality_only:
@@ -459,8 +468,10 @@ def format_command(command):
     return shlex.join([*(f"{k}={v}" for k, v in env), *command.argv])
 
 
-def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=True,
+def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=None,
                    num_requests=None, point=None, seed=1):
+    if ignore_eos is None:
+        ignore_eos = settings.ignore_eos
     load_point = (
         sweep.load_point(concurrency, point)
         if point is not None or num_requests is None
@@ -495,7 +506,7 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         "--warmup-concurrency",
         str(settings.warmup_concurrency or concurrency),
         *(("--reset-cut-metrics",) if "--speculative-cut-metrics" in method.args else ()),
-        *(("--reset-psd-metrics",) if method.execution_mode in ("psd_tbo", "psd_serial") else ()),
+        *(("--reset-psd-metrics",) if method.execution_mode in ("psd_tbo", "pre_draft") else ()),
         *(("--send-slo",) if "--cut-policy" in method.args
           and method.args[method.args.index("--cut-policy") + 1] in sweep.SLO_CUT_POLICIES else ()),
         "--seed",

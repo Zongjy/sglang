@@ -12,6 +12,16 @@ import torch
 from .dcut import PROFILE_FORMAT, CostModel, measured_row
 
 
+def prefill_chunk_size(args, executor, context):
+    """Bound calibration prefill batches by the same budgets as online TBO."""
+    request_bytes = context * executor.context_bytes_per_token + 8
+    packet_budget = args.pending_packet_mib * 1024**2
+    if request_bytes > packet_budget:
+        raise ValueError("single profiling prompt exceeds the pending packet budget")
+    return min(max(1, args.prefill_token_budget // context),
+               packet_budget // request_bytes)
+
+
 def fitting_sizes(sizes, context, window, capacity):
     """Mirror NativeExecutor's 64-token growth and reserve the verify suffix."""
     tokens_per_request = ((context + window + 63) // 64) * 64
@@ -28,6 +38,10 @@ def calibrate(executor, client, args, rank, shared):
                         target_tp=args.target_tp, execution_mode=args.execution_mode,
                         microbatch=args.microbatch, context_capacity=args.context_capacity,
                         verify_graph_tokens=executor.verify_graph_grid())
+        if args.execution_mode == "pre_draft":
+            expected.update(draft_query_width=args.pre_draft_query_width,
+                            pre_draft_branches=args.pre_draft_branches,
+                            pre_draft_branch_grid=args.pre_draft_branch_grid)
         for key, value in expected.items():
             if profile.get(key) != value:
                 raise ValueError(f"cost profile {key} mismatch: {profile.get(key)!r} != {value!r}")
@@ -38,10 +52,22 @@ def calibrate(executor, client, args, rank, shared):
 
         return calibrate_tree(executor, client, args, rank, shared)
     sbo_spectre = args.execution_mode == "sbo_spectre"
+    pre_draft = args.execution_mode == "pre_draft"
     ar_draft = getattr(args, "draft_algorithm", "dflash") not in ("dflash", "dspark")
-    draft_width = args.block_size + (args.block_size if sbo_spectre else 0)
+    draft_width = (
+        args.pre_draft_query_width if pre_draft
+        else args.block_size * (2 if sbo_spectre else 1)
+    )
 
-    def submit(packet, tensors, spine=None):
+    def submit(packet, tensors, spine=None, branches=None):
+        if pre_draft and spine is not None:
+            from .pre_draft import pre_draft_packet
+
+            # The deepest branches exercise the full shared spine.
+            boundaries = list(range(args.block_size - branches + 1, args.block_size + 1))
+            packet, tensors = pre_draft_packet(
+                packet, tensors, spine.contiguous(), [boundaries] * len(spine)
+            )
         if sbo_spectre:
             from .sbo_spectre_draft import sbo_spectre_packet
 
@@ -99,6 +125,17 @@ def calibrate(executor, client, args, rank, shared):
     lengths = sorted(
         {1, args.block_size} | {k for k in [2, 4, 8, 12] if k <= args.block_size}
     )
+    if pre_draft:
+        profile["draft_semantics"] = "featureless_anchor_top_boundaries"
+        profile["draft_query_width"] = draft_width
+        profile["pre_draft_branches"] = args.pre_draft_branches
+        profile["pre_draft_branch_grid"] = args.pre_draft_branch_grid
+        if args.pre_draft_branches == "auto":
+            profile["pre_draft_branch_costs"] = {
+                str(n): dict(draft=[], overlap_draft=[])
+                for n in args.pre_draft_branch_grid
+            }
+    branch_shapes = args.pre_draft_branch_grid if pre_draft else [None]
     if sbo_spectre:
         profile["draft_semantics"] = (
             "ar_rollforward" if ar_draft else "featureless_anchor_rollforward"
@@ -111,7 +148,7 @@ def calibrate(executor, client, args, rank, shared):
     # Use a real tokenized prompt, repeated only to set the profiled KV length.
     seed_tokens = args.profile_tokens
     for context in contexts:
-        # A full SBO-suffix batch on TP1 may not fit a long synthetic context, even
+        # A full batch on TP1 may not fit a long synthetic context, even
         # when the real mixed-length workload fits. Probe only resident shapes;
         # retain all requested online concurrency and prompt/output limits.
         if rank == 0:
@@ -137,7 +174,7 @@ def calibrate(executor, client, args, rank, shared):
             continue
         context_batch = max(active_sizes)
         tails, bonuses, candidates = [], [], []
-        chunk_size = max(1, 8192 // context)
+        chunk_size = prefill_chunk_size(args, executor, context)
         prompt = (seed_tokens * ((context + len(seed_tokens) - 1) // len(seed_tokens)))[
             :context
         ]
@@ -167,7 +204,7 @@ def calibrate(executor, client, args, rank, shared):
         for bs in active_sizes:
             ids = list(range(bs))
 
-            def step(keep, committed, *, refresh=False):
+            def step(keep, committed, *, refresh=False, branches=None):
                 tensors = dict(
                     features=tail[:bs, -committed:]
                     .reshape(bs * committed, tail.shape[-1])
@@ -197,7 +234,9 @@ def calibrate(executor, client, args, rank, shared):
                     if sbo_spectre and not refresh
                     else None
                 )
-                future = submit(packet, tensors, spine) if rank == 0 else None
+                if pre_draft:
+                    spine = proposed[:bs]
+                future = submit(packet, tensors, spine, branches) if rank == 0 else None
                 result = None
                 if keep is not None:
                     scratch = dict(
@@ -228,23 +267,34 @@ def calibrate(executor, client, args, rank, shared):
                     bs * keep, executor.verify_graph_grid()
                 )
                 probes[positions] = keep
-            for positions, keep in sorted(probes.items()):
-                samples = [
-                    step(keep, profile["overlap_committed"])
-                    for _ in range(args.auto_profile_samples + 1)
-                ][1:]
-                profile["verify"].append(
-                    measured_row(bs, context, positions / bs, [v for v, d in samples])
-                )
-                profile["overlap_draft"].append(
-                    measured_row(bs, context, positions / bs, [d for v, d in samples])
-                )
-            for committed in commit_lengths:
-                samples = [
-                    step(None, committed, refresh=ar_draft)[1]
-                    for _ in range(args.auto_profile_samples + 1)
-                ][1:]
-                profile["draft"].append(measured_row(bs, context, committed, samples))
+            for branches in branch_shapes:
+                branch_table = profile.get("pre_draft_branch_costs", {}).get(str(branches))
+                base_shape = branches == branch_shapes[0]
+                for positions, keep in sorted(probes.items()):
+                    samples = [
+                        step(keep, profile["overlap_committed"], branches=branches)
+                        for _ in range(args.auto_profile_samples + 1)
+                    ][1:]
+                    verify_samples = [v for v, _ in samples]
+                    rpc_samples = [d for _, d in samples]
+                    rpc_row = measured_row(bs, context, positions / bs, rpc_samples)
+                    if base_shape:
+                        profile["verify"].append(
+                            measured_row(bs, context, positions / bs, verify_samples)
+                        )
+                        profile["overlap_draft"].append(rpc_row)
+                    if branch_table is not None:
+                        branch_table["overlap_draft"].append(rpc_row)
+                for committed in commit_lengths:
+                    samples = [
+                        step(None, committed, refresh=ar_draft, branches=branches)[1]
+                        for _ in range(args.auto_profile_samples + 1)
+                    ][1:]
+                    rpc_row = measured_row(bs, context, committed, samples)
+                    if base_shape:
+                        profile["draft"].append(rpc_row)
+                    if branch_table is not None:
+                        branch_table["draft"].append(rpc_row)
             if rank == 0:
                 print(
                     json.dumps(

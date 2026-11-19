@@ -503,7 +503,9 @@ def calibrate_tree(executor, client, args, rank, shared):
         prompt = (seed * ((context + len(seed) - 1) // len(seed)))[:context]
         maximum_bs = max(active_sizes)
         tails, bonuses, candidates, metadatas = [], [], [], []
-        chunk_size = max(1, 8192 // context)
+        from .calibration import prefill_chunk_size
+
+        chunk_size = prefill_chunk_size(args, executor, context)
         for first in range(0, maximum_bs, chunk_size):
             ids = list(range(first, min(maximum_bs, first + chunk_size)))
             batch = executor.prefill(ids, [prompt] * len(ids))

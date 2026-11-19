@@ -251,7 +251,7 @@ class NativeExecutor:
             for backend in {id(b): b for b in verify_backends if b is not None}.values():
                 enable_verify_tile64(backend)
             print("[PSD target] FlashInfer Verify CTA_TILE_Q=64", flush=True)
-        if getattr(args, "execution_mode", "psd_tbo") in ("psd_serial", "sbo_suffix", "sbo_spectre"):
+        if getattr(args, "execution_mode", "psd_tbo") in ("pre_draft", "sbo_spectre"):
             from .cuda_graph import enlarge_prefill_plan_workspace
 
             # Graph capture may use a separate decode backend instance.
@@ -525,6 +525,7 @@ class RemoteDraftExecutor(NativeExecutor):
         from .cuda_graph import ContextKVGraphs, DraftHead
 
         self.sbo_spectre_draft = None
+        self.pre_draft = None
         if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre":
             from .sbo_spectre_draft import SboSpectreDraftRunner
 
@@ -539,6 +540,10 @@ class RemoteDraftExecutor(NativeExecutor):
             self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
         self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
         self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+        if args.execution_mode == "pre_draft":
+            from .sbo_spectre_draft import PreDraftRunner
+
+            self.pre_draft = PreDraftRunner(self, args.pre_draft_branch_grid)
 
     def materialize_context(self, features, positions, locations):
         hidden = self.model.project_target_hidden(features)
@@ -562,7 +567,8 @@ class RemoteDraftExecutor(NativeExecutor):
             return {}, {}
         sbo_spectre = getattr(self, "sbo_spectre_draft", None)
         expected_op = "sbo_spectre_draft" if sbo_spectre is not None else "draft"
-        if message["op"] != expected_op:
+        precompute = message["op"] == "pre_draft" and self.pre_draft is not None
+        if not precompute and message["op"] != expected_op:
             raise ValueError("unknown remote operation")
         ids, starts, counts = (
             message["request_ids"],
@@ -596,6 +602,10 @@ class RemoteDraftExecutor(NativeExecutor):
                 message["anchor_lens"],
                 bonus,
                 message["phase"],
+            )
+        if precompute:
+            return self.pre_draft(
+                ids, prefix, values["anchors"], message["branch_positions"], bonus
             )
         return self.propose(ids, prefix, bonus)
 

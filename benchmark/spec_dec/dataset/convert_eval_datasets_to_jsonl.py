@@ -362,6 +362,9 @@ def source_messages(name, row):
         messages = [dict(role=roles[t["from"]], content=t["value"])
                     for t in row["conversations"] if t.get("from") in roles
                     and isinstance(t.get("value"), str)]
+    elif name == "mtbench":
+        turns = row.get("turns") or row["prompt"]
+        messages = [dict(role="user", content=turns[0])]
     elif row.get("turns"):
         turns = row["turns"]
         # Legacy turns exports contain user questions, not alternating answers.
@@ -394,7 +397,7 @@ def prepare_datasets(args, options):
     unknown = set(options) - {"sources", "seed", "max-source-rows"}
     if unknown:
         raise ValueError(f"Unknown prepare keys: {sorted(unknown)}")
-    seed, maximum = options.get("seed", args.seed), options.get("max-source-rows", 4096)
+    seed, maximum = options.get("seed", sweep.DATASET_PREPARE_SEED), options.get("max-source-rows", 4096)
     if not isinstance(maximum, int) or maximum < 1:
         raise ValueError("prepare.max-source-rows must be positive")
     sources = {}
@@ -403,7 +406,9 @@ def prepare_datasets(args, options):
         if destination.is_file():
             print(f"reuse {name}: {destination}", flush=True)
             continue
-        source = Path(options.get("sources", {}).get(name, destination))
+        default_source = (DEFAULT_OUTPUT_ROOT / "raw" / "dcut" / f"{name}.jsonl"
+                          if name in sweep.DEFAULT_DATASETS else destination)
+        source = Path(options.get("sources", {}).get(name, default_source))
         if not source.is_file():
             raise FileNotFoundError(f"Missing {name} source: {source}; set [prepare.sources]")
         if source.resolve() == destination.resolve():
@@ -429,7 +434,7 @@ def prepare_datasets(args, options):
             if row.get("rendered_prompt"):
                 text = row["rendered_prompt"]
                 original = size = len(tokenizer.encode(text, add_special_tokens=False))
-                if not 0 < size <= args.prompt_max_tokens or row.get("prompt_tokens") not in (None, size):
+                if size < 1 or (args.prompt_max_tokens and size > args.prompt_max_tokens) or row.get("prompt_tokens") not in (None, size):
                     raise ValueError(f"Prepared input has incompatible tokenizer/cap: {source}:{index}")
             else:
                 text, original, size = render_prompt(tokenizer, messages, args.prompt_max_tokens,
@@ -440,7 +445,7 @@ def prepare_datasets(args, options):
                 **{k: row[k] for k in ("tpot_slo_ms", "tbt_slo_ms", "arrival_offset_s") if k in row}))
             sizes.append(size)
             multiround += len(messages) > 1
-            truncated += original > args.prompt_max_tokens
+            truncated += bool(args.prompt_max_tokens and original > args.prompt_max_tokens)
         path = args.dataset_dir / sweep.DATASETS[name]
         content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records)
         with path.open("x") as handle:

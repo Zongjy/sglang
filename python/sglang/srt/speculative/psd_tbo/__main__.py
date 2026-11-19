@@ -4,12 +4,14 @@ import argparse
 import os
 
 
-def parse_args():
+def parse_args(argv=None):
+    from .pre_draft_budget import branch_grid, parse_branch_setting
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=["target", "draft"], required=True)
     parser.add_argument(
         "--execution-mode",
-        choices=["psd_tbo", "psd_serial", "sbo_suffix", "sbo_spectre"],
+        choices=["psd_tbo", "pre_draft", "sbo_spectre"],
         default="psd_tbo",
     )
     parser.add_argument("--host", required=True, help="target's RDMA address")
@@ -68,6 +70,10 @@ def parse_args():
                         help="Compatibility flag: chain TBO CUT defaults to G/max(V,D) with TBO contention costs")
     parser.add_argument("--context-capacity", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--prefill-token-budget", type=int, default=8192,
+                        help="Token budget per prefill batch; a single full prompt may exceed it")
+    parser.add_argument("--pending-packet-mib", type=int, default=1024,
+                        help="Maximum buffered context features per lane, in MiB")
     parser.add_argument("--mem-fraction-static", type=float, default=0.7)
     parser.add_argument("--target-kv-offload-fraction", type=float, default=0.,
                         help="CPU-back the oldest fraction of committed target KV in chain TBO; "
@@ -101,10 +107,9 @@ def parse_args():
         help="EAGLE3: keep matching predicted-feature KV, or update confirmed target features every round",
     )
     parser.add_argument(
-        "--sbo-suffix-verify-cap",
-        type=int,
-        default=0,
-        help="maximum verify inputs per request; 0 reserves half the window for overlap",
+        "--pre-draft-branches",
+        type=parse_branch_setting,
+        help="auto fits the most branches into verify time (default); an integer fixes the branch count",
     )
     parser.add_argument(
         "--acceptance-profile",
@@ -117,8 +122,13 @@ def parse_args():
     parser.add_argument("--quality-prompt-max-tokens", type=int, default=256)
     parser.add_argument("--quality-output")
     parser.add_argument("--timeout", type=int, default=600)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     import math
+
+    if args.prefill_token_budget < 1:
+        parser.error("prefill token budget must be positive")
+    if not 1 <= args.pending_packet_mib <= 1024:
+        parser.error("pending packet budget must be in [1, 1024] MiB")
 
     if not math.isfinite(args.target_kv_offload_fraction) or not 0 <= args.target_kv_offload_fraction <= 1:
         parser.error("target KV offload fraction must be finite and in [0, 1]")
@@ -150,8 +160,8 @@ def parse_args():
             else 4
         )
     )
-    if args.draft_algorithm == "dspark" and args.execution_mode not in ("psd_tbo", "psd_serial"):
-        parser.error("DeepSpec remote block drafters support psd_tbo and psd_serial")
+    if args.draft_algorithm == "dspark" and args.execution_mode != "psd_tbo":
+        parser.error("DeepSpec remote block drafters support psd_tbo")
     if args.draft_algorithm not in ("dflash", "dspark") and (
         args.execution_mode != "sbo_spectre" or args.dcut not in (None, "off")
     ):
@@ -188,7 +198,7 @@ def parse_args():
             parser.error("context capacity must exceed the root-inclusive tree budget")
     elif args.tree_budget < 0:
         parser.error("tree budget must be nonnegative")
-    args.dcut = args.dcut or ("auto" if args.execution_mode == "sbo_suffix" else "off")
+    args.dcut = args.dcut or "off"
     if args.cut_policy == "cut-feedback":
         args.online_calibration = True
     if args.slo_max_tokens < 0:
@@ -198,10 +208,10 @@ def parse_args():
     if args.slo_rescue_max < 1 or args.slo_rescue_extra < 1:
         parser.error("SLO rescue plans and extra positions must be positive")
     if args.cut_policy != "cut" and (
-        args.execution_mode not in ("psd_serial", "psd_tbo")
+        args.execution_mode != "psd_tbo"
         or args.dcut != "auto" or args.tree_budget
     ):
-        parser.error("SLO policy requires chain psd_serial/psd_tbo with --dcut auto")
+        parser.error("SLO policy requires chain psd_tbo with --dcut auto")
     if args.tbo_cut_objective == "period" and (
         args.execution_mode != "psd_tbo" or args.dcut != "auto" or args.tree_budget
     ):
@@ -209,15 +219,10 @@ def parse_args():
     if args.execution_mode == "psd_tbo" and args.dcut == "auto" and not args.tree_budget:
         args.tbo_cut_objective = "period"
     if args.online_calibration and (
-        args.execution_mode not in ("psd_tbo", "psd_serial")
+        args.execution_mode != "psd_tbo"
         or args.dcut != "auto" or args.tree_budget
     ):
-        parser.error("online calibration requires chain psd_tbo/psd_serial with --dcut auto")
-    if args.cost_profile and (args.execution_mode not in ("psd_tbo", "psd_serial")
-                             or args.dcut != "auto" or args.tree_budget):
-        parser.error("cost-profile requires chain psd_tbo/psd_serial with --dcut auto")
-    if args.execution_mode == "sbo_suffix" and args.dcut != "auto":
-        parser.error("SBO-suffix requires --dcut auto")
+        parser.error("online calibration requires chain psd_tbo with --dcut auto")
     if args.execution_mode == "sbo_spectre":
         from .sbo_spectre import retry_threshold
 
@@ -231,22 +236,36 @@ def parse_args():
             parser.error("sbo_spectre supports --dcut off (full block) or auto")
         if args.sbo_spectre_retry_min_count < 0:
             parser.error("sbo_spectre retry minimum batch size must be nonnegative")
-        if args.acceptance_profile:
-            parser.error("SBO-suffix acceptance profiles do not apply to sbo_spectre")
     if args.max_running_requests < 1 or args.block_size < 2:
         parser.error("require positive concurrency and block-size >= 2")
-    if not 0 <= args.sbo_suffix_verify_cap <= args.block_size:
-        parser.error("SBO-suffix verify cap must be in [0, block_size]")
+    if args.execution_mode == "pre_draft":
+        if args.pre_draft_branches is None:
+            args.pre_draft_branches = "auto"
+        try:
+            args.pre_draft_branch_grid = branch_grid(args.block_size, args.pre_draft_branches)
+        except ValueError as exc:
+            parser.error(str(exc))
+        args.pre_draft_query_width = args.block_size * (1 + args.pre_draft_branch_grid[-1])
+        if args.context_capacity <= args.pre_draft_query_width:
+            parser.error("context capacity must exceed the pre_draft query width")
+    elif args.pre_draft_branches is not None or args.acceptance_profile:
+        parser.error("pre_draft branches and acceptance profile require pre_draft")
+    pre_draft_auto = args.execution_mode == "pre_draft" and args.pre_draft_branches == "auto"
+    if args.cost_profile and (
+        args.execution_mode not in ("psd_tbo", "pre_draft") or args.tree_budget
+        or (args.dcut != "auto" and not pre_draft_auto)
+    ):
+        parser.error("cost-profile requires chain auto CUT or pre_draft with automatic branches")
     if args.quality_datasets and (
-        args.execution_mode != "sbo_suffix"
+        args.execution_mode != "pre_draft"
         or min(args.quality_prompts, args.quality_steps, args.quality_prompt_max_tokens)
         < 1
-        or not 1 <= args.quality_cut <= args.block_size // 2
+        or not 1 <= args.quality_cut <= args.block_size
     ):
-        parser.error("invalid SBO-suffix quality probe configuration")
+        parser.error("invalid pre_draft quality probe configuration")
     args.microbatch = (
         args.max_running_requests
-        if args.execution_mode in ("psd_serial", "sbo_suffix", "sbo_spectre")
+        if args.execution_mode in ("pre_draft", "sbo_spectre")
         else (args.max_running_requests + 1) // 2
     )
     return args

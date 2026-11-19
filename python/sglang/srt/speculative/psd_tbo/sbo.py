@@ -1,4 +1,4 @@
-"""Shared single-batch admission for SBO-suffix and SBO-spectre."""
+"""Shared single-batch admission for pre_draft and SBO-spectre."""
 
 from collections import deque
 from dataclasses import dataclass
@@ -21,29 +21,6 @@ class CandidateWindow:
     def __post_init__(self):
         if not self.tokens or len(self.confidence) != len(self.tokens) - 1:
             raise ValueError("candidate window has inconsistent lengths")
-
-    def advance(self, committed_inputs, next_bonus, *, strict=False):
-        """Rebase absolute positions and install the true bonus.
-
-        Vanilla DFlash has no bonus-conditioned head: subsequent token IDs
-        remain stale proposals, never committed output. Target must reverify
-        them under the new prefix. ``strict`` is used by quality controls.
-        """
-        count = len(committed_inputs)
-        if count < 1 or count >= len(self.tokens) - 1:
-            return None
-        matches = (
-            self.tokens[:count] == tuple(committed_inputs)
-            and self.tokens[count] == next_bonus
-        )
-        if strict and not matches:
-            return None
-        return CandidateWindow(
-            (next_bonus,) + self.tokens[count + 1 :],
-            self.confidence[count:],
-            offset=self.offset + count,
-            repaired=self.repaired or not matches,
-        )
 
 
 class SingleBatchScheduler:

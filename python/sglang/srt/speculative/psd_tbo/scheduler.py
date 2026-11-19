@@ -4,6 +4,8 @@ import queue
 import time
 from collections import deque
 from concurrent.futures import wait
+from copy import copy
+from functools import partial
 
 import torch
 import torch.distributed as dist
@@ -15,10 +17,6 @@ from .dcut import CostModel
 from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
 from .model import TargetExecutor
 from .transport import MAX_PACKET_BYTES, tensor_bytes
-
-# Leave room for concat temporaries and a peer lane's retained context. The
-# wire limit alone does not bound peak target memory while batches are merged.
-PENDING_PACKET_BYTES = MAX_PACKET_BYTES // 2
 
 
 def packet_bytes(batch):
@@ -97,6 +95,7 @@ def stop_at_eos(members, batch, starts, eos_token_ids):
     `starts[i]` is the index this step's committed tokens begin at. The slot is
     released in the same step, so the truncated KV tail is never read again.
     """
+    discarded = 0
     for i, start in enumerate(starts):
         request = members[batch["ids"][i]]
         if request["stopped"] or request["ignore_eos"]:
@@ -104,9 +103,11 @@ def stop_at_eos(members, batch, starts, eos_token_ids):
         output = batch["output"][i]
         for index in range(start, len(output)):
             if output[index] in eos_token_ids:
+                discarded += len(output) - index - 1
                 batch["output"][i] = output[: index + 1]
                 request["stopped"] = True
                 break
+    return discarded
 
 
 def select_batch(batch, indices):
@@ -190,14 +191,14 @@ class TwoMicroBatchScheduler:
             rank,
             events,
         )
-        self.pending_packet_bytes = PENDING_PACKET_BYTES
-        self.serial = getattr(args, "execution_mode", "psd_tbo") == "psd_serial"
+        self.pending_packet_bytes = args.pending_packet_mib * 1024**2
+        self.prefill_token_budget = args.prefill_token_budget
         self.cut_policy = getattr(args, "cut_policy", "cut")
         self.slo_max_tokens = getattr(args, "slo_max_tokens", 0)
         self.slo_reserve_ratio = args.slo_reserve_ratio
         self.slo_rescue_max = args.slo_rescue_max
         self.slo_rescue_extra = args.slo_rescue_extra
-        lane_count = 1 if self.serial else 2
+        lane_count = 2
         self.batches = [None] * lane_count
         self.ready = [None] * lane_count
         split = (executor.request_count + lane_count - 1) // lane_count
@@ -258,6 +259,9 @@ class TwoMicroBatchScheduler:
             self.executor.peak_resident_tokens = sum(self.executor.allocation_lengths)
         self.stats = dict(
             cut_select_wall_ms=0.0,
+            cut_plan_async_steps=0,
+            cut_plan_async_ms=0.0,
+            cut_plan_verify_overlap_ms=0.0,
             feedback_boosted_rounds=0,
             feedback_candidate_rounds=0,
             feedback_extra_positions=0,
@@ -290,6 +294,7 @@ class TwoMicroBatchScheduler:
             verify_wall_ms=0.0,
             draft_rpc_ms=0.0,
             actual_commits=0,
+            eos_discarded_tokens=0,
             verify_positions=0,
             verify_graph_tokens=0,
             target_cuda_graph_steps=0,
@@ -342,7 +347,7 @@ class TwoMicroBatchScheduler:
             lane_count=len(self.batches),
             cut_objective=("off" if getattr(self.args, "dcut", "off") != "auto"
                            else "tree_overlap" if getattr(self.args, "tree_budget", 0)
-                           else "serial_sum" if self.serial else "tbo_period"),
+                           else "tbo_period"),
             busy_seconds=busy_seconds,
             mean_active_requests_while_busy=(
                 sum(int(n) * seconds for n, seconds in activity.items()) / busy_seconds
@@ -362,6 +367,7 @@ class TwoMicroBatchScheduler:
             tree_policy=getattr(self.args, "tree_policy", None),
             tree_cut_policy=getattr(self.args, "tree_cut_policy", "uniform-prefix"),
             overlap_timer="target verify and draft RPC wall interval intersection; includes communication and queueing",
+            cut_plan_overlap_timer="async CUT planning intersected with the peer target verify host interval",
             dcut=getattr(self.args, "dcut", "off"),
             target_tp=getattr(self.args, "target_tp", None),
             draft_tp=1,
@@ -382,6 +388,7 @@ class TwoMicroBatchScheduler:
             active_requests=len(self.members),
             peak_active_requests=self.peak_active_requests,
             pending_packet_byte_budget=self.pending_packet_bytes,
+            prefill_token_budget=self.prefill_token_budget,
             rpc_io=rpc_io_metrics(self.stats),
             rpc_profiling_enabled=bool(getattr(self.client, "profile_rpc", False)),
             rpc_io_timer="Opt-in CUDA stream phases: upload/download include handoff and "
@@ -419,6 +426,16 @@ class TwoMicroBatchScheduler:
             )
             self.stats["draft_rpc_wall_overlap_steps"] += int(overlap_ns > 0)
             self.stats["draft_rpc_wall_overlap_ms"] += overlap_ns / 1e6
+        if "cut_decision" in response:
+            start, end = response["cut_plan_start_ns"], response["cut_plan_end_ns"]
+            duration = (end - start) / 1e6
+            self.stats["cut_plan_async_steps"] += 1
+            self.stats["cut_plan_async_ms"] += duration
+            self.stats["cut_select_wall_ms"] += duration
+            self.stats["cut_plan_verify_overlap_ms"] += sum(
+                max(0, min(end, stop) - max(start, begin)) / 1e6
+                for begin, stop in self.pending_verifies
+            )
         self.pending_verifies = []
         choices, self.pending_choices = self.pending_choices, []
         if (
@@ -536,7 +553,16 @@ class TwoMicroBatchScheduler:
             )
             packet = dict(batch["packet"], release_slots=self.release_slots)
             if self.rank == 0:
-                self.future = self.client.submit(packet, batch["tensors"])
+                peer_lane = 1 - lane
+                plan = None
+                if self.cost is not None and self.ready[peer_lane] is not None:
+                    # Peer verify has not committed yet. Forecast its next draft
+                    # from the last committed geometry available at dispatch.
+                    peer = self.draft_geometry(peer_lane)
+                    plan = self._make_cut_planner(lane, peer)
+                self.future = self.client.submit(
+                    packet, batch["tensors"], plan_response=plan
+                )
             self.release_slots = []
             self.pending_lane = lane
             self.stats["draft_lane_calls"][str(lane)] += 1
@@ -653,7 +679,7 @@ class TwoMicroBatchScheduler:
         queued_bytes = packet_bytes(self.batches[lane])
         self.record_activity()
         while self.free[lane] and self.waiting:
-            if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > 8192:
+            if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > self.prefill_token_budget:
                 break
             if not self.can_admit_next(lane):
                 break
@@ -692,6 +718,55 @@ class TwoMicroBatchScheduler:
             batch = self.batches[lane]
             self.kv_offload.checkpoint(batch["ids"], batch["prefix"])
         return True
+
+    def _make_cut_planner(self, lane, peer):
+        batch = self.batches[lane]
+        requests = [self.members[slot] for slot in batch["ids"]]
+        output_lens = [len(output) for output in batch["output"]]
+        remaining = [r["limit"] - n for r, n in zip(requests, output_lens)]
+        context = sum(batch["prefix"]) / len(remaining)
+        # Static profile tables are shared. Online timing feedback from the
+        # verifier must not change the costs halfway through ranking this batch.
+        cost = copy(self.cost)
+        cost.scales = self.cost.scales.copy()
+        if getattr(self.args, "tree_budget", 0):
+            return lambda response: cost.select_tree(
+                response["tree"], remaining, context, peer, self.args.auto_overlap_margin,
+                policy=getattr(self.args, "tree_cut_policy", "uniform-prefix"),
+            )
+
+        limits = [min(self.args.block_size, n) for n in remaining]
+        # An in-flight lane cannot be refilled, reordered, or released until
+        # its response is consumed. SLO state is sampled when confidence arrives.
+        return partial(
+            self._select_chain, cost, lane, limits, context, peer, requests, output_lens
+        )
+
+    def _select_chain(
+        self, cost, lane, limits, context, peer, requests, output_lens, response
+    ):
+        confidence = response["confidence"]
+        if self.online_calibrator is not None:
+            confidence = self.online_calibrator.predict(confidence, lane=lane)
+        slo = None
+        if self.cut_policy != "cut":
+            now = time.perf_counter()
+            slo = [
+                request_state(
+                    request, n, now,
+                    greedy=self.cut_policy in ("cut-greedy", "cut-feedback", "cut-goodput"),
+                    feedback=self.cut_policy == "cut-feedback",
+                    rescue=self.cut_policy == "cut-goodput",
+                )
+                for request, n in zip(requests, output_lens)
+            ]
+        return cost.select(
+            confidence, limits, context, peer, self.args.auto_overlap_margin,
+            objective="tbo_period", slo=slo, slo_max_tokens=self.slo_max_tokens,
+            slo_reserve_ratio=self.slo_reserve_ratio,
+            slo_rescue_max=self.slo_rescue_max, slo_rescue_extra=self.slo_rescue_extra,
+            cut_policy=self.cut_policy,
+        )
 
     def verify(self):
         for lane in self.lane_order():
@@ -737,53 +812,13 @@ class TwoMicroBatchScheduler:
                     self.kv_offload.prefetch(self.batches[self.pending_lane]["ids"])
             select_start = time.perf_counter()
             if self.cost is not None:
-                if self.rank == 0:
-                    peer = (
-                        self.draft_geometry(lane)
-                        if self.serial
-                        else self.draft_geometry(self.pending_lane)
-                        if self.pending_lane is not None
-                        else None
-                    )
-                    if tree_metadata is not None:
-                        decision = self.cost.select_tree(
-                            tree_metadata,
-                            remaining,
-                            context,
-                            peer,
-                            self.args.auto_overlap_margin,
-                            policy=getattr(
-                                self.args, "tree_cut_policy", "uniform-prefix"
-                            ),
-                        )
-                    else:
-                        confidence = response["confidence"]
-                        if self.online_calibrator is not None:
-                            confidence = self.online_calibrator.predict(confidence)
-                        slo = None
-                        if self.cut_policy != "cut":
-                            now = time.perf_counter()
-                            slo = [request_state(self.members[slot], len(output), now,
-                                                 greedy=self.cut_policy in (
-                                                     "cut-greedy", "cut-feedback", "cut-goodput"),
-                                                 feedback=self.cut_policy == "cut-feedback",
-                                                 rescue=self.cut_policy == "cut-goodput")
-                                   for slot, output in zip(batch["ids"], batch["output"])]
-                        decision = self.cost.select(
-                            confidence,
-                            limits,
-                            context,
-                            peer,
-                            self.args.auto_overlap_margin,
-                            objective="serial" if self.serial else "tbo_period",
-                            slo=slo,
-                            slo_max_tokens=self.slo_max_tokens,
-                            slo_reserve_ratio=self.slo_reserve_ratio,
-                            slo_rescue_max=self.slo_rescue_max,
-                            slo_rescue_extra=self.slo_rescue_extra,
-                            cut_policy=self.cut_policy,
-                        )
-                decision = shared(decision, self.rank)
+                decision = response.get("cut_decision")
+                if decision is None:
+                    if self.rank == 0:
+                        peer = (self.draft_geometry(self.pending_lane)
+                                if self.pending_lane is not None else None)
+                        decision = self._make_cut_planner(lane, peer)(response)
+                    decision = shared(decision, self.rank)
                 keep = decision["keep"]
                 if "goodput" in decision:
                     for slot, plan in zip(batch["ids"], decision["goodput"]["plans"]):
@@ -815,8 +850,7 @@ class TwoMicroBatchScheduler:
                 result = self.executor.verify(batch, keep, candidates)
             if self.online_calibrator is not None:
                 self.online_calibrator.observe(
-                    result["per_request_commits"], result["per_request_keep"],
-                    result["per_request_boundary_accept"],
+                    result["per_request_commits"], result["per_request_keep"], lane=lane,
                 )
             if tree_metadata is None:
                 commits, actual_keep = result["per_request_commits"], result["per_request_keep"]
@@ -910,14 +944,17 @@ class TwoMicroBatchScheduler:
                 request["kept"] += kept
             if self.acceptance_trace is not None:
                 self.acceptance_trace.record(self, lane, batch, response, result)
-            stop_at_eos(
+            self.stats["eos_discarded_tokens"] += stop_at_eos(
                 self.members,
                 batch,
                 [len(output) - n for output, n in zip(batch["output"], commits)],
                 self.eos_token_ids,
             )
             if decision is not None and self.pending_lane is not None:
-                self.pending_choices.append(decision)
+                # Update the contention model using the peer that actually ran.
+                self.pending_choices.append(
+                    dict(decision, peer_geometry=self.draft_geometry(self.pending_lane))
+                )
             phase_ms = (decision["estimated_period_ms"]
                         if self.cut_policy in ("cut-greedy", "cut-feedback", "cut-goodput")
                         and decision is not None else None)
@@ -950,12 +987,8 @@ def engine_main(rank, args, commands, events):
             from pathlib import Path
 
             quality = json.loads(Path(args.acceptance_profile).read_text())
-            if quality.get("format") not in (
-                "sbo_suffix_quality_v1",
-                "psd_sbo_quality_v1",
-                "psd_one_batch_quality_v1",
-            ):
-                raise ValueError("expected an SBO-suffix quality calibration profile")
+            if quality.get("format") != "pre_draft_quality_v1":
+                raise ValueError("expected a pre_draft quality calibration profile")
             if any(
                 quality.get(key) != getattr(args, key)
                 for key in ("model", "draft_model", "block_size")
@@ -970,16 +1003,17 @@ def engine_main(rank, args, commands, events):
         profile = (
             calibrate(executor, client, args, rank, shared)
             if args.dcut == "auto"
+            or (args.execution_mode == "pre_draft" and args.pre_draft_branches == "auto")
             or (
                 args.execution_mode == "sbo_spectre"
                 and args.sbo_spectre_retry_fail_ratio is None
             )
             else None
         )
-        if args.execution_mode == "sbo_suffix":
-            from .sbo_suffix import SboSuffixScheduler
+        if args.execution_mode == "pre_draft":
+            from .pre_draft import PreDraftScheduler
 
-            scheduler_class = SboSuffixScheduler
+            scheduler_class = PreDraftScheduler
         elif args.execution_mode == "sbo_spectre":
             from .sbo_spectre import SboSpectreScheduler
 
@@ -1004,12 +1038,12 @@ def engine_main(rank, args, commands, events):
                         break
                 if scheduler.future is not None and scheduler.future.done():
                     response, tensors = scheduler.future.result()
-                    if args.target_tp == 1 and args.execution_mode in ("psd_tbo", "psd_serial"):
+                    if args.target_tp == 1 and args.execution_mode == "psd_tbo":
                         payload = response, tensors["candidates"]
                     else:
                         payload = response, tensors["candidates"].cpu().tolist()
             messages, payload = shared((messages, payload), rank)
-            single_batch = args.execution_mode in ("sbo_suffix", "sbo_spectre")
+            single_batch = args.execution_mode in ("pre_draft", "sbo_spectre")
             if single_batch:
                 scheduler.controls(messages)
                 if scheduler.stopping:

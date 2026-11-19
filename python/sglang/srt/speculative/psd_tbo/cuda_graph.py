@@ -102,9 +102,10 @@ def execution_config(args):
                 "causal_ar"
                 if getattr(args, "draft_algorithm", "dflash") != "dflash"
                 else (
-                    "causal_anchors_bidirectional_masks"
-                    if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre"
-                    else "native_dflash"
+                    {
+                        "pre_draft": "featureless_anchor_top_boundaries",
+                        "sbo_spectre": "causal_anchors_bidirectional_masks",
+                    }.get(getattr(args, "execution_mode", "psd_tbo"), "native_dflash")
                 )
             )
         ),
