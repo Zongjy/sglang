@@ -31,7 +31,7 @@ class AcceptanceTrace:
             type="metadata", schema="psd_acceptance_trace_v1",
             model=args.model, draft_model=args.draft_model,
             window=args.block_size, execution_mode=args.execution_mode,
-            dcut=args.dcut, max_running_requests=args.max_running_requests,
+            verify_cut=args.verify_cut, max_running_requests=args.max_running_requests,
             acceptance_includes_bonus=True, warmup_excluded=True,
         )) + "\n")
         self.file.flush()
@@ -41,6 +41,7 @@ class AcceptanceTrace:
             return
         rows = []
         confidences = response["confidence"]
+        available = response.get("draft_candidate_limits")
         for i, (slot, count, kept) in enumerate(zip(
             batch["ids"], result["per_request_commits"], result["per_request_keep"]
         )):
@@ -76,6 +77,8 @@ class AcceptanceTrace:
                 output_start=start, context_length=batch["prefix"][i] - count,
                 output_limit=request["limit"], keep=kept, advance=count,
                 accepted_drafts=count - 1, confidence=confidences[i],
+                projected_draft_prefix=(available[i] if available is not None
+                                        else scheduler.executor.window - 1),
                 output_tokens=output[start:],
                 first_eos_output_index=state["first_eos"],
                 ignore_eos=request["ignore_eos"],

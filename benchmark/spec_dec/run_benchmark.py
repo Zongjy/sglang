@@ -18,11 +18,13 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 import launch
 import msgspec
 import sweep
+from method_labels import VERIFY_CUT_POLICIES, canonical_fields, canonical_label, switch_mode
 
 BENCH = Path(__file__).resolve().parent
 
@@ -71,8 +73,8 @@ def parse_args(argv=None, *, allow_unknown=False):
     what = parser.add_argument_group("what to measure")
     what.add_argument(
         "--methods",
-        default="ar,standalone,eagle3,dflash,dflash-cut",
-        help="Comma-separated methods; remote CUT variants accept -online individually",
+        default="ar,standalone,eagle3,dflash,dflash-verify-cut",
+        help="Comma-separated methods; remote verify cut variants accept -online individually",
     )
     what.add_argument("--datasets", default=",".join(sweep.DEFAULT_DATASETS))
     what.add_argument("--request-rate-divisor", type=int, default=4,
@@ -83,8 +85,8 @@ def parse_args(argv=None, *, allow_unknown=False):
                       help="Offered requests/s; inf keeps the client concurrency cap saturated")
     what.add_argument("--num-requests", type=int,
                       help="Measured requests per point; default is 4 x concurrency")
-    what.add_argument("--cut-policy", choices=(*sweep.CUT_POLICIES, "all"),
-                      help="Select a remote chain CUT policy, or all")
+    what.add_argument("--verify-cut-policy", choices=(*VERIFY_CUT_POLICIES, "all"),
+                      help="Select a remote chain verify cut policy, or all")
     what.add_argument("--workload", choices=("individual", "adaserve"), default="individual",
                       help="Individual-dataset throughput sweep, or AdaServe mixed trace/SLO evaluation")
     what.add_argument("--request-rates", type=lambda text: tuple(float(v) for v in text.split(",")),
@@ -110,7 +112,7 @@ def parse_args(argv=None, *, allow_unknown=False):
     what.add_argument("--slo-rescue-extra", type=int, default=2,
                       help="Maximum extra verify positions a cut-goodput rescue plan holds")
     what.add_argument("--psd-cost-profile", type=Path,
-                      help="Reuse a target chain CUT profile; path may contain {concurrency} and {method}")
+                      help="Reuse a target chain verify cut profile; path may contain {concurrency} and {method}")
     what.add_argument(
         "--temperature",
         type=float,
@@ -140,15 +142,28 @@ def parse_args(argv=None, *, allow_unknown=False):
     what.add_argument(
         "--dflash-sps-table",
         type=Path,
-        help="Profiled target/DFlash SPS table; required for dflash-cut",
+        help="Profiled target/DFlash SPS table; required for dflash-verify-cut",
     )
     what.add_argument(
-        "--cut-metrics",
+        "--verify-cut-metrics",
         action="store_true",
-        help="Record chain cut AUC/ECE/log-loss in cut_metrics.json; optional overhead",
+        help="Record verify-cut AUC/ECE/log-loss in verify_cut_metrics.json; optional overhead",
     )
-    what.add_argument("--tbo-cut-objective", choices=["period"],
-                      help="Compatibility flag: remote chain TBO CUT uses G/max(V,D) by default")
+    what.add_argument("--draft-cut", type=split, nargs="?", const=("on",),
+                      help="Post-backbone draft cut for raw DFlash verify cut: off,on for a paired sweep")
+    what.add_argument("--draft-cut-execution", type=split, metavar="eager,graph",
+                      help="Run native adaptive vocabulary pruning eagerly or with segmented CUDA graphs")
+    what.add_argument("--draft-cut-plan",
+                      help="Native DFlash only: adaptive, calibrated (fixed B64), or K:P")
+    what.add_argument("--draft-cut-mat-hint", type=float,
+                      help="Relative MAT drop that triggers a more cautious comparison of TBO draft-cut plans")
+    what.add_argument("--async_overlap", "--async-overlap", type=split, nargs="?",
+                      const=("on",), metavar="MODE[,MODE]",
+                      help="DFlash TBO with verify cut auxiliary scheduling: default (omit worker flag), off or on")
+    what.add_argument("--tbo-verify-cut-objective", choices=["period"],
+                      help="Compatibility flag: remote chain TBO verify cut uses G/max(V,D) by default")
+    what.add_argument("--psd-draft-head", choices=("torch", "fused"),
+                      help="Vocabulary reduction for remote chain DFlash")
     what.add_argument("--psd-dflash-backend", choices=("dflash", "dspark"),
                       help="PSD DFlash executor: dflash for z-lab b16; dspark for DeepSpec checkpoints (default)")
     what.add_argument("--target-kv-offload-fraction", type=float, default=0.,
@@ -156,7 +171,7 @@ def parse_args(argv=None, *, allow_unknown=False):
     what.add_argument(
         "--dflash-online-calibration",
         action="store_true",
-        help="Enable online acceptance calibration for DFlash native/remote chain CUT; "
+        help="Enable online acceptance calibration for DFlash native/remote chain verify cut; "
         "append -online to result labels",
     )
     what.add_argument(
@@ -172,7 +187,7 @@ def parse_args(argv=None, *, allow_unknown=False):
     what.add_argument(
         "--dspark-sps-table",
         type=Path,
-        help="Profiled DSpark SPS cost table; required for dspark-cut",
+        help="Profiled DSpark SPS cost table; required for dspark-verify-cut",
     )
     what.add_argument(
         "--dspark-confidence-sts",
@@ -307,8 +322,14 @@ def parse_args(argv=None, *, allow_unknown=False):
         parser.error("repeat-subdir only supports the legacy 'compare' layout")
     args.methods = split(args.methods)
     args.datasets = split(args.datasets)
+    if args.async_overlap is not None and (
+        not args.async_overlap or not set(args.async_overlap) <= {"default", "off", "on"}
+        or {"default", "off"} <= set(args.async_overlap)
+        or len(args.async_overlap) != len(set(args.async_overlap))
+    ):
+        parser.error("--async_overlap accepts default or off as baseline, and on, each at most once")
     try:
-        args.methods = sweep.select_cut_policy(args.methods, args.cut_policy)
+        args.methods = sweep.select_verify_cut_policy(args.methods, args.verify_cut_policy)
     except ValueError as error:
         parser.error(str(error))
     if not args.methods or not args.datasets:
@@ -319,7 +340,7 @@ def parse_args(argv=None, *, allow_unknown=False):
         parser.error("--temperature must be finite and nonnegative")
     if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
-    if any(name in ("pre_draft", "pre_draft+cut") for name in args.methods):
+    if any(name in ("pre_draft", "pre_draft+verify-cut") for name in args.methods):
         from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
 
         try:
@@ -351,11 +372,11 @@ def parse_args(argv=None, *, allow_unknown=False):
         if args.workload != "adaserve":
             parser.error("--tbt-slo-ms requires --workload adaserve")
         if any(sweep.cut_family(name)[1] in sweep.SLO_CUT_POLICIES for name in args.methods):
-            parser.error("SLO CUT policies optimize mean TPOT, not P99 TBT; use the baseline methods for TBT evaluation")
+            parser.error("SLO verify cut policies optimize mean TPOT, not P99 TBT; use the baseline methods for TBT evaluation")
         if args.slo_scale != 1.0:
             parser.error("--tbt-slo-ms replaces the mean-TPOT scale; omit --slo-scale")
     if any(sweep.cut_family(name)[1] in sweep.SLO_CUT_POLICIES for name in args.methods) and args.workload != "adaserve":
-        parser.error("SLO CUT methods require --workload adaserve")
+        parser.error("SLO verify cut methods require --workload adaserve")
     if (not args.request_rates or any(not math.isfinite(q) or q <= 0 for q in args.request_rates)
             or not math.isfinite(args.adaserve_trace_rps) or args.adaserve_trace_rps <= 0
             or args.trace_requests < 0 or args.baseline_requests < 1
@@ -381,13 +402,17 @@ def method_options(args):
         psd_dflash_backend=args.psd_dflash_backend,
         dflash_sps_table=args.dflash_sps_table,
         dflash_online_calibration=args.dflash_online_calibration,
-        tbo_cut_objective=args.tbo_cut_objective,
+        tbo_verify_cut_objective=args.tbo_verify_cut_objective,
+        async_overlap=args.async_overlap,
+        draft_cut=args.draft_cut, draft_cut_plan=args.draft_cut_plan,
+        draft_cut_mat_hint=args.draft_cut_mat_hint,
+        draft_cut_execution=args.draft_cut_execution,
         slo_max_tokens=args.slo_max_tokens,
         slo_reserve_ratio=args.slo_reserve_ratio,
         slo_rescue_max=args.slo_rescue_max,
         slo_rescue_extra=args.slo_rescue_extra,
         target_kv_offload_fraction=args.target_kv_offload_fraction,
-        cut_metrics=args.cut_metrics,
+        verify_cut_metrics=args.verify_cut_metrics,
         dspark_draft_tokens=args.dspark_draft_tokens,
         dspark_model=args.dspark_model,
         dspark_sps_table=args.dspark_sps_table,
@@ -456,6 +481,7 @@ def launcher_for(args, options):
         psd_draft_mem_fraction_static=args.psd_draft_mem_fraction_static,
         psd_prefill_token_budget=args.psd_prefill_token_budget,
         psd_pending_packet_mib=args.psd_pending_packet_mib,
+        psd_draft_head=args.psd_draft_head,
         startup_timeout=args.startup_timeout,
         case_timeout=args.case_timeout,
         request_timeout_s=args.request_timeout_s,
@@ -565,12 +591,12 @@ def capture_dspark_info(url, directory):
         json.dumps(payload, indent=2) + "\n"
     )
     metrics = [
-        s["cut_metrics"]
+        s.get("verify_cut_metrics", s.get("cut_metrics"))
         for s in payload.get("internal_states", [])
-        if s.get("cut_metrics")
+        if s.get("verify_cut_metrics", s.get("cut_metrics"))
     ]
     if metrics:
-        (directory / "cut_metrics.json").write_text(
+        (directory / "verify_cut_metrics.json").write_text(
             json.dumps({
                 "per_dp_rank": metrics,
                 "includes_warmup": any(m.get("includes_warmup", True) for m in metrics),
@@ -583,7 +609,7 @@ def print_plan(run, points):
     """The exact processes a run would start, in the order it would start them."""
     for dataset, method, concurrency in points:
         directory = directory_for(run, dataset, method, concurrency)
-        print(f"[{method.name}] C={concurrency}, output={directory}", flush=True)
+        print(f"[{canonical_label(method.name)}] C={concurrency}, output={directory}", flush=True)
         commands = [
             *launch.commands(method, settings_for(run, method), concurrency, directory=directory),
             launch.client_command(
@@ -600,6 +626,26 @@ def print_plan(run, points):
             print(f"{command.role}: {launch.format_command(command)}", flush=True)
 
 
+def reusable_point(run, dataset, method, concurrency, directory, fingerprint):
+    identity_path = directory / "point.json"
+    if identity_path.exists() and json.loads(identity_path.read_text()) != fingerprint:
+        raise ValueError(f"Point configuration changed: {directory}; use a new output root")
+    if sweep.done(directory, method) and identity_path.exists():
+        from report import validate_case
+        try:
+            rows = json.loads(sweep.summary_path(directory, method).read_text())
+            if len(rows) != 1:
+                raise ValueError("expected one load point per directory")
+            validate_case(rows[0], directory, run.launcher.max_tokens,
+                          point_record(run, dataset, method, concurrency),
+                          ignore_eos=run.launcher.ignore_eos, method_args=method.args)
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            print(f"rerun invalid point: {directory}: {error}", flush=True)
+        else:
+            return True
+    return False
+
+
 def run_points(run, points, *, resume):
     """Measure each point, isolating failures so one bad point cannot stop the rest."""
     points = list(points)
@@ -608,23 +654,12 @@ def run_points(run, points, *, resume):
         directory = directory_for(run, dataset, method, concurrency)
         fingerprint = point_identity(run, dataset, method, concurrency)
         identity_path = directory / "point.json"
-        if identity_path.exists() and json.loads(identity_path.read_text()) != fingerprint:
+        if resume and reusable_point(run, dataset, method, concurrency, directory, fingerprint):
+            print(f"skip: {directory}", flush=True)
+            continue
+        if not resume and identity_path.exists() and json.loads(identity_path.read_text()) != fingerprint:
             raise ValueError(f"Point configuration changed: {directory}; use a new output root")
-        if resume and sweep.done(directory, method) and identity_path.exists():
-            from report import validate_case
-            try:
-                rows = json.loads(sweep.summary_path(directory, method).read_text())
-                if len(rows) != 1:
-                    raise ValueError("expected one load point per directory")
-                validate_case(rows[0], directory, run.launcher.max_tokens,
-                              point_record(run, dataset, method, concurrency),
-                              ignore_eos=run.launcher.ignore_eos)
-            except (ValueError, KeyError, TypeError, OSError) as error:
-                print(f"rerun invalid point: {directory}: {error}", flush=True)
-            else:
-                print(f"skip: {directory}", flush=True)
-                continue
-        print(f"[{method.name}] C={concurrency}, output={directory}", flush=True)
+        print(f"[{canonical_label(method.name)}] C={concurrency}, output={directory}", flush=True)
         directory.mkdir(parents=True, exist_ok=True)
         identity_path.write_text(json.dumps(fingerprint, indent=2) + "\n")
         # A failed rerun must never leave a previously successful summary usable.
@@ -650,16 +685,28 @@ def tag_gpu_count(directory, method, settings):
         return
     rows = json.loads(path.read_text())
     diagnostics = directory / "engine_diagnostics.json"
-    runtime = json.loads(diagnostics.read_text()) if diagnostics.is_file() else {}
+    runtime = canonical_fields(json.loads(diagnostics.read_text())) if diagnostics.is_file() else {}
+    counters = runtime.get("draft_cut_counts")
+    if method.engine == "sglang" and (directory / "verify_cut_metrics.json").exists():
+        native = json.loads((directory / "verify_cut_metrics.json").read_text())["per_dp_rank"][0]
+        counters = canonical_fields(native).get("draft_cut_counts")
     for row in rows:
+        probe_flag = "--speculative-dflash-draft-cut" if method.engine == "sglang" else "--draft-cut"
+        if probe_flag in method.args and counters is not None:
+            row["draft_cut"] = method.args[method.args.index(probe_flag) + 1]
+            row.update({f"draft_cut_{key}": value for key, value in counters.items()})
         row["num_gpus"] = launch.gpu_count(method, settings)
         row["output_throughput_per_gpu_tok_s"] = row["output_throughput_tok_s"] / row["num_gpus"]
         for quantile in ("p90", "p99"):
             value = row.get(f"tpot_{quantile}_s")
             row[f"tpot_{quantile}_ms"] = None if value is None else value * 1000
         for source, destination in (
-            ("cut_objective", "cut_objective"),
-            ("cut_policy", "cut_policy"),
+            ("verify_cut_objective", "verify_cut_objective"),
+            ("verify_cut_policy", "verify_cut_policy"),
+            ("async_overlap", "async_overlap"),
+            ("aux_exposed_steps", "aux_exposed_steps"),
+            ("aux_staged_steps", "aux_staged_steps"),
+            ("aux_deferred_handoffs", "aux_deferred_handoffs"),
             ("peak_active_requests", "server_peak_active_requests"),
             ("mean_active_requests_while_busy", "server_mean_active_requests_while_busy"),
             ("mean_verify_batch_size", "mean_verify_batch_size"),
@@ -685,7 +732,8 @@ def collect(root, datasets):
         for row in json.loads(path.read_text()):
             if row.get("completed") != row.get("num_requests"):
                 continue
-            rows.append({"dataset": dataset, "label": label, **row})
+            rows.append({**canonical_fields(row), "dataset": dataset,
+                         "label": canonical_label(row.get("label", label))})
     return rows
 
 
@@ -721,8 +769,10 @@ def json_value(value):
         # Optional placement overrides must not invalidate existing manifests
         # when unused. Explicit overrides remain part of the run identity.
         optional = {"psd_target_mem_fraction_static", "psd_draft_mem_fraction_static",
-                    "psd_dflash_backend", "psd_prefill_token_budget", "psd_pending_packet_mib",
-                    "chunked_prefill_size"}
+                    "async_overlap", "draft_cut", "draft_cut_plan", "draft_cut_mat_hint",
+                    "draft_cut_execution", "psd_dflash_backend", "psd_prefill_token_budget",
+                    "psd_pending_packet_mib",
+                    "chunked_prefill_size", "psd_draft_head"}
         return {k: json_value(v) for k, v in value.items()
                 if k not in optional or v is not None}
     if isinstance(value, (tuple, list)):
@@ -750,6 +800,21 @@ def identity_hash(identity):
 def point_identity(run, dataset, method, concurrency):
     settings = settings_for(run, method)
     profiles = {arg: file_hash(arg) for arg in method.args if Path(arg).is_file()}
+    if method.engine == "psd" and switch_mode(method.name, "draft_cut") == "on":
+        source = launch.REPO / "python/sglang/srt/speculative/psd_tbo"
+        for name in ("online_draft_cut.py", "scheduler.py", "model.py", "cuda_graph.py"):
+            profiles[name] = file_hash(source / name)
+    if method.engine == "sglang" and switch_mode(method.name, "draft_cut") == "on":
+        if "--speculative-dflash-draft-cut-plan" in method.args and method.args[
+            method.args.index("--speculative-dflash-draft-cut-plan") + 1
+        ] == "adaptive":
+            source = launch.REPO / "python/sglang/srt/speculative"
+            for name in ("dflash_probe_graph.py", "dflash_draft_probe.py",
+                         "draft_distribution_confidence.py", "dspark_components/dspark_worker_v2.py"):
+                profiles[name] = file_hash(source / name)
+            key = "SGLANG_DFLASH_DRAFT_CUT_GRAPH"
+            profiles[key] = dict(method.env).get(key, os.environ.get(key, "1"))
+
     profile = launch.cost_profile_path(method, settings, concurrency)
     if profile is not None:
         profiles[str(profile)] = file_hash(profile)
@@ -805,7 +870,7 @@ def cli_values(options):
 
 def validate_profiles(args, methods):
     if any(m.engine == "sglang" and m.draft_algorithm == "dflash"
-           and "--speculative-dflash-dcut-mode" in m.args for m in methods):
+           and "--speculative-dflash-verify-cut-mode" in m.args for m in methods):
         from profile_dspark_sps import validate_table
         validate_table(args.dflash_sps_table, target_model=args.target_model,
             draft_model=args.dflash_model, draft_tokens=args.dflash_draft_tokens,
@@ -831,10 +896,12 @@ def psd_profile_binding(method, settings):
             "disable_target_cuda_graph", "disable_draft_cuda_graph", "temperature", "top_p",
             "auto_profile_contexts", "auto_profile_samples")
     overrides = ("psd_target_mem_fraction_static", "psd_draft_mem_fraction_static",
-                 "psd_prefill_token_budget", "psd_pending_packet_mib")
+                 "psd_prefill_token_budget", "psd_pending_packet_mib", "psd_draft_head")
     keys += tuple(key for key in overrides if getattr(settings, key) is not None)
+    # Verify cut uses the same isolated model timings under each auxiliary schedule.
+    model_args = launch.cost_profile_method(method).args
     return json_value(dict(settings={key: getattr(settings, key) for key in keys},
-                           method_args=method.args))
+                           method_args=model_args))
 
 
 def validate_psd_profile(profile, method, settings, concurrency):
@@ -866,23 +933,31 @@ def validate_psd_profile(profile, method, settings, concurrency):
     if "benchmark_binding" in profile:
         expected["benchmark_binding"] = psd_profile_binding(method, settings)
     for key, value in expected.items():
-        if profile.get(key) != value:
+        saved = profile.get(key)
+        if key == "benchmark_binding" and isinstance(saved, dict):
+            aliases = {"--dcut": "--verify-cut", "--cut-policy": "--verify-cut-policy",
+                       "--tbo-cut-objective": "--tbo-verify-cut-objective"}
+            saved = {**saved, "method_args": [aliases.get(arg, arg)
+                      for arg in saved.get("method_args", ())]}
+        if saved != value:
             raise ValueError(f"PSD cost profile {key} mismatch; reprofile with the current configuration")
     # The worker also checks the actual captured CUDA graph grid after model init.
 
 
 def profile_psd(args, *, reuse):
-    # Do not construct native CUT methods here: their table may not exist yet.
+    # Do not construct native verify cut methods here: their table may not exist yet.
     names = [name for name in args.methods
-             if name in ("pre_draft", "pre_draft+cut") or ("-tbo" in name and "tree" not in name)]
-    methods = [m for m in sweep.methods(names, method_options(args)) if launch.uses_psd_cost_profile(m, args.pre_draft_branches)]
+             if name in ("pre_draft", "pre_draft+verify-cut") or ("-tbo" in name and "tree" not in name)]
+    options = msgspec.structs.replace(method_options(args), draft_cut_plan=None, draft_cut_execution=None)
+    methods = [m for m in sweep.methods(names, options) if launch.uses_psd_cost_profile(m, args.pre_draft_branches)]
     if not methods:
-        print("No remote CUT methods selected for profiling.", flush=True)
+        print("No remote verify cut methods selected for profiling.", flush=True)
         return 0
     run = Run(root=Path(), datasets={}, launcher=launcher_for(args, method_options(args)),
               psd_gpus=args.psd_gpus)
     jobs = {}
     for method in methods:
+        method = launch.cost_profile_method(method)
         settings = settings_for(run, method)
         launch.validate(method.engine, settings)
         for concurrency in args.concurrency:
@@ -940,9 +1015,9 @@ def profile_command(config, argv):
         return profile_native(cli_values({**shared, **options, "reuse": selected.reuse}) + remaining)
     if "--help" in remaining or "-h" in remaining:
         parser.print_help()
-        print("all: native chain + selected remote chain CUT methods; tbo: remote only.\n"
+        print("all: native chain + selected remote chain verify-cut methods; tbo: remote only.\n"
               "Uses run's model, placement, --methods and --concurrency flags.\n"
-              "Native probe options come from [profile] or CLI (see --kind chain --help).\n"
+              "Native draft-cut options come from [profile] or CLI (see --kind chain --help).\n"
               "--dry-run prints launches; --reuse skips matching saved profiles.")
         return 0
     common_options = {key: options[key] for key in (*shared_keys, "repeats") if key in options}
@@ -967,6 +1042,43 @@ def profile_command(config, argv):
     return profile_psd(args, reuse=selected.reuse)
 
 
+def recorded_method(run, dataset, method, concurrency, record):
+    """Reuse the original spelling only for an existing manifest entry."""
+    candidate = msgspec.structs.replace(method, name=record["label"])
+    # TP1 DFlash verify cut defaulted to async off before the explicit ablation.
+    # Keep its original argv only if the entire saved point fingerprint matches.
+    if (record["target_tp"] == 1 and candidate.execution_mode == "psd_tbo"
+            and candidate.draft_algorithm == "dflash"
+            and candidate.args[-2:] == ("--async_overlap", "off")
+            and switch_mode(record["label"], "async_overlap") is None):
+        implicit = msgspec.structs.replace(candidate, args=candidate.args[:-2])
+        if identity_hash(point_identity(run, dataset, implicit, concurrency)) == record["identity_sha256"]:
+            return implicit
+    return candidate
+
+
+def extends_async_sweep(saved, new):
+    """Allow extra async modes while retaining every previous point and its identity."""
+    if {k: v for k, v in saved.items() if k not in ("expected", "resolved_args")} != {
+        k: v for k, v in new.items() if k not in ("expected", "resolved_args")
+    }:
+        return False
+    old_args = saved["resolved_args"].copy()
+    new_args = new["resolved_args"].copy()
+    after = new_args.pop("async_overlap", None) or ["default"]
+    before = old_args.pop("async_overlap", None) or (["default"] if "default" in after else ["off"])
+    old = {p["path"]: p for p in saved["expected"]}
+    points = {p["path"]: p for p in new["expected"]}
+    if (old_args != new_args or not set(before) <= set(after)
+            or len(old) != len(saved["expected"]) or len(points) != len(new["expected"])
+            or any(points.get(path) != point for path, point in old.items())):
+        return False
+    added_modes = set(after) - set(before)
+    baseline = "default" if "default" in after else "off"
+    return all((switch_mode(points[path]["label"], "async_overlap") or baseline) in added_modes
+               for path in points.keys() - old.keys())
+
+
 def execute(args, *, legacy=False):
     methods = sweep.methods(args.methods, method_options(args))
     if args.workload == "adaserve":
@@ -980,24 +1092,35 @@ def execute(args, *, legacy=False):
         return status
     validate_profiles(args, methods)
     run = build_run(args)
+    manifest_path = run.root / "experiment.json"
+    saved = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
+    resuming = bool(saved and args.resume)
+    recorded = {
+        (p["repeat"], p["dataset"], canonical_label(p["label"]), p["max_concurrency"]): p
+        for p in saved["expected"]
+    } if resuming else {}
     runs, expected = [], []
     for repeat in range(1, args.repeats + 1):
         root = run.root if legacy and args.repeats == 1 else run.root / f"r{repeat}" / args.repeat_subdir
         current = msgspec.structs.replace(run, root=root, seed=args.seed + repeat - 1)
         # Alternate method order between repetitions to reduce fixed-order effects.
         ordered = methods if repeat % 2 else list(reversed(methods))
-        points = list(sweep.points(ordered, args.datasets, args.concurrency))
+        points = []
         runs.append((current, points))
-        for dataset, method, concurrency in points:
+        for dataset, method, concurrency in sweep.points(ordered, args.datasets, args.concurrency):
+            previous = recorded.get((repeat, dataset, method.name, concurrency))
+            if previous:
+                method = recorded_method(current, dataset, method, concurrency, previous)
+            points.append((dataset, method, concurrency))
             launch.validate(method.engine, settings_for(current, method))
             record = point_record(current, dataset, method, concurrency)
             record.update(repeat=repeat,
                 path=str(directory_for(current, dataset, method, concurrency).relative_to(run.root)))
-            if not args.dry_run:
+            if not args.dry_run or resuming:
                 record["identity_sha256"] = identity_hash(point_identity(current, dataset, method, concurrency))
             expected.append(record)
 
-    if args.dry_run:
+    if args.dry_run and not resuming:
         for current, points in runs:
             print_plan(current, points)
         print(f"{len(expected)} points ({args.repeats} repetitions); output={run.root}", flush=True)
@@ -1007,15 +1130,33 @@ def execute(args, *, legacy=False):
         warmup_requests=args.warmup_requests, expected=expected,
         resolved_args=json_value({k: v for k, v in vars(args).items() if k not in ("resume", "dry_run", "no_plot")}),
         datasets={k: file_hash(v) for k, v in run.datasets.items()})
-    manifest_path = run.root / "experiment.json"
-    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
+    if saved and saved != manifest and not (resuming and extends_async_sweep(saved, manifest)):
         raise ValueError(f"Experiment differs from {manifest_path}; use a new output root")
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    if args.dry_run:
+        pending_count = 0
+        for current, points in runs:
+            pending = []
+            for dataset, method, concurrency in points:
+                directory = directory_for(current, dataset, method, concurrency)
+                fingerprint = point_identity(current, dataset, method, concurrency)
+                if not reusable_point(current, dataset, method, concurrency, directory, fingerprint):
+                    pending.append((dataset, method, concurrency))
+            pending_count += len(pending)
+            print_plan(current, pending)
+        print(f"{len(expected)} points: {len(expected) - pending_count} reusable, {pending_count} to run", flush=True)
+        return 0
+    if saved != manifest:
+        with TemporaryDirectory(dir=run.root) as staging:
+            staged = Path(staging) / manifest_path.name
+            staged.write_text(json.dumps(manifest, indent=2) + "\n")
+            if saved is not None:
+                staged.chmod(manifest_path.stat().st_mode & 0o777)
+            staged.replace(manifest_path)
     failures = []
     all_rows = []
     for repeat, (current, points) in enumerate(runs, 1):
         failures.extend(run_points(current, points, resume=args.resume))
-        rows = collect(current.root, set(args.datasets))
+        rows = [dict(row, label=canonical_label(row["label"])) for row in collect(current.root, set(args.datasets))]
         if rows:
             write_csv(current.root / "summary.csv", rows)
             all_rows.extend(dict(repeat=repeat, **row) for row in rows)

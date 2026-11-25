@@ -82,7 +82,7 @@ class Frontend:
                 model_path=self.args.model,
                 max_running_requests=self.args.max_running_requests,
                 execution_mode=self.args.execution_mode,
-                dcut=self.args.dcut,
+                verify_cut=self.args.verify_cut,
                 execution=execution_config(self.args),
                 ignore_eos="optional",
             )

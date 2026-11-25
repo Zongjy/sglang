@@ -711,23 +711,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._dcut_eager_sampler = None
         self._dcut_last_confidence = None
         self._draft_request_ratio = get_spec().speculative_dflash_draft_request_ratio
-        if get_spec().speculative_dflash_dcut_mode != "off":
+        if get_spec().speculative_dflash_verify_cut_mode != "off":
             if self.block_size < 2 or self._is_domino or self.selector is not None:
                 raise ValueError(
-                    "D-Cut requires vanilla DFlash with block_size >= 2 (Domino and DFlash2 are unsupported)"
+                    "Verify cut requires vanilla DFlash with block_size >= 2 (Domino and DFlash2 are unsupported)"
                 )
             if SIMULATE_ACC_LEN > 0:
-                raise ValueError("D-Cut cannot be combined with simulated acceptance")
+                raise ValueError("Verify cut cannot be combined with simulated acceptance")
             self._dcut_planner = DFlashDcutPlanner(
-                mode=get_spec().speculative_dflash_dcut_mode,
+                mode=get_spec().speculative_dflash_verify_cut_mode,
                 draft_request_ratio=get_spec().speculative_dflash_draft_request_ratio,
                 window=self.block_size,
-                table_path=get_spec().speculative_dflash_dcut_sps_table_path,
-                online_calibration=get_spec().speculative_dflash_dcut_online_calibration,
-                record_metrics=get_spec().speculative_cut_metrics,
+                table_path=get_spec().speculative_dflash_verify_cut_sps_table_path,
+                online_calibration=get_spec().speculative_dflash_verify_cut_online_calibration,
+                record_metrics=get_spec().speculative_verify_cut_metrics,
                 device=self.device,
             )
-            head_path = get_spec().speculative_dflash_dcut_confidence_head
+            head_path = get_spec().speculative_dflash_verify_cut_confidence_head
             self._dcut_confidence = (
                 DSparkHeadConfidence(
                     path=head_path,
@@ -738,7 +738,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 if head_path
                 else MaxProbConfidence(
-                    log_prob=get_spec().speculative_dflash_dcut_online_calibration
+                    log_prob=get_spec().speculative_dflash_verify_cut_online_calibration
                 )
             )
         self.draft_model.set_block_size(self.block_size)
@@ -1763,7 +1763,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _sample_dcut_eager(self, *, hidden_states, lm_head, bs):
         if not is_dense_head_weight(getattr(lm_head, "weight", None)):
-            raise ValueError("D-Cut requires a dense target LM head")
+            raise ValueError("Verify cut requires a dense target LM head")
         shard = getattr(lm_head, "shard_indices", None)
         tp_group = get_tp_group()
         if shard is not None and shard.num_added_elements:

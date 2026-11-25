@@ -372,6 +372,8 @@ class NativeExecutor:
         draft=False,
         embeds=None,
         tree=None,
+        layout=None,
+        model_gate=None,
     ):
         from sglang.srt.model_executor.forward_batch_info import (
             CaptureHiddenMode,
@@ -400,8 +402,7 @@ class NativeExecutor:
             if draft or not getattr(self, "capture_target_features", True)
             else CaptureHiddenMode.FULL
         )
-        layout = None
-        if not prefill and not draft and tree is None:
+        if layout is None and not prefill and not draft and tree is None:
             layout = RaggedVerifyLayout.from_verify_lens(
                 verify_lens_cpu=counts,
                 device=self.device,
@@ -479,7 +480,12 @@ class NativeExecutor:
                     )
                 )
             layout = batch.spec_info.ragged_verify_layout
-        result = self.runner.forward(batch)
+        if model_gate is None:
+            result = self.runner.forward(batch)
+        else:
+            from .async_overlap import gated_forward
+
+            result = gated_forward(self.runner, batch, model_gate)
         if self.kv_offload is not None:
             self.kv_offload.finish_forward()
         self.last_graph = result.can_run_graph
@@ -522,7 +528,7 @@ class RemoteDraftExecutor(NativeExecutor):
             if saved["mask_token_id"] != self.mask or saved.get("per_position"):
                 raise ValueError("unsupported trained mask embedding")
             self.embedding[self.mask].copy_(saved["embedding"])
-        from .cuda_graph import ContextKVGraphs, DraftHead
+        from .cuda_graph import BoundedDraftHead, ContextKVGraphs, DraftHead
 
         self.sbo_spectre_draft = None
         self.pre_draft = None
@@ -535,11 +541,30 @@ class RemoteDraftExecutor(NativeExecutor):
             self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
             self.sbo_spectre_draft = SboSpectreDraftRunner(self)
             return
-        self.draft_head = DraftHead(self.head, self.window, args.microbatch)
+        fused = getattr(args, "draft_head", "torch") == "fused"
+        self.draft_head = DraftHead(self.head, self.window, args.microbatch, fused=fused)
+        self.bounded_head = None
+        self.bounded_graph = None
         if self.graph_enabled:
             self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
         self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
+        self.dense_graph = self.runner.decode_cuda_graph_runner
         self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+        if self.graph_enabled and getattr(args, "draft_cut", "off") == "on":
+            # Keep the normal dense draft graph for the online baseline. The
+            # bounded path needs the same backbone with its head left outside.
+            dense_backend = self.runner.attn_backend
+            self.runner.attn_backend = self.runner._get_attention_backend()
+            self.runner.capture_tail_hooks.remove(self.draft_head.capture_hook)
+            try:
+                self.runner.init_decode_cuda_graph()
+                self.bounded_graph = self.runner.decode_cuda_graph_runner
+            finally:
+                self.runner.attn_backend = dense_backend
+                self.runner.decode_cuda_graph_runner = self.dense_graph
+            self.bounded_head = BoundedDraftHead(
+                self.head, args.microbatch * (self.window - 1), fused=fused
+            )
         if args.execution_mode == "pre_draft":
             from .sbo_spectre_draft import PreDraftRunner
 
@@ -607,30 +632,97 @@ class RemoteDraftExecutor(NativeExecutor):
             return self.pre_draft(
                 ids, prefix, values["anchors"], message["branch_positions"], bonus
             )
+        if "draft_cut_budget" in message:
+            return self.propose(
+                ids, prefix, bonus,
+                model_gate=message.get("model_gate"),
+                draft_cut_budget=message["draft_cut_budget"],
+                probe_limits=message.get("probe_limits"),
+                probe_history=message.get("probe_history"),
+            )
+        if "model_gate" in message:
+            return self.propose(ids, prefix, bonus, model_gate=message["model_gate"])
         return self.propose(ids, prefix, bonus)
 
-    def propose(self, ids, prefix, bonus):
+    def propose(self, ids, prefix, bonus, *, model_gate=None, draft_cut_budget=None,
+                probe_limits=None, probe_history=None):
+        from .cuda_graph import project_draft_cut
+
+        batch = len(ids)
+        depth = self.window - 1
         tokens = torch.full(
-            (len(ids), self.window), self.mask, dtype=torch.int64, device=self.device
+            (batch, self.window), self.mask, dtype=torch.int64, device=self.device
         )
         tokens[:, 0] = bonus
-        out = self.forward(
-            ids=ids,
-            starts=list(prefix),
-            counts=[self.window] * len(ids),
-            tokens=tokens.flatten(),
-            draft=True,
-            embeds=F.embedding(tokens.flatten(), self.embedding),
+        pilot = repair = 0
+        if draft_cut_budget is not None:
+            pilot, repair = draft_cut_budget
+            if (
+                probe_limits is None or probe_history is None
+                or len(probe_limits) != batch or len(probe_history) != batch
+                or any(type(n) is not int or not 0 <= n <= depth
+                       for n in (*probe_limits, *probe_history))
+            ):
+                raise ValueError("invalid per-request draft cut geometry")
+        bounded = (
+            self.bounded_head is not None and self.bounded_graph is not None
+            and self.bounded_head.supports(pilot, repair)
+            and pilot + repair <= sum(probe_limits)
         )
-        if self.last_graph:
-            proposed, scores = (
-                self.draft_head.proposed[: len(ids)],
-                self.draft_head.confidence[: len(ids)],
+        if bounded and model_gate is not None:
+            model_gate.include_vocab_output = True
+        if bounded:
+            cut_geometry = torch.tensor((probe_limits, probe_history), pin_memory=True)
+            cut_geometry = cut_geometry.to(self.device, non_blocking=True)
+            self.runner.decode_cuda_graph_runner = self.bounded_graph
+        try:
+            out = self.forward(
+                ids=ids,
+                starts=list(prefix),
+                counts=[self.window] * batch,
+                tokens=tokens.flatten(),
+                draft=True,
+                embeds=F.embedding(tokens.flatten(), self.embedding),
+                model_gate=model_gate,
             )
+            graph = self.runner.decode_cuda_graph_runner
+            reference_bs = getattr(graph, "bs", batch) if self.last_graph else batch
+        finally:
+            if bounded:
+                self.runner.decode_cuda_graph_runner = self.dense_graph
+        response = {}
+        if bounded:
+            hidden = out.hidden_states[:batch * self.window].reshape(batch, self.window, -1)[:, 1:]
+            proposed, scores, lengths = project_draft_cut(
+                hidden, self.bounded_head.project, *cut_geometry.unbind(), pilot, repair,
+            )
+            if model_gate is not None:
+                model_gate.finish_vocab_output()
+            # Transfer the lengths and confidence together after both heads
+            # have run. The second projection never waits for a host read.
+            rows = torch.cat((lengths[:, None].to(scores.dtype), scores), dim=1).cpu().tolist()
+            response["draft_candidate_limits"] = [int(row[0]) for row in rows]
+            response["confidence"] = [row[1:] for row in rows]
         else:
-            proposed, scores = self.draft_head.compute(out.hidden_states)
+            pilot = repair = 0
+            if self.last_graph:
+                proposed, scores = self.draft_head.proposed[:batch], self.draft_head.confidence[:batch]
+            else:
+                proposed, scores = self.draft_head.compute(out.hidden_states)
+            response["confidence"] = scores.cpu().tolist()
+            if draft_cut_budget is not None:
+                response["draft_candidate_limits"] = probe_limits
+        if draft_cut_budget is not None:
+            dense_rows = reference_bs * depth
+            response["draft_cut_budget"] = [pilot, repair]
+            response["draft_cut_counts"] = dict(
+                steps=1, active_steps=int(bounded), available_rows=batch * depth,
+                evaluated_rows=pilot + repair if bounded else batch * depth,
+                projected_rows=pilot + repair if bounded else dense_rows,
+                dense_reference_rows=dense_rows, repair_rows=repair,
+            )
         tokens[:, 1:] = proposed
-        return dict(confidence=scores.cpu().tolist()), {"candidates": tokens}
+        return response, {"candidates": tokens}
 
 
 class RemoteLMHead(torch.nn.Module):
@@ -866,6 +958,23 @@ class TargetExecutor(NativeExecutor):
                 self.device, self.request_count, self.window
             )
 
+        if getattr(args, "async_overlap", None) is not None:
+            split = (self.request_count + 1) // 2
+            self.lane_workspaces = [
+                VerifyWorkspace(self.device, split, self.window) for _ in range(2)
+            ]
+
+    def stage_verify(self, lane_index, candidates, keep):
+        from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        tokens = self.lane_workspaces[lane_index].prepare(candidates, keep)
+        layout = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=keep, device=self.device, grid=self.verify_graph_grid() or [sum(keep)]
+        )
+        event = torch.cuda.Event()
+        event.record()
+        return keep, tokens, layout, event
+
     def enable_kv_offload(self, fraction):
         if not self.execution_optimized or self.tree_enabled:
             raise ValueError("target KV offload requires the optimized chain executor")
@@ -959,7 +1068,8 @@ class TargetExecutor(NativeExecutor):
             per_request_keep=keep,
         )
 
-    def verify(self, lane, keep, candidates, tree_metadata=None):
+    def verify(self, lane, keep, candidates, tree_metadata=None, *, lane_index=None,
+               prepared=None, model_gate=None, after_launch=None):
         if self.tree_enabled:
             from .tree_execution import verify_tree
 
@@ -970,12 +1080,31 @@ class TargetExecutor(NativeExecutor):
             return self._verify_legacy(lane, keep, candidates)
         keep = self._clip_keep(lane, keep, candidates)
         start_ns = time.monotonic_ns()
-        tokens = self.verify_workspace.prepare(candidates, keep)
+        workspace = self.verify_workspace if lane_index is None else self.lane_workspaces[lane_index]
+        kwargs = {}
+        if prepared is not None:
+            staged_keep, tokens, layout, event = prepared
+            stream = torch.cuda.current_stream(self.device)
+            stream.wait_event(event)
+            if staged_keep == keep:
+                for tensor in (tokens, layout.verify_lens, layout.extend_start_loc, layout.qo_indptr_device):
+                    tensor.record_stream(stream)
+                kwargs["layout"] = layout
+            else:
+                # Before rewriting pinned metadata, finish its previous H2D copy.
+                event.synchronize()
+                tokens = workspace.prepare(candidates, keep)
+        else:
+            tokens = workspace.prepare(candidates, keep)
+        if model_gate is not None:
+            kwargs["model_gate"] = model_gate
         out = self.forward(
-            ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens
+            ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens, **kwargs
         )
+        if after_launch is not None:
+            after_launch()
         ar_draft = draft_algorithm(self) not in ("dflash", "dspark")
-        commits, generated, bonus, features, inputs, boundary = self.verify_workspace.finish(
+        commits, generated, bonus, features, inputs, boundary = workspace.finish(
             candidates,
             out.next_token_logits.argmax(-1),
             lane["bonus"],

@@ -52,15 +52,15 @@ def critical_fallback_ratio(draft_ms, verify_ms, accepted_length, parallel_draft
 class SboSpectreScheduler(SingleBatchScheduler):
     def __init__(self, executor, client, args, rank, events, profile=None):
         super().__init__(executor, client, args, rank, events)
-        if args.dcut not in ("off", "auto"):
-            raise ValueError("SBO-spectre supports D-Cut off or auto")
+        if args.verify_cut not in ("off", "auto"):
+            raise ValueError("SBO-spectre supports verify cut off or auto")
         self.verify_cap = args.block_size
         self.draft_algorithm = getattr(args, "draft_algorithm", "dflash")
         self.draft_semantics = "featureless_anchor_rollforward" if self.draft_algorithm == "dflash" else "ar_rollforward"
         self.retry_ratio = args.sbo_spectre_retry_fail_ratio
         self.retry_min_count = args.sbo_spectre_retry_min_count
         self.cost = CostModel(profile) if profile is not None else None
-        if (self.retry_ratio is None or args.dcut == "auto") and self.cost is None:
+        if (self.retry_ratio is None or args.verify_cut == "auto") and self.cost is None:
             raise ValueError("automatic SBO-spectre policy requires a cost profile")
         self.accepted_length = float(self.verify_cap)
         self.verify_length = float(self.verify_cap)
@@ -121,8 +121,8 @@ class SboSpectreScheduler(SingleBatchScheduler):
             draft_attention="causal_anchors_bidirectional_masks" if self.draft_algorithm == "dflash" else "causal_ar",
             eagle_feature_policy=getattr(self.args, "sbo_spectre_eagle_feature_policy", "rollback") if self.draft_algorithm == "eagle3" else None,
             verify_cap=self.verify_cap,
-            dcut=self.args.dcut,
-            auto_objective="max_mat_per_period" if self.args.dcut == "auto" else None,
+            verify_cut=self.args.verify_cut,
+            auto_objective="max_mat_per_period" if self.args.verify_cut == "auto" else None,
             confidence_basis="draft_softmax_prefix_product",
             retry_fail_ratio=self.retry_ratio,
             retry_min_batch_size=self.retry_min_count,
@@ -215,7 +215,7 @@ class SboSpectreScheduler(SingleBatchScheduler):
                 available.append(min(len(row), remaining))
             # Select once, before launching the RPC. Both devices must use
             # exactly this prefix, including ragged cuts and final-token caps.
-            if self.args.dcut == "auto":
+            if self.args.verify_cut == "auto":
                 if self.rank == 0:
                     bs = len(batch["ids"])
                     context = sum(batch["prefix"]) / bs

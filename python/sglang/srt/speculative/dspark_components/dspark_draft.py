@@ -86,6 +86,7 @@ class DraftProposal(msgspec.Struct, frozen=True):
     confidence: Optional[torch.Tensor] = None
     confidence_tap: Optional[torch.Tensor] = None
     folded: bool = False
+    probe_counts: Optional[dict] = None
 
 
 def select_draft_hidden_without_anchor(
@@ -261,6 +262,7 @@ class DraftBlockProposer:
         device: str,
         target_model,
         sampling_info,
+        probe=None,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
             self.draft_model.embed_tokens
@@ -284,7 +286,16 @@ class DraftBlockProposer:
         folded_confidence = None
         confidence_tap = None
         folded = False
-        if (
+        probe_counts = None
+        if probe is not None:
+            with self._base_logits_context():
+                tokens, folded_confidence, probe_counts = probe(fwd.draft_hidden_3d)
+            draft_block = DraftBlockResult(
+                draft_tokens=tokens, corrected_logits=None,
+                temperatures=torch.ones(bs, dtype=torch.float32, device=device),
+                greedy_mask=torch.ones(bs, dtype=torch.bool, device=device),
+            )
+        elif (
             envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
             and draft_sampler is not None
             and fwd.can_run_graph
@@ -353,6 +364,7 @@ class DraftBlockProposer:
             confidence=folded_confidence,
             confidence_tap=confidence_tap,
             folded=folded,
+            probe_counts=probe_counts,
         )
 
     def run_idle_participation(self, batch: ScheduleBatch) -> None:

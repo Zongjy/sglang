@@ -53,7 +53,7 @@ class RequestResult:
     prompt_tokens: int | None
     accept_length: float | None
     server_accept_length: float | None
-    dcut_keep_ratio: float | None
+    verify_cut_keep_ratio: float | None
     spec_verify_ct: int | None
     spec_num_correct_drafts: int | None
     error: str | None = None
@@ -92,8 +92,8 @@ class PointSummary:
     accept_length_p50: float | None
     accept_length_p90: float | None
     accept_length_p99: float | None
-    mean_dcut_keep_ratio: float | None
-    weighted_dcut_keep_ratio: float | None
+    mean_verify_cut_keep_ratio: float | None
+    weighted_verify_cut_keep_ratio: float | None
     spec_metric_requests: int
     total_spec_verify_ct: int
     total_spec_num_correct_drafts: int
@@ -120,7 +120,7 @@ class MetricState:
         self.first_token_s = self.last_token_s = None
         self.token_events = []
         self.completion_tokens = self.prompt_tokens = None
-        self.server_accept_length = self.dcut_keep_ratio = None
+        self.server_accept_length = self.verify_cut_keep_ratio = None
         self.spec_verify_ct = self.spec_num_correct_drafts = None
         self.spec_cap_length = None
         self.finish_reason = None
@@ -150,8 +150,9 @@ class MetricState:
                 setattr(self, field, value)
         if meta.get("spec_accept_length") is not None:
             self.server_accept_length = float(meta["spec_accept_length"])
-        if meta.get("spec_dcut_keep_ratio") is not None:
-            self.dcut_keep_ratio = float(meta["spec_dcut_keep_ratio"])
+        keep_ratio = meta.get("spec_verify_cut_keep_ratio", meta.get("spec_dcut_keep_ratio"))
+        if keep_ratio is not None:
+            self.verify_cut_keep_ratio = float(keep_ratio)
         if meta.get("spec_cap_length") is not None:
             # Server metadata is a cumulative mean; retain the latest value.
             self.spec_cap_length = float(meta["spec_cap_length"])
@@ -334,7 +335,7 @@ async def request_once(client, prompt, index, scheduled, benchmark_started, conf
     close = time.perf_counter() - started
     error = error or metrics.error(config.max_tokens, config.ignore_eos)
     completion_offset = dispatch + metrics.last_token_s if error is None and metrics.last_token_s is not None else None
-    result = RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.dcut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error, spec_cap_length=metrics.spec_cap_length)
+    result = RequestResult(index, scheduled, dispatch, metrics.first_token_s, metrics.last_token_s, completion_offset, close, metrics.tpot_s, metrics.completion_tokens, metrics.prompt_tokens, metrics.accept_length, metrics.server_accept_length, metrics.verify_cut_keep_ratio, metrics.spec_verify_ct, metrics.spec_num_correct_drafts, error, spec_cap_length=metrics.spec_cap_length)
     result.token_events = metrics.token_events
     result.tbt_p90_s, result.tbt_p99_s = tbt_percentiles(token_intervals(result.token_events))
     metadata = metadata or {}
@@ -422,7 +423,7 @@ async def run_point(config, point, prompts, metadata=None):
     tpot = [item.tpot_s for item in good if item.tpot_s is not None]
     spec = [item for item in good if item.spec_verify_ct and item.spec_num_correct_drafts is not None]
     accepts = [item.accept_length for item in spec if item.accept_length is not None]
-    dcut = [item for item in spec if item.dcut_keep_ratio is not None]
+    verify_cut = [item for item in spec if item.verify_cut_keep_ratio is not None]
     verify = sum(item.spec_verify_ct or 0 for item in spec)
     correct = sum(item.spec_num_correct_drafts or 0 for item in spec)
     cap_metrics = [item for item in good if item.spec_cap_length is not None and item.spec_verify_ct]
@@ -431,7 +432,7 @@ async def run_point(config, point, prompts, metadata=None):
         sum(item.spec_cap_length * item.spec_verify_ct for item in cap_metrics) / cap_verify_ct
         if cap_verify_ct else None
     )
-    summary = PointSummary(config.label, point.max_concurrency, point.request_rate_rps, point.num_requests, len(good), duration, total_tokens / duration if duration else 0, len(good) / duration if duration else 0, percentile(ttft, .5), percentile(ttft, .99), sum(tpot) / len(tpot) if tpot else None, percentile(tpot, .5), percentile(tpot, .9), percentile(tpot, .99), (correct + verify) / verify if verify else None, sum(accepts) / len(accepts) if accepts else None, percentile(accepts, .5), percentile(accepts, .9), percentile(accepts, .99), sum(item.dcut_keep_ratio for item in dcut) / len(dcut) if dcut else None, sum((item.dcut_keep_ratio or 0) * (item.spec_verify_ct or 0) for item in dcut) / sum(item.spec_verify_ct or 0 for item in dcut) if dcut and sum(item.spec_verify_ct or 0 for item in dcut) else None, len(spec), verify, correct, peak_active, max_queue, arrivals_at_cap, mean_spec_cap_length=mean_spec_cap_length)
+    summary = PointSummary(config.label, point.max_concurrency, point.request_rate_rps, point.num_requests, len(good), duration, total_tokens / duration if duration else 0, len(good) / duration if duration else 0, percentile(ttft, .5), percentile(ttft, .99), sum(tpot) / len(tpot) if tpot else None, percentile(tpot, .5), percentile(tpot, .9), percentile(tpot, .99), (correct + verify) / verify if verify else None, sum(accepts) / len(accepts) if accepts else None, percentile(accepts, .5), percentile(accepts, .9), percentile(accepts, .99), sum(item.verify_cut_keep_ratio for item in verify_cut) / len(verify_cut) if verify_cut else None, sum((item.verify_cut_keep_ratio or 0) * (item.spec_verify_ct or 0) for item in verify_cut) / sum(item.spec_verify_ct or 0 for item in verify_cut) if verify_cut and sum(item.spec_verify_ct or 0 for item in verify_cut) else None, len(spec), verify, correct, peak_active, max_queue, arrivals_at_cap, mean_spec_cap_length=mean_spec_cap_length)
     summary.mean_decode_advance = (
         sum(max(0, (item.completion_tokens or 0) - 1) for item in spec) / verify
         if verify else None
@@ -505,10 +506,10 @@ async def warmup(config, point, prompts, output):
             metrics = response.json()
             if metrics["steps"] != 0 or metrics["includes_warmup"]:
                 raise RuntimeError("PSD metrics reset was not reflected by diagnostics")
-        if config.reset_cut_metrics:
+        if config.reset_verify_cut_metrics:
             for attempt in range(50):
                 response = await client.post("/set_internal_state", json={
-                    "server_args": {"speculative_reset_cut_metrics": 1},
+                    "server_args": {"speculative_reset_verify_cut_metrics": 1},
                 })
                 response.raise_for_status()
                 replies = response.json()
@@ -520,17 +521,18 @@ async def warmup(config, point, prompts, output):
                     break
                 await asyncio.sleep(0.1)
             else:
-                raise RuntimeError("Server refused to reset cut metrics after warmup")
+                raise RuntimeError("Server refused to reset verify-cut metrics after warmup")
             report["metrics_reset"] = True
             response = await client.get("/server_info")
             response.raise_for_status()
             states = response.json().get("internal_states", [])
-            collectors = [s["cut_metrics"] for s in states if s.get("cut_metrics")]
+            collectors = [s.get("verify_cut_metrics", s.get("cut_metrics")) for s in states
+                          if s.get("verify_cut_metrics", s.get("cut_metrics"))]
             if not collectors or any(
                 m["decode_steps"] != 0 or m.get("includes_warmup", True)
                 for m in collectors
             ):
-                raise RuntimeError("Cut metrics reset was not reflected by server_info")
+                raise RuntimeError("Verify-cut metrics reset was not reflected by server_info")
             report["online_calibration"] = [
                 s["online_acceptance_calibration"]
                 for s in states if s.get("online_acceptance_calibration")
@@ -609,7 +611,7 @@ def main():
     parser.add_argument("--warmup-requests", type=int, default=4)
     parser.add_argument("--warmup-max-tokens", type=int, default=32)
     parser.add_argument("--warmup-concurrency", type=int, default=1)
-    parser.add_argument("--reset-cut-metrics", action="store_true")
+    parser.add_argument("--reset-verify-cut-metrics", action="store_true")
     parser.add_argument("--reset-psd-metrics", action="store_true")
     parser.add_argument("--send-slo", action="store_true",
                         help="send per-request TPOT SLO to an SLO-aware PSD endpoint")

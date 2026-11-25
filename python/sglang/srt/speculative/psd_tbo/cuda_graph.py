@@ -45,14 +45,21 @@ def run_bucket(state):
     return state.result
 
 
-def chunked_greedy(hidden, weight, chunk=128):
+def chunked_greedy(hidden, weight, chunk=128, *, fused=False):
     """Greedy token and softmax confidence, in fixed vocabulary chunks."""
     proposed, confidence = [], []
     for part in hidden.split(chunk):
-        logits = F.linear(part, weight).float()
-        maximum, token = logits.max(-1)
+        logits = F.linear(part, weight)
+        if fused:
+            from ..draft_distribution_confidence import greedy_tokens_and_confidence
+
+            token, probability = greedy_tokens_and_confidence(logits)
+        else:
+            logits = logits.float()
+            maximum, token = logits.max(-1)
+            probability = (maximum - torch.logsumexp(logits, -1)).exp()
         proposed.append(token)
-        confidence.append((maximum - torch.logsumexp(logits, -1)).exp())
+        confidence.append(probability)
     return torch.cat(proposed), torch.cat(confidence)
 
 
@@ -184,7 +191,8 @@ class DraftHead:
     another draft replay; the response owns a separate candidate tensor.
     """
 
-    def __init__(self, weight, window, max_batch):
+    def __init__(self, weight, window, max_batch, *, fused=False):
+        self.fused = fused
         self.weight, self.window = weight, window
         self.proposed = torch.empty(
             (max_batch, window - 1), device=weight.device, dtype=torch.int64
@@ -196,7 +204,7 @@ class DraftHead:
         hidden = hidden.view(batch, self.window, -1)[:, 1:].reshape(
             -1, self.weight.shape[1]
         )
-        proposed, confidence = chunked_greedy(hidden, self.weight)
+        proposed, confidence = chunked_greedy(hidden, self.weight, fused=self.fused)
         return proposed.view(batch, -1), confidence.view(batch, -1)
 
     def capture_hook(self, runner, out, forward_batch, num_tokens):
@@ -204,6 +212,97 @@ class DraftHead:
         proposed, confidence = self.compute(out.hidden_states)
         self.proposed[:batch].copy_(proposed)
         self.confidence[:batch].copy_(confidence)
+
+
+DRAFT_CUT_ROW_QUANTUM = 32
+
+
+def _draft_cut_rows(priority, count):
+    batch = priority.shape[0]
+    # Depth-major ties preserve prefix order, even when a probability is zero.
+    ranked = priority.T.flatten().argsort(descending=True, stable=True)[:count]
+    return (
+        ranked.remainder(batch) * priority.shape[1]
+        + ranked.div(batch, rounding_mode="floor")
+    )
+
+
+def project_draft_cut(hidden, project, limits, history, pilot, repair):
+    """Project two bounded sets of rows with a continuous prefix per request."""
+    batch, depth, width = hidden.shape
+    flat = hidden.reshape(batch * depth, width)
+    level = torch.arange(depth, device=hidden.device)[None, :]
+    legal = level < limits[:, None]
+    first = history[:, None] - level
+    first = first.masked_fill(level == 0, 2 * depth).to(torch.float32)
+    first = first.masked_fill(~legal, -torch.inf)
+    ids = torch.zeros(batch * depth, device=hidden.device, dtype=torch.int64)
+    confidence = torch.zeros(batch * depth, device=hidden.device, dtype=torch.float32)
+    known = torch.zeros(batch * depth, device=hidden.device, dtype=torch.bool)
+
+    def evaluate(rows):
+        tokens, scores = project(flat.index_select(0, rows))
+        ids.index_copy_(0, rows, tokens)
+        confidence.index_copy_(0, rows, scores)
+        known.index_fill_(0, rows, True)
+
+    evaluate(_draft_cut_rows(first, pilot))
+    if repair:
+        observed = confidence.view(batch, depth)
+        have = known.view(batch, depth)
+        # Score unknown successors using the current observed prefix and a
+        # batch-pooled confidence estimate for this request's missing rows.
+        sums = observed.sum(dim=1, keepdim=True)
+        counts = have.sum(dim=1, keepdim=True)
+        pooled = sums.sum() / counts.sum().clamp_min(1)
+        estimated = (sums + pooled) / (counts + 1)
+        prefix = torch.where(have, observed, estimated).cumprod(dim=1)
+        priority = prefix.masked_fill(have | ~legal, -torch.inf)
+        evaluate(_draft_cut_rows(priority, repair))
+    return (
+        ids.view(batch, depth), confidence.view(batch, depth),
+        known.view(batch, depth).sum(dim=1),
+    )
+
+
+class BoundedDraftHead:
+    """Replay packed vocabulary projections at supported row counts."""
+
+    class Bucket:
+        def __init__(self, hidden, weight, chunk, fused):
+            self.hidden = hidden
+            self.weight = weight
+            self.chunk = chunk
+            self.fused = fused
+
+        def run_model(self):
+            return chunked_greedy(
+                self.hidden, self.weight, chunk=self.chunk, fused=self.fused,
+            )
+
+    def __init__(self, weight, max_rows, *, fused=False):
+        self.buckets = {}
+        grid = range(DRAFT_CUT_ROW_QUANTUM, max_rows, DRAFT_CUT_ROW_QUANTUM)
+        if not grid:
+            return
+        # All graphs reuse the same input buffer and run serially. Keep room
+        # for transport/attention buffers when using wider vocabulary GEMMs.
+        hidden = weight.new_zeros((grid[-1], weight.shape[1]))
+        available, _ = torch.cuda.mem_get_info(weight.device)
+        bytes_per_row = weight.shape[0] * (weight.element_size() + 2 * 4)
+        max_chunk = max(128, available // (2 * bytes_per_row))
+        self.buckets = capture_cuda_buckets(
+            weight.device, grid,
+            lambda rows: self.Bucket(hidden[:rows], weight, min(rows, max_chunk), fused),
+        )
+
+    def supports(self, pilot, repair):
+        return pilot in self.buckets and (repair == 0 or repair in self.buckets)
+
+    def project(self, hidden):
+        state = self.buckets[hidden.shape[0]]
+        state.hidden.copy_(hidden)
+        return run_bucket(state)
 
 
 class ContextKVGraphs:

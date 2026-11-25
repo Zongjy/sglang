@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Summarize exported cut_metrics.json files; standard library only.
+"""Summarize exported verify_cut_metrics.json files; standard library only.
 
 Example:
-  python benchmark/spec_dec/summarize_cut_metrics.py RESULTS_ROOT
+  python benchmark/spec_dec/summarize_verify_cut_metrics.py RESULTS_ROOT
 
 Each DP rank stays separate: exported AUC/ECE cannot be pooled by averaging.
 Paired comparisons use raw/calibrated scores from the same run and rank.
@@ -120,13 +120,15 @@ def fmt(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="Result root, metrics directory, or cut_metrics.json")
-    parser.add_argument("--output-dir", type=Path, help="Default: ROOT/cut_metrics_report")
+    parser.add_argument("root", type=Path, help="Result root, metrics directory, or verify_cut_metrics.json")
+    parser.add_argument("--output-dir", type=Path, help="Default: ROOT/verify_cut_metrics_report")
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
-    paths = [root] if root.is_file() else sorted(root.rglob("cut_metrics.json"))
+    paths = [root] if root.is_file() else sorted(set(root.rglob("verify_cut_metrics.json")) |
+                                                {p for p in root.rglob("cut_metrics.json")
+                                                 if not p.with_name("verify_cut_metrics.json").exists()})
     if not paths:
-        parser.error(f"No cut_metrics.json found under {root}")
+        parser.error(f"No verify_cut_metrics.json found under {root}")
     try:
         rows = [row for path in paths for row in load_rows(path)]
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -140,7 +142,7 @@ def main():
     overall = [r for r in rows if r["position"] == "all"]
     positions = [r for r in rows if r["position"] != "all"]
     paired = paired_rows(rows)
-    out = args.output_dir or (root.parent if root.is_file() else root) / "cut_metrics_report"
+    out = args.output_dir or (root.parent if root.is_file() else root) / "verify_cut_metrics_report"
     out = out.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     for name, entries in (

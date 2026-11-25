@@ -185,6 +185,7 @@ class DFlashDcutPlanner:
                 draft_request_ratio,
             )
         self._graph_cost_tables = {}
+        self._probe_step_rates = {}
         self.kept_tokens = self.total_tokens = self.graph_tokens = self.steps = 0
         self.drafted_requests = self.total_requests = 0
         # Previous step's confidence, copied off the critical path, prices the
@@ -195,6 +196,7 @@ class DFlashDcutPlanner:
         self._staged_event = None
         self.calibrator = None
         self.forced_budget_frac = None
+        self.probe_budget_per_request = None
         self.metrics = None
         self._metric_pending = None
         if record_metrics:
@@ -308,7 +310,25 @@ class DFlashDcutPlanner:
             confidence.detach().to(dtype=torch.float32, device="cpu").clone()
         )
 
-    def plan(self, *, confidence, model_runner, batch_size=None):
+    def prepare_boundary_probe(self, bs, model_runner, device):
+        grid = ragged_capture_num_tokens(model_runner=model_runner)
+        if self._staged_bs is None or batch_size_jumped(self._staged_bs, bs):
+            # D-Cut prices the current full distribution on the first step or
+            # after a large change in batch size, so its K is still unknown.
+            return None, None
+        n = bs * (self.window - 1)
+        budget = min(self._budget_from_staged(grid), n)
+        key = (bs, tuple(grid or ()), device)
+        if key not in self._probe_step_rates:
+            table = self._cost_table_for_graph(bs, grid)
+            if isinstance(table, SpsAdditiveCostTable):
+                rates = [1. / table.step_time(num_reqs=bs, budget=k) for k in range(n + 1)]
+            else:
+                rates = [table.lookup(bs + k) for k in range(n + 1)]
+            self._probe_step_rates[key] = torch.tensor(rates, device=device, dtype=torch.float64)
+        return budget, self._probe_step_rates[key]
+
+    def plan(self, *, confidence, model_runner, batch_size=None, staged_budget=None):
         # Confidence contains only the selected prefix; AR rows never participate
         # in the top-k, even when all candidate probabilities underflow to zero.
         draft_bs = confidence.shape[0]
@@ -322,11 +342,15 @@ class DFlashDcutPlanner:
             # Native SPS profiling pins the extra-token budget independently of
             # predictions, then measures this same compact verify/commit path.
             budget = int(self.forced_budget_frac * draft_bs * (self.window - 1))
+        elif self.probe_budget_per_request is not None:
+            budget = self.probe_budget_per_request * draft_bs
         else:
             # Token ids are chosen with this step's confidence either way.
             # Only the budget integer lags, and only while the batch size stays
             # near last step. A jump synchronizes and prices the current confidence.
-            if self._staged_bs is None or batch_size_jumped(self._staged_bs, bs):
+            if staged_budget is not None:
+                budget = staged_budget
+            elif self._staged_bs is None or batch_size_jumped(self._staged_bs, bs):
                 budget = self._budget_from_confidence(
                     confidence, bs=bs, draft_bs=draft_bs, grid=grid
                 )

@@ -126,15 +126,20 @@ class RemoteDraftClient:
         self.closed = False
         self.profile_rpc = os.getenv("SGLANG_PSD_PROFILE_RPC", "0") == "1"
 
-    def submit(self, metadata, tensors, *, plan_response=None):
+    def submit(self, metadata, tensors, *, plan_response=None, stage_verify=None, gate=None):
         if self.closed:
             raise RuntimeError("remote drafter client is closed")
         # The caller owns/must retain an immutable packet until completion.
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.channel.device))
-        return self.executor.submit(self._exchange, metadata, tensors, ready, plan_response)
+        future = self.executor.submit(
+            self._exchange, metadata, tensors, ready, plan_response, stage_verify, gate
+        )
+        if gate is not None:
+            future.add_done_callback(gate.propagate_failure)
+        return future
 
-    def _exchange(self, metadata, tensors, ready, plan_response):
+    def _exchange(self, metadata, tensors, ready, plan_response, stage_verify, gate):
         torch.cuda.set_device(self.channel.device)
         if self.socket is None:
             self.socket = self.context.socket(zmq.REQ)
@@ -144,6 +149,8 @@ class RemoteDraftClient:
             self.socket.bind(f"tcp://{self.host}:{self.port + 1}")
         start = time.monotonic_ns()
         header = dict(metadata, tensors=self.channel.descriptors(tensors))
+        if gate is not None:
+            header["expose_aux"] = True
         if self.profile_rpc:
             header["profile_rpc"] = True
         timing = ([torch.cuda.Event(enable_timing=True) for _ in range(4)]
@@ -156,6 +163,8 @@ class RemoteDraftClient:
             self.channel.send(tensors)
             if timing:
                 timing[1].record(self.channel.stream)
+            if gate is not None:
+                gate.exchange(self.socket)
             response = self.socket.recv_json()
             if "error" in response:
                 raise RuntimeError(f"remote drafter: {response['error']}")
@@ -185,6 +194,11 @@ class RemoteDraftClient:
             response["cut_plan_start_ns"] = time.monotonic_ns()
             response["cut_decision"] = plan_response(response)
             response["cut_plan_end_ns"] = time.monotonic_ns()
+            if stage_verify is not None:
+                with torch.inference_mode(), torch.cuda.stream(self.channel.stream):
+                    response["prepared_verify"] = stage_verify(
+                        values["candidates"], response["cut_decision"]["keep"]
+                    )
         return response, values
 
     def close(self):
@@ -216,7 +230,13 @@ def serve_drafter(*, host, port, handler, device="cuda:0", timeout=120):
                     if message["op"] == "close":
                         metadata, output = {}, {}
                     else:
+                        if message.get("expose_aux"):
+                            from .async_overlap import DraftGate
+
+                            message["model_gate"] = DraftGate(socket)
                         metadata, output = timed_handler(handler, message, values, channel.stream)
+                        if "model_gate" in message:
+                            metadata["aux_draft_wait_ms"] = message["model_gate"].wait_ms
                     socket.send_json(
                         dict(metadata, tensors=channel.descriptors(output))
                     )

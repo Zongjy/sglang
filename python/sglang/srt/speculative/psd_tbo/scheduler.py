@@ -10,10 +10,12 @@ from functools import partial
 import torch
 import torch.distributed as dist
 
+from ..dflash_draft_probe import empty_counts
 from .calibration import calibrate
 from .acceptance_trace import AcceptanceTrace
 from .cuda_graph import execution_config
 from .dcut import CostModel
+from .online_draft_cut import OnlineDraftCut
 from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
 from .model import TargetExecutor
 from .transport import MAX_PACKET_BYTES, tensor_bytes
@@ -182,7 +184,7 @@ def merge_batches(left, right):
 
 class TwoMicroBatchScheduler:
     def __init__(self, executor, client, args, rank, events, profile=None):
-        if getattr(args, "dcut", "off") not in ("off", "auto"):
+        if getattr(args, "verify_cut", "off") not in ("off", "auto"):
             raise ValueError("D-Cut mode must be off or auto")
         self.executor, self.client, self.args, self.rank, self.events = (
             executor,
@@ -201,6 +203,17 @@ class TwoMicroBatchScheduler:
         lane_count = 2
         self.batches = [None] * lane_count
         self.ready = [None] * lane_count
+        self.draft_cut = (
+            OnlineDraftCut(
+                args.block_size, mat_hint=getattr(args, "draft_cut_mat_hint", 0.02)
+            )
+            if rank == 0 and getattr(args, "draft_cut", "off") == "on"
+            else None
+        )
+        self.draft_cut_trials = [None] * lane_count
+        self.draft_cut_prev_verify = None
+        self.draft_cut_cycle = None
+        self.draft_cut_prefill_epoch = 0
         split = (executor.request_count + lane_count - 1) // lane_count
         self.free = [list(range(i * split, min((i + 1) * split, executor.request_count)))
                      for i in range(lane_count)]
@@ -215,6 +228,10 @@ class TwoMicroBatchScheduler:
         self.peak_active_requests = 0
         self.waiting = deque()
         self.cancelled = set()
+        self.async_overlap = getattr(args, "async_overlap", None)
+        self.aux_gate = None
+        self.deferred_handoff = None
+        self.handoff_stream = torch.cuda.Stream(device=executor.device) if self.async_overlap == "on" else None
         self.pending_lane = None
         self.future = None
         self.turn = 0
@@ -259,6 +276,11 @@ class TwoMicroBatchScheduler:
             self.executor.peak_resident_tokens = sum(self.executor.allocation_lengths)
         self.stats = dict(
             cut_select_wall_ms=0.0,
+            aux_exposed_steps=0,
+            aux_draft_wait_ms=0.0,
+            aux_target_wait_ms=0.0,
+            aux_staged_steps=0,
+            aux_deferred_handoffs=0,
             cut_plan_async_steps=0,
             cut_plan_async_ms=0.0,
             cut_plan_verify_overlap_ms=0.0,
@@ -305,6 +327,8 @@ class TwoMicroBatchScheduler:
             draft_lane_calls={str(i): 0 for i in range(len(self.batches))},
             draft_rpc_wall_overlap_steps=0,
             draft_rpc_wall_overlap_ms=0.0,
+            draft_cut_counts=empty_counts(),
+            draft_cut_actions={},
             verify_batch_histogram={},
             active_seconds_by_count={},
             kv_admission_blocked_checks=0,
@@ -318,6 +342,10 @@ class TwoMicroBatchScheduler:
                                download_ms=0., download_ms_samples=0)
                     for phase in ("prefill", "decode")},
         )
+        # The controller keeps its measurements across the warmup boundary,
+        # while the next learning interval starts with a fresh verification.
+        self.draft_cut_prev_verify = None
+        self.draft_cut_cycle = None
         self.activity_time = time.monotonic()
         self.peak_active_requests = 0
         self.peak_kv_reserved_tokens = 0
@@ -343,9 +371,13 @@ class TwoMicroBatchScheduler:
         busy_seconds = sum(activity.values())
         return dict(
             self.stats,
-            cut_policy=self.cut_policy,
+            async_overlap=getattr(self, "async_overlap", None),
+            draft_cut=getattr(self.args, "draft_cut", "off"),
+            draft_cut_plan=("online" if getattr(self.args, "draft_cut", "off") == "on" else None),
+            online_draft_cut=self.draft_cut.metrics() if self.draft_cut is not None else None,
+            verify_cut_policy=self.cut_policy,
             lane_count=len(self.batches),
-            cut_objective=("off" if getattr(self.args, "dcut", "off") != "auto"
+            verify_cut_objective=("off" if getattr(self.args, "verify_cut", "off") != "auto"
                            else "tree_overlap" if getattr(self.args, "tree_budget", 0)
                            else "tbo_period"),
             busy_seconds=busy_seconds,
@@ -368,7 +400,7 @@ class TwoMicroBatchScheduler:
             tree_cut_policy=getattr(self.args, "tree_cut_policy", "uniform-prefix"),
             overlap_timer="target verify and draft RPC wall interval intersection; includes communication and queueing",
             cut_plan_overlap_timer="async CUT planning intersected with the peer target verify host interval",
-            dcut=getattr(self.args, "dcut", "off"),
+            verify_cut=getattr(self.args, "verify_cut", "off"),
             target_tp=getattr(self.args, "target_tp", None),
             draft_tp=1,
             confidence_source=self.confidence_source,
@@ -404,6 +436,8 @@ class TwoMicroBatchScheduler:
 
     def controls(self, messages):
         apply_controls(self, messages)
+        if getattr(self, "deferred_handoff", None) and (self.cancelled or self.stopping):
+            self.finish_handoff(dispatch=False)
 
     def accept_ready(self, payload):
         if payload is None:
@@ -413,6 +447,12 @@ class TwoMicroBatchScheduler:
         draft_ms = (
             response["target_rpc_end_ns"] - response["target_rpc_start_ns"]
         ) / 1e6
+        # Exposed mode deliberately parks the remote worker around replay.
+        # Keep the wall time in diagnostics, and train CUT only on actual work.
+        draft_wait = response.get("aux_draft_wait_ms", 0.0)
+        if draft_wait:
+            self.stats["aux_draft_wait_ms"] += draft_wait
+        draft_service_ms = max(0.001, draft_ms - draft_wait)
         self.stats["draft_rpc_ms"] += draft_ms
         observe_rpc(self.stats, response, self.batches[lane]["packet"], draft_ms)
         lane_stats = self.stats["lane_stats"][str(lane)]
@@ -438,15 +478,13 @@ class TwoMicroBatchScheduler:
             )
         self.pending_verifies = []
         choices, self.pending_choices = self.pending_choices, []
-        if (
-            self.cost is not None
-            and self.rank == 0
-            and not choices
-            and not self.pending_had_prefill
-        ):
-            self.cost.observe("draft", *self.draft_geometry(lane), draft_ms)
-        for choice in choices:
-            if self.rank == 0:
+        # Learn the VC baseline's draft costs on full proposals. The separate
+        # draft-cut controller learns the cost of each sparse action online.
+        dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
+        if self.cost is not None and self.rank == 0 and dense:
+            if not choices and not self.pending_had_prefill:
+                self.cost.observe("draft", *self.draft_geometry(lane), draft_service_ms)
+            for choice in choices:
                 bs, context = len(choice["keep"]), choice["verify_context"]
                 base_peer = self.cost.predict("draft", *choice["peer_geometry"])
                 reference = self.cost.predict(
@@ -457,7 +495,7 @@ class TwoMicroBatchScheduler:
                     bs,
                     context,
                     choice["verify_graph_tokens"] / bs,
-                    max(0.001, draft_ms - base_peer + reference),
+                    max(0.001, draft_service_ms - base_peer + reference),
                 )
         if isinstance(tokens, torch.Tensor):
             candidates = tokens.to(device=self.executor.device, dtype=torch.int64)
@@ -466,6 +504,8 @@ class TwoMicroBatchScheduler:
             candidates = torch.tensor(
                 tokens, device=self.executor.device, dtype=torch.int64
             )
+        if "prepared_verify" in response:
+            self.stats["aux_staged_steps"] += 1
         self.ready[lane] = response, candidates
         self.pending_lane = None
         self.future = None
@@ -531,8 +571,109 @@ class TwoMicroBatchScheduler:
         size = packet_bytes(self.batches[lane]) + self.prefill_request_bytes(self.waiting[0])
         return size <= self.pending_packet_bytes
 
+    def can_defer_handoff(self, lane):
+        if self.pending_lane != 1 - lane or any(self.free) or self.cancelled:
+            return False
+        batch = self.batches[lane]
+        if any(self.members[slot]["stopped"] or len(output) >= self.members[slot]["limit"]
+               for slot, output in zip(batch["ids"], batch["output"])):
+            return False
+        # Only rank zero owns the RPC future. Both ranks must advance the same lane.
+        ready = self.future is not None and self.future.done()
+        return shared(ready, self.rank) if self.args.target_tp > 1 else ready
+
+    def finish_handoff(self, *, dispatch=True):
+        lane, phase, ready = self.deferred_handoff
+        self.deferred_handoff = None
+        # Only the scheduler thread changes lane ownership. The private stream
+        # can compact and send lane A while the compute stream verifies B.
+        with torch.cuda.stream(self.handoff_stream):
+            self.handoff_stream.wait_event(ready)
+            for tensor in self.batches[lane]["tensors"].values():
+                tensor.record_stream(self.handoff_stream)
+            self.emit_tokens(lane, phase)
+            self.release_finished(lane)
+            if dispatch:
+                self.dispatch()
+        if self.pending_lane != lane:
+            torch.cuda.current_stream(self.executor.device).wait_stream(self.handoff_stream)
+
+    def _plan_draft_cut(self, lane, batch, packet, *, paired):
+        controller = getattr(self, "draft_cut", None)
+        if controller is None:
+            return
+        bs, context, _ = self.draft_geometry(lane)
+        requests = [self.members[slot] for slot in batch["ids"]]
+        depth = self.args.block_size - 1
+        limits = tuple(
+            min(depth, max(0, req["limit"] - len(output) - 1))
+            for req, output in zip(requests, batch["output"])
+        )
+        # Budget the draft from ordinary VC decisions. Sparse caps must not
+        # make the estimated demand shrink after a short exploratory proposal.
+        reference = [req.get("draft_cut_reference_keep") for req in requests]
+        known = [length for length in reference if length is not None]
+        default = round(sum(known) / len(known)) if known else depth
+        estimated_k = sum(min(limit, default if old is None else old)
+                          for limit, old in zip(limits, reference))
+        paired = paired and not self.cancelled and all(packet["starts"])
+        peer_size = len(self.batches[1 - lane]["ids"]) if paired else None
+        plan = controller.choose(
+            bs, limits, estimated_k, context=context, paired=paired, peer_batch_size=peer_size,
+        )
+        packet["draft_cut_budget"] = list(plan)
+        packet["probe_limits"] = list(limits)
+        packet["probe_history"] = [req.get("draft_cut_keep", default) for req in requests]
+        self.draft_cut_trials[lane] = (
+            bs, limits, estimated_k, context, peer_size, self.draft_cut_prefill_epoch,
+        ) if paired else None
+
+    def _observe_draft_cut(self, lane, batch, response, result, discarded):
+        controller = getattr(self, "draft_cut", None)
+        if controller is None:
+            return
+        start = result["verify_start_ns"]
+        previous = self.draft_cut_prev_verify
+        epoch = self.draft_cut_prefill_epoch
+        bs = len(batch["ids"])
+        commits = sum(result["per_request_commits"]) - discarded
+        self.draft_cut_prev_verify = lane, start, epoch, bs, commits
+        trial, self.draft_cut_trials[lane] = self.draft_cut_trials[lane], None
+        actual = tuple(response.get("draft_cut_budget", (0, 0)))
+        for slot, length in zip(batch["ids"], result["per_request_keep"]):
+            request = self.members[slot]
+            request["draft_cut_keep"] = length - 1
+            if actual == (0, 0):
+                request["draft_cut_reference_keep"] = length - 1
+
+        cycle, self.draft_cut_cycle = self.draft_cut_cycle, None
+        if self.cancelled:
+            return
+        if cycle is not None:
+            peer_lane, peer_size, start_epoch, begin, geometry, plan, mat_commits, cycle_commits = cycle
+            if lane == peer_lane and bs == peer_size and epoch == start_epoch:
+                trial_bs, limits, estimated_k, context = geometry
+                controller.observe(
+                    trial_bs, limits, estimated_k, context=context, paired=True, peer_batch_size=peer_size,
+                    plan=plan, commits=mat_commits, cycle_commits=cycle_commits,
+                    elapsed_ms=(start - begin) / 1e6,
+                )
+        if trial is None or previous is None:
+            return
+        trial_bs, limits, estimated_k, context, peer_size, dispatch_epoch = trial
+        peer_lane, peer_start, peer_epoch, observed_peer_size, peer_commits = previous
+        if (peer_lane == lane or peer_epoch != epoch or dispatch_epoch != epoch
+                or observed_peer_size != peer_size or bs != trial_bs):
+            return
+        # An action can change both its draft time and its verify length.
+        # Close the interval at the next peer verify, which accounts for both.
+        self.draft_cut_cycle = (
+            peer_lane, peer_size, epoch, peer_start, (bs, limits, estimated_k, context),
+            actual, commits, peer_commits + commits,
+        )
+
     def dispatch(self):
-        if self.pending_lane is not None:
+        if self.pending_lane is not None or getattr(self, "deferred_handoff", None):
             return False
         for lane in self.lane_order():
             batch = self.batches[lane]
@@ -554,15 +695,27 @@ class TwoMicroBatchScheduler:
             packet = dict(batch["packet"], release_slots=self.release_slots)
             if self.rank == 0:
                 peer_lane = 1 - lane
+                paired = self.ready[peer_lane] is not None
+                self._plan_draft_cut(lane, batch, packet, paired=paired)
                 plan = None
-                if self.cost is not None and self.ready[peer_lane] is not None:
-                    # Peer verify has not committed yet. Forecast its next draft
-                    # from the last committed geometry available at dispatch.
-                    peer = self.draft_geometry(peer_lane)
-                    plan = self._make_cut_planner(lane, peer)
+                if self.cost is not None and paired:
+                    # The peer has not committed its current verify yet.
+                    plan = self._make_cut_planner(lane, self.draft_geometry(peer_lane))
+                options = {}
+                mode = getattr(self, "async_overlap", None)
+                if mode is not None and plan is not None:
+                    options["stage_verify"] = partial(self.executor.stage_verify, lane)
+                    if mode == "off":
+                        from .async_overlap import TargetGate
+
+                        self.aux_gate = TargetGate(self.client.timeout)
+                        options["gate"] = self.aux_gate
+                        self.stats["aux_exposed_steps"] += 1
                 self.future = self.client.submit(
-                    packet, batch["tensors"], plan_response=plan
+                    packet, batch["tensors"], plan_response=plan, **options
                 )
+                if options.get("gate") is not None:
+                    self.aux_gate.prepared.result(self.client.timeout)
             self.release_slots = []
             self.pending_lane = lane
             self.stats["draft_lane_calls"][str(lane)] += 1
@@ -635,7 +788,7 @@ class TwoMicroBatchScheduler:
                     (request["correct"] + count) / count if count else None
                 ),
                 spec_cap_length=request["kept"] / count if count else None,
-                spec_dcut_keep_ratio=(
+                spec_verify_cut_keep_ratio=(
                     request["kept"] / (count * self.executor.window) if count else None
                 ),
                 finish_reason=(
@@ -703,6 +856,8 @@ class TwoMicroBatchScheduler:
         self.peak_active_requests = max(self.peak_active_requests, len(self.members))
         if self.pending_lane is not None:
             self.pending_had_prefill = True
+        if getattr(self, "draft_cut", None) is not None:
+            self.draft_cut_prefill_epoch += 1
         added = self.executor.prefill(slots, [r["tokens"] for r in requests])
         # Emit each new request's first token once; existing requests have not advanced.
         original = self.batches[lane]
@@ -736,15 +891,23 @@ class TwoMicroBatchScheduler:
             )
 
         limits = [min(self.args.block_size, n) for n in remaining]
-        # An in-flight lane cannot be refilled, reordered, or released until
-        # its response is consumed. SLO state is sampled when confidence arrives.
         return partial(
-            self._select_chain, cost, lane, limits, context, peer, requests, output_lens
+            self._select_chain, cost, lane, limits, context, peer, requests, output_lens,
         )
 
     def _select_chain(
-        self, cost, lane, limits, context, peer, requests, output_lens, response
+        self, cost, lane, limits, context, peer, requests, output_lens, response,
     ):
+        offered = response.get("draft_candidate_limits")
+        if offered is not None:
+            if len(offered) != len(limits) or any(
+                type(n) is not int or not 0 <= n < limit
+                for n, limit in zip(offered, limits)
+            ):
+                raise RuntimeError("drafter returned invalid projected candidate lengths")
+            # Unprojected rows have no token. Excluding them before ranking
+            # is necessary even if their placeholder confidence is zero.
+            limits = [n + 1 for n in offered]
         confidence = response["confidence"]
         if self.online_calibrator is not None:
             confidence = self.online_calibrator.predict(confidence, lane=lane)
@@ -781,6 +944,9 @@ class TwoMicroBatchScheduler:
                 n - len(output)
                 for n, output in zip(batch["output_limits"], batch["output"])
             ]
+            if "draft_cut_counts" in response:
+                for key, value in response["draft_cut_counts"].items():
+                    self.stats["draft_cut_counts"][key] += value
             tree_metadata = response.get("tree")
             if getattr(self.args, "tree_budget", 0):
                 if tree_metadata is None:
@@ -820,12 +986,18 @@ class TwoMicroBatchScheduler:
                         decision = self._make_cut_planner(lane, peer)(response)
                     decision = shared(decision, self.rank)
                 keep = decision["keep"]
+                if "draft_cut_budget" in response:
+                    p, r = response["draft_cut_budget"]
+                    action = f"{len(keep)}:{sum(keep) - len(keep)}:{p}:{r}"
+                    actions = self.stats["draft_cut_actions"]
+                    actions[action] = actions.get(action, 0) + 1
                 if "goodput" in decision:
                     for slot, plan in zip(batch["ids"], decision["goodput"]["plans"]):
                         self.members[slot]["rescue"] = plan
                         if plan is not None and plan.extra > 0:
                             self.members[slot]["rescue_touched"] = True
-                self.stats["cut_select_wall_ms"] += (time.perf_counter() - select_start) * 1000
+                local_plan_ms = (time.perf_counter() - select_start) * 1000
+                self.stats["cut_select_wall_ms"] += local_plan_ms
                 self.stats["predicted_commits"] += decision["expected_mat"] * len(batch["ids"])
                 self.stats["predicted_verify_ms"] += decision["estimated_verify_ms"]
                 self.stats["selected_verify_below_draft_steps"] += int(
@@ -847,7 +1019,13 @@ class TwoMicroBatchScheduler:
                     batch, keep, candidates, tree_metadata=tree_metadata
                 )
             else:
-                result = self.executor.verify(batch, keep, candidates)
+                options = {}
+                if getattr(self, "async_overlap", None) is not None:
+                    options = dict(lane_index=lane, prepared=response.get("prepared_verify"),
+                                   model_gate=self.aux_gate)
+                    if self.deferred_handoff is not None:
+                        options["after_launch"] = self.finish_handoff
+                result = self.executor.verify(batch, keep, candidates, **options)
             if self.online_calibrator is not None:
                 self.online_calibrator.observe(
                     result["per_request_commits"], result["per_request_keep"], lane=lane,
@@ -855,6 +1033,10 @@ class TwoMicroBatchScheduler:
             if tree_metadata is None:
                 commits, actual_keep = result["per_request_commits"], result["per_request_keep"]
                 boundary = result["per_request_boundary_accept"]
+                if "draft_candidate_limits" in response:
+                    boundary = [accept if keep <= offered else 0 for accept, keep, offered
+                                in zip(boundary, actual_keep, response["draft_candidate_limits"])]
+                    result["per_request_boundary_accept"] = boundary
                 extendable = sum(b for b, a, r in zip(boundary, commits, remaining) if a < r)
                 self.stats["boundary_accept_rounds"] += extendable
                 self.stats["oracle_extra_commits"] += min(
@@ -929,12 +1111,15 @@ class TwoMicroBatchScheduler:
             )
             if decision is not None:
                 if self.rank == 0:
+                    wait_ms = self.aux_gate.peer_wait_ms if getattr(self, "aux_gate", None) else 0.0
+                    if wait_ms:
+                        self.stats["aux_target_wait_ms"] += wait_ms
                     self.cost.observe(
                         "verify",
                         len(batch["ids"]),
                         context,
                         result["verify_graph_tokens"] / len(batch["ids"]),
-                        result["verify_wall_ms"],
+                        max(0.001, result["verify_wall_ms"] - wait_ms),
                     )
             commits = result["per_request_commits"]
             for slot, n, kept in zip(batch["ids"], commits, result["per_request_keep"]):
@@ -944,12 +1129,14 @@ class TwoMicroBatchScheduler:
                 request["kept"] += kept
             if self.acceptance_trace is not None:
                 self.acceptance_trace.record(self, lane, batch, response, result)
-            self.stats["eos_discarded_tokens"] += stop_at_eos(
+            discarded = stop_at_eos(
                 self.members,
                 batch,
                 [len(output) - n for output, n in zip(batch["output"], commits)],
                 self.eos_token_ids,
             )
+            self.stats["eos_discarded_tokens"] += discarded
+            self._observe_draft_cut(lane, batch, response, result, discarded)
             if decision is not None and self.pending_lane is not None:
                 # Update the contention model using the peer that actually ran.
                 self.pending_choices.append(
@@ -958,9 +1145,19 @@ class TwoMicroBatchScheduler:
             phase_ms = (decision["estimated_period_ms"]
                         if self.cut_policy in ("cut-greedy", "cut-feedback", "cut-goodput")
                         and decision is not None else None)
-            self.emit_tokens(lane, phase_ms)
             self.ready[lane] = None
-            self.release_finished(lane)
+            if getattr(self, "async_overlap", None) == "on" and self.can_defer_handoff(lane):
+                ready = torch.cuda.Event()
+                ready.record()
+                self.deferred_handoff = lane, phase_ms, ready
+                self.stats["aux_deferred_handoffs"] += 1
+            else:
+                self.emit_tokens(lane, phase_ms)
+                self.release_finished(lane)
+            if getattr(self, "aux_gate", None) is not None:
+                torch.cuda.current_stream(self.executor.device).synchronize()
+                self.aux_gate.release.set()
+                self.aux_gate = None
             if self.kv_offload is not None and self.batches[lane] is not None:
                 batch = self.batches[lane]
                 self.kv_offload.checkpoint(batch["ids"], batch["prefix"])
@@ -1002,7 +1199,7 @@ def engine_main(rank, args, commands, events):
             args.acceptance_records = args.quality_profile["acceptance_calibration"]
         profile = (
             calibrate(executor, client, args, rank, shared)
-            if args.dcut == "auto"
+            if args.verify_cut == "auto"
             or (args.execution_mode == "pre_draft" and args.pre_draft_branches == "auto")
             or (
                 args.execution_mode == "sbo_spectre"
@@ -1029,7 +1226,7 @@ def engine_main(rank, args, commands, events):
             )
         )
         while not scheduler.stopping:
-            messages, payload = [], None
+            messages, payload, local_payload = [], None, None
             if rank == 0:
                 while True:
                     try:
@@ -1041,8 +1238,17 @@ def engine_main(rank, args, commands, events):
                     if args.target_tp == 1 and args.execution_mode == "psd_tbo":
                         payload = response, tensors["candidates"]
                     else:
-                        payload = response, tensors["candidates"].cpu().tolist()
+                        candidates = tensors["candidates"]
+                        if "prepared_verify" in response:
+                            # Packed tokens, layout and completion event belong to GPU0.
+                            # Followers build the same layout in their own verify workspace.
+                            local_payload = response, candidates
+                            response = dict(response)
+                            del response["prepared_verify"]
+                        payload = response, candidates.cpu().tolist()
             messages, payload = shared((messages, payload), rank)
+            if local_payload is not None:
+                payload = local_payload
             single_batch = args.execution_mode in ("pre_draft", "sbo_spectre")
             if single_batch:
                 scheduler.controls(messages)
@@ -1086,6 +1292,10 @@ def engine_main(rank, args, commands, events):
             events.put(dict(type="fatal", error=f"{type(exc).__name__}: {exc}"))
         raise
     finally:
+        gate = getattr(locals().get("scheduler"), "aux_gate", None)
+        if gate is not None:
+            gate.launch.set()
+            gate.release.set()
         if client is not None:
             client.close()
         from sglang.srt.distributed.parallel_state import (

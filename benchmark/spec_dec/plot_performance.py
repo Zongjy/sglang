@@ -24,6 +24,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from method_labels import VERIFY_CUT_POLICIES, canonical_label, legend_label
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -51,17 +53,21 @@ STYLES = {
         color="tab:orange", linestyle="--", marker="s", markerfacecolor="none"
     ),
     "dflash": dict(color=NATIVE_COLOR, linestyle="-", marker="^"),
-    "dflash+cut": dict(
+    "dflash+verify-cut": dict(
         color=NATIVE_COLOR, linestyle="--", marker="^", markerfacecolor="none"
     ),
+    "dflash+tbo": dict(color="tab:green", linestyle="-.", marker="^"),
     "dspark": dict(color="tab:brown", linestyle="-", marker="h"),
-    "dspark+cut": dict(
+    "dspark+verify-cut": dict(
         color="tab:brown", linestyle="--", marker="h", markerfacecolor="none"
     ),
-    "dflash+tbo+cut": dict(
-        color=TBO_COLOR, linestyle=":", marker="v", markerfacecolor="none"
+    "dflash+tbo+verify-cut": dict(
+        color=TBO_COLOR, linestyle="--", marker="^", markerfacecolor="none"
     ),
-    "dspark+tbo+cut": dict(
+    "dflash+tbo+verify-cut+async_overlap": dict(
+        color=TBO_COLOR, linestyle="-", marker="s"
+    ),
+    "dspark+tbo+verify-cut": dict(
         color="tab:brown", linestyle=":", marker="v", markerfacecolor="none"
     ),
 }
@@ -74,40 +80,45 @@ DATASET_NAMES = {
 
 
 def display_name(label):
-    return label.replace("+", " + ")
-
-
-CUT_POLICIES = ("cut", "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput")
+    return legend_label(label)
 
 
 def cut_variant(label):
-    variants = {policy: policy for policy in CUT_POLICIES}
-    variants.update({policy + "-online": policy for policy in CUT_POLICIES
-                     if policy != "cut-feedback"})
+    variants = {policy: policy for policy in VERIFY_CUT_POLICIES}
+    variants.update({policy + "-online": policy for policy in VERIFY_CUT_POLICIES
+                     if policy != "verify-cut-feedback"})
     return next((variants[part] for part in label.split("+") if part in variants), None)
 
 
 def parse_labels(items):
     """Split --include/--exclude values; accepts repeats and comma-separated lists."""
     return {
-        label.strip() for item in items for label in item.split(",") if label.strip()
+        canonical_label(label.strip()) for item in items for label in item.split(",") if label.strip()
     }
 
 
 def style_for(label):
+    label = canonical_label(label)
     if label in STYLES:
         return STYLES[label]
-    if label in ("pre_draft", "pre_draft+cut"):
-        return dict(STYLES["dflash+cut" if label.endswith("+cut") else "dflash"], marker="*")
+    parts = label.split("+")
+    if "draft-cut" in parts:
+        base = "+".join(p for p in parts if p not in ("draft-cut", "eager", "graph"))
+        return dict(style_for(base), marker="D" if "eager" not in parts else "v",
+                    linestyle=":" if "async_overlap" not in parts else "-.")
+    if parts[-1] == "async_overlap":
+        return dict(style_for("+".join(parts[:-1])), linestyle="-", marker="s")
+    if label in ("pre_draft", "pre_draft+verify-cut"):
+        return dict(STYLES["dflash+verify-cut" if label.endswith("+verify-cut") else "dflash"], marker="*")
     if label.endswith("-online"):
         return dict(style_for(label.removesuffix("-online")), marker="P")
     policy = cut_variant(label)
-    if policy in ("cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput"):
-        base = label.replace(policy, "cut")
-        color, marker = {"cut-adaserve": ("tab:orange", "X"),
-                         "cut-greedy": ("tab:purple", "D"),
-                         "cut-feedback": ("tab:brown", "*"),
-                         "cut-goodput": ("tab:cyan", "v")}[policy]
+    if policy in ("verify-cut-adaserve", "verify-cut-greedy", "verify-cut-feedback", "verify-cut-goodput"):
+        base = label.replace(policy, "verify-cut")
+        color, marker = {"verify-cut-adaserve": ("tab:orange", "X"),
+                         "verify-cut-greedy": ("tab:purple", "D"),
+                         "verify-cut-feedback": ("tab:brown", "*"),
+                         "verify-cut-goodput": ("tab:cyan", "v")}[policy]
         return dict(style_for(base), color=color, marker=marker, markerfacecolor="none")
     parts = label.split("+")
     budget = next(
@@ -116,7 +127,7 @@ def style_for(label):
     )
     if parts[0] in ("dflash", "dspark") and (budget or parts[1:] == ["tbo"]):
         style = dict(STYLES[parts[0]])
-        cut, parallel = "cut" in parts, "tbo" in parts
+        cut, parallel = "verify-cut" in parts, "tbo" in parts
         if parts[0] == "dflash" and parallel:
             style["color"] = TBO_COLOR
         style["linestyle"] = (
@@ -158,8 +169,8 @@ def nonnegative_number(value):
 
 def gpu_count(args, dataset, label, row):
     """Prefer explicit counts, then the saved launch/config, then CLI defaults."""
-    if label in args.gpu_counts:
-        return args.gpu_counts[label]
+    if canonical_label(label) in args.gpu_counts:
+        return args.gpu_counts[canonical_label(label)]
     if row.get("num_gpus"):
         return positive_int(row["num_gpus"])
     root = args.csv_path.parent
@@ -226,9 +237,9 @@ def load_groups(args):
                     row["num_requests"]
                 ):
                     continue
-                label, dataset = row["label"], row.get("dataset") or ""
-                if (args.cut_policy != "all"
-                        and cut_variant(label) not in (None, args.cut_policy)):
+                label, dataset = canonical_label(row["label"]), row.get("dataset") or ""
+                if (args.verify_cut_policy != "all"
+                        and cut_variant(label) not in (None, args.verify_cut_policy)):
                     continue
                 if args.include:
                     if label not in args.include:
@@ -248,7 +259,7 @@ def load_groups(args):
                 )
                 parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
                 parsed["tps_tok_s_per_request"] = 1 / parsed["mean_tpot_s"]
-                parsed["num_gpus"] = gpu_count(args, dataset, label, parsed)
+                parsed["num_gpus"] = gpu_count(args, dataset, row["label"], parsed)
                 parsed["throughput_tok_s"] = positive_number(
                     row["output_throughput_tok_s"]
                 )
@@ -594,10 +605,10 @@ def main(argv=None):
         "--goodput", action="store_true",
         help="also plot measured goodput_tok_s; requires SLO-labelled results",
     )
-    parser.add_argument("--cut-policy",
-                        choices=(*CUT_POLICIES, "all"),
+    parser.add_argument("--verify-cut-policy",
+                        choices=(*VERIFY_CUT_POLICIES, "all"),
                         default="all",
-                        help="Choose CUT curves; AR/non-CUT baselines are retained")
+                        help="Choose verify cut curves; including AR and unpruned baselines")
     parser.add_argument(
         "--x-axis", choices=("auto", "concurrency", "request-rate"), default="auto",
         help="load-plot x axis; auto detects trace/rate sweeps (default: auto)",
@@ -657,7 +668,7 @@ def main(argv=None):
             label, value = override.rsplit("=", 1)
             if not label:
                 raise ValueError("missing label")
-            args.gpu_counts[label] = positive_int(value)
+            args.gpu_counts[canonical_label(label)] = positive_int(value)
         except ValueError:
             parser.error(
                 f"invalid --gpu-count {override!r}; expected LABEL=positive_integer"

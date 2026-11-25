@@ -73,10 +73,10 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
-    speculative_dflash_dcut_mode: A[
+    speculative_dflash_verify_cut_mode: A[
         str,
         Arg(
-            help="D-Cut verify-token pruning for DFLASH or rank-zero DeepSpec DFlash "
+            help="Verify cut for DFLASH or rank-zero DeepSpec DFlash "
             "on DSPARK; orthogonal to "
             "--speculative-dflash-draft-request-ratio. off keeps the full window; "
             "auto uses measured costs and the anchor-inclusive "
@@ -87,27 +87,35 @@ class Spec(msgspec.Struct):
     speculative_dflash_draft_request_ratio: A[
         float,
         "Draft the first ceil(ratio * batch_size) requests each decode step; "
-        "the rest verify only their anchor. Orthogonal to D-Cut. Range [0, 1]; "
+        "the rest verify only their anchor. Orthogonal to verify cut. Range [0, 1]; "
         "0 skips drafting, 1 preserves full drafting.",
     ] = 1.0
-    speculative_dflash_dcut_sps_table_path: A[
+    speculative_dflash_draft_cut: A[
+        str,
+        Arg(help="Training-free post-backbone DFlash draft cut.", choices=["off", "on"]),
+    ] = "off"
+    speculative_dflash_draft_cut_plan: A[
         Optional[str],
-        "D-Cut cost table (SPS or additive JSON); profile for this target/drafter/window/TP/context.",
+        "K:P in candidate rows per request. Pins verify K for matched on/off experiments.",
     ] = None
-    speculative_dflash_dcut_confidence_head: A[
+    speculative_dflash_verify_cut_sps_table_path: A[
         Optional[str],
-        "Legacy DFLASH only: optional safetensors confidence head trained on this drafter; default and DeepSpec DFlash D-Cut use softmax maximum probability.",
+        "Verify cut cost table (SPS or additive JSON); profile for this target/drafter/window/TP/context.",
     ] = None
-    speculative_dflash_dcut_online_calibration: A[
+    speculative_dflash_verify_cut_confidence_head: A[
+        Optional[str],
+        "Legacy DFLASH only: optional safetensors confidence head trained on this drafter; default and DeepSpec DFlash verify cut use softmax maximum probability.",
+    ] = None
+    speculative_dflash_verify_cut_online_calibration: A[
         bool,
-        "Online calibration of DFlash logits for chain D-Cut (DFLASH or DSPARK). "
+        "Online calibration of DFlash logits for chain verify cut (DFLASH or DSPARK). "
         "Uses a shared slope and per-position biases, refit every 100 decode steps "
         "from actual verification labels; does not update model weights. "
-        "Requires D-Cut auto and logits confidence; disabled by default.",
+        "Requires verify cut auto and logits confidence; disabled by default.",
     ] = False
-    speculative_cut_metrics: A[
+    speculative_verify_cut_metrics: A[
         bool,
-        "Collect bounded GPU histograms for chain-cut ROC-AUC (approximate), ECE and log-loss. "
+        "Collect bounded GPU histograms for verify-cut ROC-AUC (approximate), ECE and log-loss. "
         "Export via /server_info; disabled by default. DFLASH/DSPARK chain only.",
     ] = False
     speculative_domino_candidate_pool_size: A[

@@ -56,8 +56,8 @@ class PreDraftScheduler(SingleBatchScheduler):
 
     def __init__(self, executor, client, args, rank, events, profile=None):
         adaptive = args.pre_draft_branches == "auto"
-        if (args.dcut == "auto" or adaptive) and profile is None:
-            raise ValueError("automatic pre_draft branches or D-Cut require a calibrated cost profile")
+        if (args.verify_cut == "auto" or adaptive) and profile is None:
+            raise ValueError("automatic pre_draft branches or verify cut require a calibrated cost profile")
         super().__init__(executor, client, args, rank, events)
         self.cost = CostModel(profile) if profile is not None else None
         self.branch_costs = {}
@@ -112,8 +112,8 @@ class PreDraftScheduler(SingleBatchScheduler):
         return dict(
             super().metrics(),
             execution_mode="pre_draft",
-            dcut=self.args.dcut,
-            auto_objective="max_mat_per_period" if self.args.dcut == "auto" else None,
+            verify_cut=self.args.verify_cut,
+            auto_objective="max_mat_per_period" if self.args.verify_cut == "auto" else None,
             overlap_margin=self.overlap_margin if self.branch_costs else None,
             draft_semantics="featureless_anchor_top_boundaries",
             pre_draft_branches=self.args.pre_draft_branches,
@@ -177,7 +177,7 @@ class PreDraftScheduler(SingleBatchScheduler):
         if self.rank == 0:
             survivals = [self.acceptance.survival(c) for c in windows]
             decision = None
-            if self.args.dcut == "auto":
+            if self.args.verify_cut == "auto":
                 decision = self.cost.select(
                     [padded(c.confidence, width - 1, 0.0) for c in windows],
                     limits,

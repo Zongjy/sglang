@@ -21,6 +21,7 @@ from urllib.request import urlopen
 
 import msgspec
 import sweep
+from method_labels import canonical_label, legacy_label
 
 BENCH = Path(__file__).resolve().parent
 REPO = BENCH.parents[1]
@@ -64,6 +65,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     psd_draft_mem_fraction_static: float | None = None
     psd_prefill_token_budget: int | None = None
     psd_pending_packet_mib: int | None = None
+    psd_draft_head: str | None = None
     startup_timeout: int = 600
     case_timeout: int = 3600
     request_timeout_s: float = 1800
@@ -153,16 +155,33 @@ def uses_psd_cost_profile(method, pre_draft_branches="auto"):
     return (method.engine == "psd"
             and method.execution_mode in ("psd_tbo", "pre_draft")
             and "--tree-budget" not in method.args
-            and "--dcut" in method.args
-            and method.args[method.args.index("--dcut") + 1] == "auto")
+            and "--verify-cut" in method.args
+            and method.args[method.args.index("--verify-cut") + 1] == "auto")
+
+
+def cost_profile_method(method):
+    """Bind the VC profile independently of auxiliary scheduling and online draft cutting."""
+    args = list(method.args)
+    parts = canonical_label(method.name).split("+")
+    parts = [part for part in parts if part not in ("async_overlap", "draft-cut")]
+    for flag in ("--async_overlap", "--draft-cut", "--draft-cut-mat-hint"):
+        if flag in args:
+            index = args.index(flag)
+            del args[index:index+2]
+    return msgspec.structs.replace(method, name="+".join(parts), args=tuple(args))
 
 
 def cost_profile_path(method, settings, concurrency):
     if not uses_psd_cost_profile(method, settings.pre_draft_branches) or settings.psd_cost_profile is None:
         return None
     try:
-        return Path(str(settings.psd_cost_profile).format(
-            concurrency=concurrency, method=method.name)).expanduser().resolve()
+        template = str(settings.psd_cost_profile)
+        label = cost_profile_method(method).name
+        path = Path(template.format(concurrency=concurrency, method=label)).expanduser().resolve()
+        if path.exists():
+            return path
+        old_path = Path(template.format(concurrency=concurrency, method=legacy_label(label))).expanduser().resolve()
+        return old_path if old_path.is_file() else path
     except (KeyError, ValueError) as error:
         raise ValueError("--psd-cost-profile supports only {concurrency} and {method}") from error
 
@@ -304,9 +323,9 @@ def _quality_args(settings, directory):
 def _worker_argv(role, endpoint, method, settings, concurrency, directory):
     # Allocation/calibration runs on the target. Keep the draft protocol
     # independent of target-only policy names and rescue controls.
-    target_values = {"--cut-policy", "--slo-max-tokens", "--slo-reserve-ratio",
-                     "--slo-rescue-max", "--slo-rescue-extra", "--tbo-cut-objective",
-                     "--target-kv-offload-fraction"}
+    target_values = {"--verify-cut-policy", "--slo-max-tokens", "--slo-reserve-ratio",
+                     "--slo-rescue-max", "--slo-rescue-extra", "--tbo-verify-cut-objective",
+                     "--target-kv-offload-fraction", "--draft-cut-mat-hint"}
     worker_args = []
     args = iter(method.args)
     for arg in args:
@@ -351,6 +370,7 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--timeout",
         str(settings.startup_timeout),
         *worker_args,
+        *((("--draft-head", settings.psd_draft_head) if settings.psd_draft_head else ())),
         "--auto-profile-contexts",
         ",".join(map(str, settings.auto_profile_contexts)),
         "--auto-profile-samples",
@@ -505,10 +525,10 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         str(settings.warmup_max_tokens),
         "--warmup-concurrency",
         str(settings.warmup_concurrency or concurrency),
-        *(("--reset-cut-metrics",) if "--speculative-cut-metrics" in method.args else ()),
+        *(("--reset-verify-cut-metrics",) if ("--speculative-verify-cut-metrics" in method.args or "--speculative-dflash-draft-cut-plan" in method.args) else ()),
         *(("--reset-psd-metrics",) if method.execution_mode in ("psd_tbo", "pre_draft") else ()),
-        *(("--send-slo",) if "--cut-policy" in method.args
-          and method.args[method.args.index("--cut-policy") + 1] in sweep.SLO_CUT_POLICIES else ()),
+        *(("--send-slo",) if "--verify-cut-policy" in method.args
+          and method.args[method.args.index("--verify-cut-policy") + 1] in sweep.SLO_CUT_POLICIES else ()),
         "--seed",
         str(seed),
         "--request-timeout-s",

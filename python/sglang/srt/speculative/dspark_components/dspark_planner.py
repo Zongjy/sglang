@@ -97,22 +97,22 @@ class DSparkVerifyPlanner:
         self._cut_metrics = None
         self._metric_pending = None
         if (
-            get_spec().speculative_cut_metrics
-            and get_spec().speculative_dflash_dcut_mode == "off"
+            get_spec().speculative_verify_cut_metrics
+            and get_spec().speculative_dflash_verify_cut_mode == "off"
         ):
             if self._independent_draft or getattr(
                 self.draft_model, "confidence_head", None
             ) is None:
                 raise ValueError(
-                    "Cut metrics require DFlash D-Cut auto or a DSpark confidence head"
+                    "Verify-cut metrics require DFlash verify cut auto or a DSpark confidence head"
                 )
             from sglang.srt.speculative.cut_metrics import CutMetrics
 
             self._cut_metrics = CutMetrics(gamma, device, sources=("confidence_head",))
-        dcut_mode = get_spec().speculative_dflash_dcut_mode
+        dcut_mode = get_spec().speculative_dflash_verify_cut_mode
         if dcut_mode != "off" and not self._independent_draft:
             raise ValueError(
-                "DFlash D-Cut on the DSPARK path requires a DeepSpec DFlash "
+                "DFlash verify cut on the DSPARK path requires a DeepSpec DFlash "
                 "checkpoint with markov_rank=0; DSpark checkpoints use their "
                 "native confidence-head scheduler."
             )
@@ -178,21 +178,21 @@ class DSparkVerifyPlanner:
             if dcut_mode == "off":
                 if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
                     raise ValueError(
-                        "DeepSpec DFlash without D-Cut requires "
+                        "DeepSpec DFlash without verify cut requires "
                         "SGLANG_RAGGED_VERIFY_MODE=static. For compact verification, "
-                        "set --speculative-dflash-dcut-mode=auto."
+                        "set --speculative-dflash-verify-cut-mode=auto."
                     )
             else:
                 if self._ragged_verify_mode is not RaggedVerifyMode.COMPACT:
                     raise ValueError(
-                        "DeepSpec DFlash D-Cut requires "
+                        "DeepSpec DFlash verify cut requires "
                         "SGLANG_RAGGED_VERIFY_MODE=compact."
                     )
-                if get_spec().speculative_dflash_dcut_confidence_head:
+                if get_spec().speculative_dflash_verify_cut_confidence_head:
                     raise ValueError(
                         "DeepSpec DFlash on the DSPARK path currently supports "
                         "only logits max-probability confidence; an external "
-                        "--speculative-dflash-dcut-confidence-head is unsupported."
+                        "--speculative-dflash-verify-cut-confidence-head is unsupported."
                     )
                 if get_spec().speculative_dflash_draft_request_ratio != 1.0:
                     raise ValueError(
@@ -209,18 +209,18 @@ class DSparkVerifyPlanner:
                 self._dcut_planner = DFlashDcutPlanner(
                     mode=dcut_mode,
                     window=self.verify_num_draft_tokens,
-                    table_path=get_spec().speculative_dflash_dcut_sps_table_path,
-                    online_calibration=get_spec().speculative_dflash_dcut_online_calibration,
-                    record_metrics=get_spec().speculative_cut_metrics,
+                    table_path=get_spec().speculative_dflash_verify_cut_sps_table_path,
+                    online_calibration=get_spec().speculative_dflash_verify_cut_online_calibration,
+                    record_metrics=get_spec().speculative_verify_cut_metrics,
                     device=device,
                 )
                 self._dcut_confidence = MaxProbConfidence(
-                    log_prob=get_spec().speculative_dflash_dcut_online_calibration
+                    log_prob=get_spec().speculative_dflash_verify_cut_online_calibration
                 )
                 self._is_verify_all = False
                 if tp_rank == 0:
                     logger.info(
-                        "DeepSpec DFlash D-Cut enabled on DSPARK path "
+                        "DeepSpec DFlash verify cut enabled on DSPARK path "
                         "(mode=%s, confidence=max-prob, gamma=%d, window=%d).",
                         dcut_mode,
                         self.gamma,
@@ -361,11 +361,11 @@ class DSparkVerifyPlanner:
     ) -> Optional[torch.Tensor]:
         if self._dcut_planner is not None:
             if base_logits is None:
-                raise RuntimeError("DeepSpec DFlash D-Cut requires draft base logits")
+                raise RuntimeError("DeepSpec DFlash verify cut requires draft base logits")
             bs = int(anchor_tokens.shape[0])
             if base_logits.ndim != 3 or base_logits.shape[:2] != (bs, self.gamma):
                 raise ValueError(
-                    "DeepSpec DFlash D-Cut expects [batch, gamma, vocab] base logits"
+                    "DeepSpec DFlash verify cut expects [batch, gamma, vocab] base logits"
                 )
             # compute_base_logits already gathers TP shards and crops padded
             # vocabulary. Reuse those logits, in both eager and captured proposal,
@@ -574,15 +574,16 @@ class DSparkVerifyPlanner:
         budget: Optional[int],
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
+        staged_dcut_budget: Optional[int] = None,
     ) -> Optional[RaggedVerifyLayout]:
         if self._dcut_planner is not None:
             if confidence is None:
-                raise RuntimeError("DeepSpec DFlash D-Cut requires draft confidence")
+                raise RuntimeError("DeepSpec DFlash verify cut requires draft confidence")
             # Feed conditional probabilities once; DFlashDcutPlanner applies
             # prefix survival and its lagged-auto budget policy. Its
             # layout is consumed by the existing compact verify and KV commit.
             return self._dcut_planner.plan(
-                confidence=confidence, model_runner=self.model_runner
+                confidence=confidence, model_runner=self.model_runner, staged_budget=staged_dcut_budget
             )
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None

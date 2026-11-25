@@ -18,6 +18,17 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=int, default=32580)
     parser.add_argument("--local-port", type=int, default=32600)
     parser.add_argument("--http-port", type=int, default=31000)
+    parser.add_argument(
+        "--draft-cut", choices=("off", "on"), default="off",
+        help="Enable online post-backbone DFlash draft cut.",
+    )
+    parser.add_argument(
+        "--draft-cut-mat-hint", type=float,
+        help="Relative MAT drop above which adopting a plan requires stronger throughput evidence "
+             "(default: 0.02).",
+    )
+    parser.add_argument("--draft-head", choices=("torch", "fused"), default="torch",
+                        help="Vocabulary reduction for remote DFlash drafting")
     parser.add_argument("--target-tp", type=int, default=2)
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
     parser.add_argument("--draft-model")
@@ -49,8 +60,13 @@ def parse_args(argv=None):
     parser.add_argument("--tree-calibration-a", type=float, default=1.0)
     parser.add_argument("--tree-calibration-b", type=float, default=0.0)
     parser.add_argument("--max-running-requests", type=int, required=True)
-    parser.add_argument("--dcut", choices=["off", "auto"])
-    parser.add_argument("--cut-policy",
+    parser.add_argument(
+        "--async_overlap", "--async-overlap", choices=("off", "on"), nargs="?", const="on",
+        help="Overlap auxiliary work around paired DFlash TBO with verify cut. "
+             "Omitting the flag preserves the original schedule for this TP size.",
+    )
+    parser.add_argument("--verify-cut", choices=["off", "auto"])
+    parser.add_argument("--verify-cut-policy", dest="cut_policy",
                         choices=["cut", "cut-adaserve", "cut-greedy", "cut-feedback",
                                  "cut-goodput"],
                         default="cut")
@@ -65,9 +81,9 @@ def parse_args(argv=None):
                         help="maximum extra positions a rescue plan holds per visit")
     parser.add_argument("--online-calibration", action="store_true",
                         help="online calibration of chain CUT acceptance probabilities")
-    parser.add_argument("--cost-profile", help="reuse a matching remote CUT cost profile")
-    parser.add_argument("--tbo-cut-objective", choices=["period"],
-                        help="Compatibility flag: chain TBO CUT defaults to G/max(V,D) with TBO contention costs")
+    parser.add_argument("--cost-profile", help="reuse a matching remote verify-cut cost profile")
+    parser.add_argument("--tbo-verify-cut-objective", dest="tbo_cut_objective", choices=["period"],
+                        help="Compatibility flag: chain TBO verify cut defaults to G/max(V,D) with TBO contention costs")
     parser.add_argument("--context-capacity", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--prefill-token-budget", type=int, default=8192,
@@ -163,9 +179,9 @@ def parse_args(argv=None):
     if args.draft_algorithm == "dspark" and args.execution_mode != "psd_tbo":
         parser.error("DeepSpec remote block drafters support psd_tbo")
     if args.draft_algorithm not in ("dflash", "dspark") and (
-        args.execution_mode != "sbo_spectre" or args.dcut not in (None, "off")
+        args.execution_mode != "sbo_spectre" or args.verify_cut not in (None, "off")
     ):
-        parser.error("AR drafters currently support SBO-spectre with --dcut off only")
+        parser.error("AR drafters currently support SBO-spectre with --verify-cut off only")
     if args.tree_preserve_chain:
         args.tree_policy = "chain-preserving"
     if args.tree_budget:
@@ -198,7 +214,36 @@ def parse_args(argv=None):
             parser.error("context capacity must exceed the root-inclusive tree budget")
     elif args.tree_budget < 0:
         parser.error("tree budget must be nonnegative")
-    args.dcut = args.dcut or "off"
+    args.verify_cut = args.verify_cut or "off"
+    if args.draft_head == "fused" and (args.draft_algorithm != "dflash"
+            or args.execution_mode != "psd_tbo" or args.tree_budget):
+        parser.error("fused draft head requires chain DFlash psd_tbo")
+    supports_async_overlap = (
+        args.execution_mode == "psd_tbo" and args.verify_cut == "auto" and not args.tree_budget
+        and args.draft_algorithm == "dflash" and args.target_tp in (1, 2)
+        and not args.target_kv_offload_fraction and not args.disable_draft_cuda_graph
+        and not args.disable_target_cuda_graph
+        and os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
+    )
+    if supports_async_overlap:
+        # Preserve the original TP2 schedule when no ablation is selected.
+        if args.target_tp == 1 and args.async_overlap is None:
+            args.async_overlap = "off"
+    elif args.async_overlap is not None:
+        parser.error("--async_overlap requires optimized TP1/TP2 chain DFlash psd_tbo "
+                     "with --verify-cut auto, CUDA graphs and resident target KV")
+    if args.draft_cut_mat_hint is not None:
+        if args.draft_cut != "on":
+            parser.error("--draft-cut-mat-hint requires --draft-cut on")
+        if not 0 <= args.draft_cut_mat_hint < 1:
+            parser.error("--draft-cut-mat-hint must be in [0, 1)")
+    if args.draft_cut == "on":
+        if (not supports_async_overlap or args.block_size != 16
+                or args.online_calibration or args.cut_policy != "cut"):
+            parser.error("--draft-cut on requires TP1/TP2 DFlash B16 chain TBO with raw "
+                         "confidence verify cut, CUDA graphs and resident target KV")
+        if args.draft_cut_mat_hint is None:
+            args.draft_cut_mat_hint = 0.02
     if args.cut_policy == "cut-feedback":
         args.online_calibration = True
     if args.slo_max_tokens < 0:
@@ -209,20 +254,20 @@ def parse_args(argv=None):
         parser.error("SLO rescue plans and extra positions must be positive")
     if args.cut_policy != "cut" and (
         args.execution_mode != "psd_tbo"
-        or args.dcut != "auto" or args.tree_budget
+        or args.verify_cut != "auto" or args.tree_budget
     ):
-        parser.error("SLO policy requires chain psd_tbo with --dcut auto")
+        parser.error("SLO policy requires chain psd_tbo with --verify-cut auto")
     if args.tbo_cut_objective == "period" and (
-        args.execution_mode != "psd_tbo" or args.dcut != "auto" or args.tree_budget
+        args.execution_mode != "psd_tbo" or args.verify_cut != "auto" or args.tree_budget
     ):
-        parser.error("TBO period objective requires chain psd_tbo with --dcut auto")
-    if args.execution_mode == "psd_tbo" and args.dcut == "auto" and not args.tree_budget:
+        parser.error("TBO period objective requires chain psd_tbo with --verify-cut auto")
+    if args.execution_mode == "psd_tbo" and args.verify_cut == "auto" and not args.tree_budget:
         args.tbo_cut_objective = "period"
     if args.online_calibration and (
         args.execution_mode != "psd_tbo"
-        or args.dcut != "auto" or args.tree_budget
+        or args.verify_cut != "auto" or args.tree_budget
     ):
-        parser.error("online calibration requires chain psd_tbo with --dcut auto")
+        parser.error("online calibration requires chain psd_tbo with --verify-cut auto")
     if args.execution_mode == "sbo_spectre":
         from .sbo_spectre import retry_threshold
 
@@ -232,8 +277,8 @@ def parse_args(argv=None):
             )
         except ValueError as exc:
             parser.error(str(exc))
-        if args.dcut not in ("off", "auto"):
-            parser.error("sbo_spectre supports --dcut off (full block) or auto")
+        if args.verify_cut not in ("off", "auto"):
+            parser.error("sbo_spectre supports --verify-cut off (full block) or auto")
         if args.sbo_spectre_retry_min_count < 0:
             parser.error("sbo_spectre retry minimum batch size must be nonnegative")
     if args.max_running_requests < 1 or args.block_size < 2:
@@ -253,7 +298,7 @@ def parse_args(argv=None):
     pre_draft_auto = args.execution_mode == "pre_draft" and args.pre_draft_branches == "auto"
     if args.cost_profile and (
         args.execution_mode not in ("psd_tbo", "pre_draft") or args.tree_budget
-        or (args.dcut != "auto" and not pre_draft_auto)
+        or (args.verify_cut != "auto" and not pre_draft_auto)
     ):
         parser.error("cost-profile requires chain auto CUT or pre_draft with automatic branches")
     if args.quality_datasets and (

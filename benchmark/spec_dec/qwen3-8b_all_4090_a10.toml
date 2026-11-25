@@ -1,0 +1,76 @@
+# GPU07-R benchmark. ShareGPT uses 256 measured and 32 held-out full prompts up to 818 tokens.
+[benchmark]
+methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
+draft-cut = ["off", "on"]
+# TP2 default is the measured original schedule; explicit off gates graph replays.
+async_overlap = ["default", "on"]
+# Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
+# Native uses its adaptive planner. TBO learns its draft budget from serving feedback.
+# Relative MAT drop hint for TBO draft cut: defaults to 0.02.
+dataset-dir = "dataset/dcut_sharegpt_288"
+datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]
+concurrency = [32, 64, 96, 128]
+num-requests = 256
+request-rate = "saturated"
+repeats = 1
+seed = 1
+
+target-model = "Qwen/Qwen3-8B"
+dflash-model = "z-lab/Qwen3-8B-DFlash-b16"
+dflash-draft-tokens = 16
+psd-dflash-backend = "dflash"
+output-root = "results/qwen3-8b_all_4090_a10_online_dc"
+dflash-sps-table = "results/qwen3-8b_111723/cost/dflash.json"
+psd-cost-profile = "results/qwen3-8b_all_4090_a10_online_dc/cost/{method}_c{concurrency}.json"
+
+gpus = "0,1" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP2.
+psd-gpus = "0,1" # TBO target on GPU07, TP2.
+draft-gpus = "0" # TBO drafter on GPU02, TP1.
+draft-host = "liyi@12.12.12.12"
+draft-repo = "/home/liyi/sglang"
+draft-python = "/home/liyi/sglang/bin/draft-python"
+target-address = "12.12.12.17"
+target-iface = "ibp65s0f0"
+draft-iface = "ibs18"
+target-hca = "mlx5_0"
+draft-hca = "mlx5_2"
+http-port = 31690
+transport-port = 33690
+local-port = 33790
+draft-local-port = 33800
+
+mem-fraction-static = 0.70
+psd-target-mem-fraction-static = 0.85
+# Leave space on the 24 GB A10 for capture, communication buffers and runtime allocations at C128.
+psd-draft-mem-fraction-static = 0.65
+psd-prefill-token-budget = 2048
+psd-pending-packet-mib = 64
+target-kv-offload-fraction = 0.0
+prompt-max-tokens = 0
+max-tokens = 1024
+ignore-eos = false
+temperature = 0.0
+top-p = 1.0
+warmup-requests = 32
+warmup-max-tokens = 1024
+warmup-concurrency = 32
+startup-timeout = 1800
+case-timeout = 7200
+request-timeout-s = 3600
+cooldown-s = 2
+hf-hub-offline = "1"
+auto-profile-contexts = [128, 512, 1024, 1536]
+auto-profile-samples = 3
+
+[profile]
+kind = "all"
+draft-kind = "dflash"
+2d = true
+batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128]
+verify-caps = [1, 2, 3, 4, 8, 16]
+# Match the existing TP2 compact profile for Qwen3-8B.
+input-len = 1024
+min-steady-steps = 32
+min-steady-seconds = 1.0
+repeats = 1
+reuse = true

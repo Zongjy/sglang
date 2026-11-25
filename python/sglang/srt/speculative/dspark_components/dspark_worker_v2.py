@@ -311,6 +311,29 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             dp_moe_sync=self._draft_is_moe and get_parallel().enable_dp_attention,
         )
+        self._probe_plan = None
+        self._probe_counts = None
+        self._probe_previous = None
+        self._probe_graphs = None
+        plan = get_spec().speculative_dflash_draft_cut_plan
+        self._probe_enabled = get_spec().speculative_dflash_draft_cut == "on"
+        self._adaptive_probe = self._probe_enabled and plan in (None, "adaptive")
+        if self._probe_enabled or plan is not None:
+            from ..dflash_draft_probe import empty_counts, probe_plan
+            if (not self._verify_planner.uses_dflash_dcut or self.ps.tp_size not in (1, 2)
+                    or get_spec().speculative_dflash_verify_cut_online_calibration
+                    or get_spec().speculative_verify_cut_metrics or self._tree_decoder is not None):
+                raise ValueError("Draft cut needs TP1/TP2 independent DFlash chain verification with raw confidence")
+            if self.ps.tp_size > 1 and parallel.enable_dp_attention:
+                raise ValueError("TP draft probe requires the same batch on all vocabulary shards")
+            if self._adaptive_probe or plan == "adaptive":
+                self._probe_plan = (0, 0)
+            else:
+                self._probe_plan = probe_plan(plan, self.gamma)
+                self._verify_planner._dcut_planner.probe_budget_per_request = self._probe_plan[0]
+            self._probe_counts = empty_counts()
+            self._probe_actions = {}
+            self._probe_includes_warmup = True
         self._verify_epilogue = None
         if (
             self._verify_planner.is_compact_mode
@@ -338,8 +361,8 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
         if self._simulate_acc_len > 0 and (
-            get_spec().speculative_dflash_dcut_online_calibration
-            or get_spec().speculative_cut_metrics
+            get_spec().speculative_dflash_verify_cut_online_calibration
+            or get_spec().speculative_verify_cut_metrics
         ):
             raise ValueError(
                 "Online calibration requires real acceptance labels; disable simulated acceptance"
@@ -484,8 +507,32 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if self._tree_decoder is not None:
                 self._tree_decoder.init_tree_graphs()
+            if (self._adaptive_probe and capture_decode_cuda_graph and is_cuda()
+                    and envs.SGLANG_DFLASH_DRAFT_CUT_GRAPH.get()):
+                from ..dflash_probe_graph import DFlashProbeGraphs
+
+                tiers = get_exec().graph.cuda_graph_config.decode.bs
+                try:
+                    self._probe_graphs = DFlashProbeGraphs(
+                        self.draft_model, max(tiers), self.gamma,
+                        [bs * self.verify_num_draft_tokens for bs in tiers],
+                        self.draft_model_runner.model_config.hidden_size,
+                        self.draft_model_runner.dtype, self.device, tp_size=self.ps.tp_size,
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    # A rank-local fallback can desynchronize captured TP collectives.
+                    if self.ps.tp_size > 1:
+                        raise
+                    logger.warning("Insufficient memory for DFlash vocabulary graphs; using eager draft probe")
+                if self._probe_graphs is None:
+                    torch.cuda.empty_cache()
+                else:
+                    logger.info("Captured %d native DFlash probe vocabulary graphs",
+                                len(self._probe_graphs.capacities))
 
     def _maybe_build_draft_sampler(self, *, available_memory_gb: float):
+        if self._probe_enabled and (self._adaptive_probe or self._probe_plan[1]):
+            return None
         if self._tree_decoder is not None:
             # The tree consumes backbone logits, so skip the unused chain head.
             return None
@@ -517,9 +564,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._verify_planner.set_forced_budget_frac(frac)
 
     def dump_cut_metrics(self):
+        if self._probe_counts is not None:
+            execution = "off"
+            if self._probe_enabled:
+                execution = "graph" if self._probe_graphs is not None else "eager"
+            return dict(draft_cut_counts=dict(self._probe_counts), draft_cut_actions=self._probe_actions.copy(), decode_steps=self._probe_counts["steps"],
+                        draft_cut_plan=("adaptive" if self._adaptive_probe else self._probe_plan),
+                        draft_cut="on" if self._probe_enabled else "off",
+                        draft_cut_execution=execution,
+                        includes_warmup=self._probe_includes_warmup)
         return self._verify_planner.dump_cut_metrics()
 
     def reset_cut_metrics(self):
+        if self._probe_counts is not None:
+            from ..dflash_draft_probe import empty_counts
+            self._probe_counts = empty_counts()
+            self._probe_actions = {}
+            self._probe_includes_warmup = False
         planner = self._verify_planner
         metrics = (
             planner._dcut_planner.metrics
@@ -765,6 +826,54 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "Sampling cut with a custom confidence hook requires an audited "
                     "causal feature; use greedy or disable cut for this checkpoint"
                 )
+        staged_dcut_budget = None
+        probe = None
+        if (self._probe_enabled and (self._adaptive_probe or self._probe_plan[1])
+                and self._verify_planner._dcut_planner.forced_budget_frac is None
+                and (sampling_info is None or sampling_info.is_all_greedy)):
+            from ..dflash_draft_probe import project_dcut_boundaries, project_prefixes
+            from ..draft_distribution_confidence import max_probability
+
+            def prepare_inputs():
+                if self._adaptive_probe:
+                    k, rates = self._verify_planner._dcut_planner.prepare_boundary_probe(
+                        bs, self.model_runner, device
+                    )
+                else:
+                    k, rates = None, None
+                rids = [r.rid for r in batch.reqs]
+                if self._probe_previous is None:
+                    previous = torch.full((bs,), -1 if self._adaptive_probe else 0,
+                                          dtype=torch.long, device=device)
+                else:
+                    previous_index, lengths = self._probe_previous
+                    positions = [previous_index.get(rid, 0) for rid in rids]
+                    previous = lengths[torch.tensor(positions, device=device)]
+                return k, rates, rids, previous
+
+            graphs = self._probe_graphs
+            if graphs is not None and bs > graphs.max_bs:
+                graphs = None
+            if graphs is None:
+                staged_dcut_budget, step_rates, rids, previous = prepare_inputs()
+
+            def project(rows):
+                logits, _ = self.draft_model.compute_base_logits(rows)
+                return logits.argmax(-1), max_probability(logits, gamma=1)
+
+            def probe(hidden):
+                nonlocal staged_dcut_budget, rids
+                if graphs is not None:
+                    # The proposer has already enqueued the backbone on this stream.
+                    staged_dcut_budget, rates, rids, history = prepare_inputs()
+                    return graphs.project(hidden, staged_dcut_budget, history, rates)
+                if self._adaptive_probe:
+                    if staged_dcut_budget is None:
+                        return project_prefixes(hidden, project, 0, 0, previous)
+                    return project_dcut_boundaries(hidden, project, staged_dcut_budget,
+                                                   previous, step_rates)
+                k, p = self._probe_plan
+                return project_prefixes(hidden, project, k * bs, p, previous, native_fp32=True)
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -774,7 +883,18 @@ class DSparkWorkerV2(BaseSpecWorker):
                 device=device,
                 target_model=target_model,
                 sampling_info=sampling_info,
+                probe=probe,
             )
+        if self._probe_counts is not None:
+            counts = proposal.probe_counts
+            if counts is None:
+                n = bs * self.gamma
+                graph = getattr(self.draft_model_runner, "decode_cuda_graph_runner", None)
+                projected = getattr(graph, "bs", bs) * self.gamma if proposal.folded else n
+                counts = dict(steps=1, available_rows=n, projected_rows=projected,
+                              dense_reference_rows=projected, evaluated_rows=n)
+            for key, value in counts.items():
+                self._probe_counts[key] += value
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
@@ -815,7 +935,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             budget=verify_token_budget,
             global_num_reqs=global_num_reqs,
             dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            staged_dcut_budget=staged_dcut_budget,
         )
+        if self._probe_counts is not None:
+            k = layout.total_verify_tokens - bs
+            p = counts["evaluated_rows"] - counts["repair_rows"] if counts.get("active_steps") else 0
+            action = f"{bs}:{k}:{p}"
+            self._probe_actions[action] = self._probe_actions.get(action, 0) + 1
+        if probe is not None:
+            lens = layout.verify_lens.long() - 1
+            self._probe_previous = ({rid: i + 1 for i, rid in enumerate(rids)},
+                                    torch.cat((lens.new_full((1,), -1 if self._adaptive_probe else 0), lens)))
+            if self._verify_epilogue is not None:
+                self._verify_epilogue.draft_tokens_buf[:draft_tokens.numel()].copy_(draft_tokens.flatten())
         run_compact = self._verify_planner.should_run_compact(layout=layout)
 
         verify_ids_2d = torch.cat(
@@ -831,7 +963,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # the cuda graph off its own buffers, where the mask below never lands.
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
-            and proposal.folded
+            and (proposal.folded or probe is not None)
             # The epilogue's in-graph accept is greedy (accept_greedy_triton);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.

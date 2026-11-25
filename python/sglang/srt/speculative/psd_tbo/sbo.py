@@ -105,7 +105,7 @@ class SingleBatchScheduler:
                 spec_accept_length=(
                     (request["correct"] + count) / count if count else None
                 ),
-                spec_dcut_keep_ratio=(
+                spec_verify_cut_keep_ratio=(
                     request["kept"] / request["eligible"] if count else None
                 ),
                 spec_candidate_available_ratio=(

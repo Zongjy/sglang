@@ -5,12 +5,25 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
+from method_labels import canonical_fields, canonical_label, legacy_label, switch_mode
 
-def validate_case(raw, case, max_tokens, expected=None, *, ignore_eos=False):
+
+def validate_case(raw, case, max_tokens, expected=None, *, ignore_eos=False, method_args=()):
     """Validate native/PSD points against raw requests without fixed N/GPU assumptions."""
     from benchmark_client import percentile
     method, c = raw["label"], int(raw["max_concurrency"])
-    requests = [json.loads(line) for line in (case / f"{method}_c{c}.jsonl").read_text().splitlines() if line.strip()]
+    archive_names = (method, canonical_label(method), legacy_label(method))
+    request_path = next((case / f"{name}_c{c}.jsonl" for name in archive_names
+                         if (case / f"{name}_c{c}.jsonl").is_file()), None)
+    if request_path is None:
+        # Historical explicit -off variants were saved with the original labels.
+        matches = [p for p in case.glob(f"*_c{c}.jsonl")
+                   if canonical_label(p.name.removesuffix(f"_c{c}.jsonl")) == canonical_label(method)]
+        if len(matches) != 1:
+            raise ValueError(f"{case}: missing or ambiguous request log")
+        request_path = matches[0]
+    requests = [json.loads(line) for line in request_path.read_text().splitlines() if line.strip()]
+    raw = canonical_fields(raw)
     def check(condition, detail):
         if not condition:
             raise ValueError(f"{case}: {detail}")
@@ -40,9 +53,41 @@ def validate_case(raw, case, max_tokens, expected=None, *, ignore_eos=False):
     diagnostics_path = case / "engine_diagnostics.json"
     if expected and expected["execution_mode"] == "psd_tbo":
         check(diagnostics_path.exists(), "missing PSD diagnostics")
+    def requested_mode(switch, *flags):
+        for flag in flags:
+            if flag in method_args:
+                return method_args[method_args.index(flag) + 1]
+        return switch_mode(method, switch) or raw.get(switch.replace("-", "_"))
+
+    mode = requested_mode("draft-cut", "--draft-cut", "--speculative-dflash-draft-cut",
+                          "--draft-probe", "--speculative-draft-probe")
+    if mode is None and raw.get("draft_cut_steps") is not None:
+        mode = "off"
+    if mode is not None:
+        if diagnostics_path.exists():
+            probe = json.loads(diagnostics_path.read_text())
+        else:
+            metrics_path = case / "verify_cut_metrics.json"
+            if not metrics_path.is_file():
+                metrics_path = case / "cut_metrics.json"
+            check(metrics_path.is_file(), "missing native draft-cut counters")
+            probe = json.loads(metrics_path.read_text())["per_dp_rank"][0]
+        probe = canonical_fields(probe)
+        check(probe.get("draft_cut") == mode, "worker draft-cut differs from method")
+        execution = method.rsplit("+", 1)[-1]
+        if execution in ("eager", "graph") and probe.get("draft_cut_execution") is not None:
+            check(probe["draft_cut_execution"] == execution, "native draft-cut execution differs from method")
+
+        counters = probe.get("draft_cut_counts", {})
+        check("projected_rows" in counters and 0 <= counters["evaluated_rows"] <= counters["available_rows"],
+              "invalid draft-cut counters")
+        check(mode == "on" or counters["active_steps"] == 0, "off run used sparse draft output")
     if not diagnostics_path.exists():
         return None
-    diagnostics = json.loads(diagnostics_path.read_text())
+    diagnostics = canonical_fields(json.loads(diagnostics_path.read_text()))
+    mode = requested_mode("async_overlap", "--async_overlap")
+    if mode is not None:
+        check(diagnostics.get("async_overlap") == mode, "worker async_overlap differs from method")
     if "request_verify_rounds" not in diagnostics:  # SBO has its own diagnostics schema.
         return None
     warm_path = case / f"warmup_c{c}.json"
@@ -76,6 +121,19 @@ def aggregate(groups):
                    num_gpus=int(runs[0][0]["num_gpus"]),
                    output_throughput_tok_s=sum(float(r["output_throughput_tok_s"]) * float(r["measurement_duration_s"]) for r, _ in runs) / elapsed,
                    throughput_min=min(tps), throughput_max=max(tps))
+        runs = [(canonical_fields(result), diagnostics) for result, diagnostics in runs]
+        raw = runs[0][0]
+        probe_mode = switch_mode(raw["label"], "draft_cut") or raw.get("draft_cut")
+        if probe_mode is not None or raw.get("draft_cut_steps") is not None:
+            row["draft_cut"] = probe_mode or "off"
+            for field in ("steps", "active_steps", "available_rows", "evaluated_rows",
+                          "projected_rows", "dense_reference_rows", "repair_rows"):
+                key = "draft_cut_" + field
+                if all(r.get(key) not in (None, "") for r, _ in runs):
+                    row[key] = sum(int(r[key]) for r, _ in runs)
+            dense = row.get("draft_cut_dense_reference_rows")
+            if dense:
+                row["draft_cut_projected_row_saving"] = 1 - row["draft_cut_projected_rows"] / dense
         specs = [d for _, d in runs if d is not None]
         if specs:
             rounds = sum(d["request_verify_rounds"] for d in specs)
@@ -89,12 +147,36 @@ def aggregate(groups):
                 busy_fraction_at_concurrency_cap=sum(d["active_seconds_by_count"].get(str(c), 0) for d in specs) / busy,
                 kv_admission_blocked_checks=sum(d["kv_admission_blocked_checks"] for d in specs),
             )
+        async_mode = switch_mode(raw["label"], "async_overlap") or raw.get("async_overlap")
+        if async_mode:
+            row["async_overlap"] = async_mode
         rows.append(row)
     baseline = {(r["dataset"], r["max_concurrency"]): r["output_throughput_tok_s"]
-                for r in rows if r["label"] == "dflash+cut"}
+                for r in rows if r["label"] == "dflash+verify-cut"}
     for row in rows:
         base = baseline.get((row["dataset"], row["max_concurrency"]))
-        row["speedup_vs_cut"] = row["output_throughput_tok_s"] / base if base else None
+        row["speedup_vs_verify_cut"] = row["output_throughput_tok_s"] / base if base else None
+    references = {(r["dataset"], r["max_concurrency"], r["label"]): r for r in rows}
+    for row in rows:
+        parts = row["label"].split("+")
+        key = row["dataset"], row["max_concurrency"]
+        def speedup(reference):
+            base = references.get((*key, "+".join(reference)))
+            return row["output_throughput_tok_s"] / base["output_throughput_tok_s"] if base else None
+
+        if "draft_cut" in row:
+            dense = [p for p in parts if p not in ("draft-cut", "eager", "graph")]
+            row["speedup_vs_draft_cut_off"] = speedup(dense)
+            if parts[-1] in ("eager", "graph"):
+                row["draft_cut_execution"] = parts[-1]
+                row["speedup_vs_draft_cut_eager"] = speedup(parts[:-1] + ["eager"])
+        if "async_overlap" in row:
+            reference = [p for p in parts if p != "async_overlap"]
+            base = references.get((*key, "+".join(reference)))
+            if base is not None:
+                field = ("speedup_vs_async_overlap_off" if base.get("async_overlap") == "off"
+                         else "speedup_vs_default_schedule")
+                row[field] = speedup(reference)
     return rows
 
 
@@ -120,7 +202,7 @@ def report_experiment(root, *, allow_incomplete=False, make_plots=True):
     groups, accepted, errors = defaultdict(list), [], []
     for point in expected:
         case = root / point["path"]
-        key = (case.parents[2], point["dataset"], point["label"], point["max_concurrency"])
+        key = (case.parents[2], point["dataset"], canonical_label(point["label"]), point["max_concurrency"])
         try:
             if key not in saved:
                 raise ValueError("missing successful summary")
@@ -131,9 +213,10 @@ def report_experiment(root, *, allow_incomplete=False, make_plots=True):
             if identity["dataset_sha256"] != manifest["datasets"][point["dataset"]]:
                 raise ValueError("point uses different dataset")
             diag = validate_case(row, case, manifest["max_tokens"], point,
-                                 ignore_eos=identity["ignore_eos"])
-            groups[(point["dataset"], point["label"], point["max_concurrency"])].append((row, diag))
-            accepted.append(dict(repeat=point["repeat"], **row))
+                                 ignore_eos=identity["ignore_eos"], method_args=identity["method"].get("args", ()))
+            label = canonical_label(point["label"])
+            groups[(point["dataset"], label, point["max_concurrency"])].append((row, diag))
+            accepted.append(dict(row, repeat=point["repeat"], label=label))
         except (ValueError, KeyError, TypeError, OSError) as error:
             errors.append(dict(path=point["path"], error=str(error)))
     coverage = dict(expected=len(expected), valid=len(accepted), invalid_or_missing=errors)

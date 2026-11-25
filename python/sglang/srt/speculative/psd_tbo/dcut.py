@@ -34,6 +34,70 @@ def _axis(keys, x, value):
     return max(0.001, y0 + slope * (x - x0))
 
 
+def _rank_chain(confidence, limits, survival):
+    width = len(confidence[0])
+    ranked = []
+    for i, row in enumerate(confidence):
+        if len(row) != width:
+            raise ValueError("inconsistent confidence shape")
+        cumulative = 1.0
+        if survival is not None and len(survival[i]) != width:
+            raise ValueError("invalid survival shape")
+        for depth, probability in enumerate(row, 1):
+            if not math.isfinite(probability) or not 0 <= probability <= 1:
+                raise ValueError("invalid draft confidence")
+            if survival is None:
+                cumulative *= probability
+            else:
+                value = survival[i][depth - 1]
+                if not math.isfinite(value) or not 0 <= value <= cumulative:
+                    raise ValueError("survival must be nonincreasing probabilities")
+                cumulative = value
+            if depth < limits[i]:
+                ranked.append((-cumulative, depth, i))
+    ranked.sort()  # Depth makes ties prefix-closed.
+    return ranked
+
+
+def _ranked_gains(ranked, batch_size):
+    gains = [float(batch_size)]
+    for negative, _, _ in ranked:
+        gains.append(gains[-1] - negative)
+    return gains
+
+
+def _earliest_tie(gains, batch_size, lo, hi, denominator):
+    # Compare final scores to preserve exact rounding and zero-tail tie behavior.
+    score = gains[hi] / batch_size / denominator
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if gains[mid] / batch_size / denominator < score:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def _best_period_budget(gains, batch_size, verify_periods):
+    best_score = -math.inf
+    lo = 0
+    for bucket, (hi, period) in enumerate(verify_periods):
+        score = gains[hi] / batch_size / period
+        if score > best_score:
+            best_score = score
+            winner = lo, hi, period, bucket
+        lo = hi + 1
+    lo, hi, period, bucket = winner
+    return _earliest_tie(gains, batch_size, lo, hi, period), bucket
+
+
+def _chain_keep(ranked, batch_size, budget):
+    keep = [1] * batch_size
+    for _, _, request in ranked[:budget]:
+        keep[request] += 1
+    return keep
+
+
 class CostModel:
     def __init__(self, profile):
         if profile.get("format") != PROFILE_FORMAT:
@@ -138,6 +202,29 @@ class CostModel:
             )
         )
 
+    def _graph_costs(self, bs, context, legal_budget, peer, window, objective, base_draft):
+        grid = self.profile.get("verify_graph_tokens", ())
+        if not grid:
+            return {}
+        first = bisect_left(grid, bs)
+        last = bisect_left(grid, bs + legal_budget)
+        if last == len(grid):
+            raise ValueError("verify budget exceeds captured graph capacity")
+        reference_draft = self.predict(
+            "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
+        )
+        costs = {}
+        for positions in grid[first:last + 1]:
+            length = positions / bs
+            draft_ms = base_draft
+            if objective != "period" and peer is not None:
+                draft_ms = max(
+                    base_draft, base_draft + self.predict("overlap_draft", bs, context, length)
+                    - reference_draft,
+                )
+            costs[positions] = self.predict("verify", bs, context, length), draft_ms
+        return costs
+
     def select(
         self,
         confidence,
@@ -188,68 +275,30 @@ class CostModel:
                 "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput"):
             raise ValueError("SLO allocation requires a SLO CUT policy")
         window = len(confidence[0]) + 1
-        ranked = []
-        for i, row in enumerate(confidence):
-            if len(row) != window - 1:
-                raise ValueError("inconsistent confidence shape")
-            cumulative = 1.0
-            if survival is not None and len(survival[i]) != len(row):
-                raise ValueError("invalid survival shape")
-            for depth, p in enumerate(row, 1):
-                if not math.isfinite(p) or not 0 <= p <= 1:
-                    raise ValueError("invalid draft confidence")
-                if survival is None:
-                    cumulative *= p
-                else:
-                    value = survival[i][depth - 1]
-                    if not math.isfinite(value) or not 0 <= value <= cumulative:
-                        raise ValueError("survival must be nonincreasing probabilities")
-                    cumulative = value
-                if depth < limits[i]:
-                    ranked.append((-cumulative, depth, i))
-        ranked.sort()  # Depth makes ties prefix-closed.
-        verify_curve = (
-            [(k, self.predict("verify", bs, context, k)) for k in range(1, window + 1)]
-            if not self.profile.get("verify_graph_tokens")
-            else []
-        )
+        ranked = _rank_chain(confidence, limits, survival)
         base_draft = self.predict("draft", *peer) if peer is not None else 0.0
-        reference_draft = self.predict(
-            "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
+        graph_costs = self._graph_costs(
+            bs, context, len(ranked), peer, window, objective, base_draft
         )
-
-        def draft_cost(length):
-            if objective == "period" or peer is None:
-                return base_draft
-            # Preserve TBO's measured contention model. SBO charges independent
-            # D and measures residual cycle overhead separately.
-            return max(
-                base_draft,
-                base_draft
-                + self.predict("overlap_draft", bs, context, length)
-                - reference_draft,
+        if not graph_costs:
+            verify_curve = [
+                (k, self.predict("verify", bs, context, k)) for k in range(1, window + 1)
+            ]
+            reference_draft = self.predict(
+                "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
             )
 
-        draft_curve = (
-            [(k, draft_cost(k)) for k in range(1, window + 1)]
-            if not self.profile.get("verify_graph_tokens")
-            else []
-        )
-        graph_costs = {}
-        if self.profile.get("verify_graph_tokens"):
-            grid = self.profile["verify_graph_tokens"]
-            # Include the bucket containing the final legal budget, even when padded.
-            first, last = bisect_left(grid, bs), bisect_left(grid, bs + len(ranked))
-            if last == len(grid):
-                raise ValueError("verify budget exceeds captured graph capacity")
-            for positions in grid[first : last + 1]:
-                length = positions / bs
-                verify_ms = self.predict("verify", bs, context, length)
-                draft_ms = draft_cost(length)
-                graph_costs[positions] = (verify_ms, draft_ms)
-        gains = [float(bs)]
-        for negative, _, _ in ranked:
-            gains.append(gains[-1] - negative)
+            def draft_cost(length):
+                if objective == "period" or peer is None:
+                    return base_draft
+                return max(
+                    base_draft,
+                    base_draft + self.predict("overlap_draft", bs, context, length)
+                    - reference_draft,
+                )
+
+            draft_curve = [(k, draft_cost(k)) for k in range(1, window + 1)]
+        gains = _ranked_gains(ranked, bs)
         best, best_period = None, None
         plans = [] if slo is not None and cut_policy == "cut-greedy" else None
 
@@ -269,19 +318,15 @@ class CostModel:
                 feasible=verify_ms >= margin * draft_ms,
             )
 
-        def earliest_tie(lo, hi, denominator):
-            # Match exhaustive strict-'>' tie breaking, including float rounding
-            # and zero survival tails; gain alone is not a sufficient tie test.
-            score = gains[hi] / bs / denominator
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if gains[mid] / bs / denominator < score:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            return lo
-
-        if graph_costs:
+        if graph_costs and objective == "tbo_period" and slo is None:
+            periods = [
+                (min(len(ranked), executed - bs), period_cost(verify_ms, draft_ms))
+                for executed, (verify_ms, draft_ms) in graph_costs.items()
+            ]
+            index, bucket = _best_period_budget(gains, bs, periods)
+            executed = list(graph_costs)[bucket]
+            best_period = candidate(index, executed, *graph_costs[executed])
+        elif graph_costs:
             # All positions in one captured graph bucket have identical V/D.
             # Nonnegative prefix gains attain the maximum at its last legal K.
             lo = 0
@@ -290,7 +335,7 @@ class CostModel:
                 period = period_cost(verify_ms, draft_ms)
                 if verify_ms >= margin * draft_ms:
                     c = candidate(
-                        earliest_tie(lo, hi, verify_ms), executed, verify_ms, draft_ms
+                        _earliest_tie(gains, bs, lo, hi, verify_ms), executed, verify_ms, draft_ms
                     )
                     if (
                         best is None
@@ -298,7 +343,7 @@ class CostModel:
                     ):
                         best = c
                 c = candidate(
-                    earliest_tie(lo, hi, period), executed, verify_ms, draft_ms
+                    _earliest_tie(gains, bs, lo, hi, period), executed, verify_ms, draft_ms
                 )
                 if plans is not None:
                     plans.append(c)
@@ -348,9 +393,7 @@ class CostModel:
                 if peer is None
                 else "feasible" if best is not None else "no_feasible_budget"
             )
-        keep = [1] * bs
-        for _, _, request in ranked[: selected["verify_positions"] - bs]:
-            keep[request] += 1
+        keep = _chain_keep(ranked, bs, selected["verify_positions"] - bs)
         if slo is not None and cut_policy == "cut-adaserve":
             from .slo_cut import allocate_adaserve
 

@@ -56,7 +56,7 @@ def _validate_block_tree(cfg) -> None:
             "block trees require DSPARK (DeepSpec DFlash rank-zero or DSpark checkpoint)"
         )
     if (
-        cfg.speculative_dflash_dcut_mode != "off"
+        cfg.speculative_dflash_verify_cut_mode != "off"
         or cfg.speculative_dspark_sps_table_path
     ):
         raise ValueError(
@@ -184,6 +184,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
+    if cfg.speculative_dflash_draft_cut == "on" or cfg.speculative_dflash_draft_cut_plan is not None:
+        if cfg.speculative_algorithm != "DSPARK" or cfg.speculative_dflash_verify_cut_mode != "auto":
+            raise ValueError("Native draft cut requires the DSPARK DFlash path with verify cut auto")
+
     # Validate --speculative-draft-window-size once, regardless of algorithm.
     # Consumed by DFLASH (compact draft KV cache) and Llama EAGLE-3 (drafter attention SWA).
     if cfg.speculative_draft_window_size is not None:
@@ -206,29 +210,29 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
     _validate_dflash_draft_request_ratio(cfg)
     _validate_block_tree(cfg)
-    if cfg.speculative_cut_metrics:
+    if cfg.speculative_verify_cut_metrics:
         if (
             cfg.speculative_algorithm not in ("DFLASH", "DSPARK")
             or cfg.speculative_tree_budget
         ):
             raise ValueError(
-                "--speculative-cut-metrics supports DFLASH/DSPARK chain decoding only"
+                "--speculative-verify-cut-metrics supports DFLASH/DSPARK chain decoding only"
             )
         if (
             cfg.speculative_algorithm == "DFLASH"
-            and cfg.speculative_dflash_dcut_mode != "auto"
+            and cfg.speculative_dflash_verify_cut_mode != "auto"
         ):
-            raise ValueError("DFLASH cut metrics require D-Cut auto")
-    if cfg.speculative_dflash_dcut_online_calibration:
-        if cfg.speculative_dflash_dcut_mode != "auto":
+            raise ValueError("DFLASH verify-cut metrics require verify cut auto")
+    if cfg.speculative_dflash_verify_cut_online_calibration:
+        if cfg.speculative_dflash_verify_cut_mode != "auto":
             raise ValueError(
-                "DFlash online calibration requires --speculative-dflash-dcut-mode=auto"
+                "DFlash online calibration requires --speculative-dflash-verify-cut-mode=auto"
             )
-        if cfg.speculative_dflash_dcut_confidence_head:
+        if cfg.speculative_dflash_verify_cut_confidence_head:
             raise ValueError(
                 "DFlash online calibration requires logits confidence, not an external head"
             )
-    if cfg.speculative_dflash_dcut_mode != "off":
+    if cfg.speculative_dflash_verify_cut_mode != "off":
         _validate_dflash_dcut(cfg)
 
     algo = None
@@ -323,39 +327,39 @@ def _validate_dflash_draft_request_ratio(cfg) -> None:
 def _validate_dflash_dcut(cfg) -> None:
     if cfg.speculative_algorithm not in ("DFLASH", "DSPARK"):
         raise ValueError(
-            "D-Cut requires DFLASH or a rank-zero DeepSpec DFlash checkpoint "
+            "Verify cut requires DFLASH or a rank-zero DeepSpec DFlash checkpoint "
             "with --speculative-algorithm DSPARK"
         )
-    if cfg.speculative_dflash_dcut_mode != "auto":
-        raise ValueError("D-Cut mode must be off or auto")
-    if not cfg.speculative_dflash_dcut_sps_table_path:
-        raise ValueError("D-Cut requires --speculative-dflash-dcut-sps-table-path")
+    if cfg.speculative_dflash_verify_cut_mode != "auto":
+        raise ValueError("Verify cut mode must be off or auto")
+    if not cfg.speculative_dflash_verify_cut_sps_table_path:
+        raise ValueError("Verify cut requires --speculative-dflash-verify-cut-sps-table-path")
     for path in (
-        cfg.speculative_dflash_dcut_sps_table_path,
-        cfg.speculative_dflash_dcut_confidence_head,
+        cfg.speculative_dflash_verify_cut_sps_table_path,
+        cfg.speculative_dflash_verify_cut_confidence_head,
     ):
         if path and not os.path.isfile(path):
-            raise ValueError(f"D-Cut file not found: {path}")
-    _enable_dflash_compact_verify(cfg, reason="D-Cut")
+            raise ValueError(f"Verify cut file not found: {path}")
+    _enable_dflash_compact_verify(cfg, reason="verify cut")
     logger.info(
-        "D-Cut enabled: mode=%s, compact verify",
-        cfg.speculative_dflash_dcut_mode,
+        "Verify cut enabled: mode=%s, compact verify",
+        cfg.speculative_dflash_verify_cut_mode,
     )
 
 
 def _validate_deepspec_dflash_dcut(cfg, draft_config) -> None:
-    """Keep logits-based D-Cut separate from native DSpark head scheduling."""
-    if cfg.speculative_dflash_dcut_mode == "off":
+    """Keep logits-based verify cut separate from native DSpark head scheduling."""
+    if cfg.speculative_dflash_verify_cut_mode == "off":
         return
     if draft_config is None or draft_config.markov_rank != 0:
         raise ValueError(
-            "D-Cut on DSPARK requires a readable DeepSpec DFlash checkpoint "
+            "Verify cut on DSPARK requires a readable DeepSpec DFlash checkpoint "
             "with markov_rank=0; native DSpark uses its confidence-head scheduler."
         )
-    if cfg.speculative_dflash_dcut_confidence_head:
+    if cfg.speculative_dflash_verify_cut_confidence_head:
         raise ValueError(
-            "DeepSpec DFlash D-Cut currently uses draft-logit max probability; "
-            "--speculative-dflash-dcut-confidence-head is only supported by "
+            "DeepSpec DFlash verify cut currently uses draft-logit max probability; "
+            "--speculative-dflash-verify-cut-confidence-head is only supported by "
             "the legacy DFLASH worker."
         )
     if (
@@ -364,9 +368,9 @@ def _validate_deepspec_dflash_dcut(cfg, draft_config) -> None:
         or cfg.speculative_dspark_align_verify_tokens_to_graph_tier
     ):
         raise ValueError(
-            "DeepSpec DFlash D-Cut cannot be combined with native DSpark "
+            "DeepSpec DFlash verify cut cannot be combined with native DSpark "
             "SPS/STS/graph-tier budget options. Use "
-            "--speculative-dflash-dcut-sps-table-path for D-Cut."
+            "--speculative-dflash-verify-cut-sps-table-path for verify cut."
         )
 
 

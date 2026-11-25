@@ -149,8 +149,8 @@ def build_plan(args):
             "--cuda-graph-max-bs-decode", str(max(args.batch_size)),
             "--context-length", str(args.input_len + max_tokens + args.draft_tokens + 256),
         ) + ((
-            "--speculative-dflash-dcut-mode", "auto",
-            "--speculative-dflash-dcut-sps-table-path",
+            "--speculative-dflash-verify-cut-mode", "auto",
+            "--speculative-dflash-verify-cut-sps-table-path",
             str(args.output.with_suffix(".profile") / "bootstrap_sps.json"),
         ) if args.draft_kind == "dflash" and args.two_dimensional else ()),
         # fetch_server_context in the native profiler requires all three.
