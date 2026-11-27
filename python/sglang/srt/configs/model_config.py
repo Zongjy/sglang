@@ -780,10 +780,18 @@ class ModelConfig:
             and self.speculative_algorithm == "DSPARK"
             and self.hf_config.architectures[0] == "DFlashDraftModel"
         ):
+            from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+
             # ZLab's block includes the anchor query, whose logits are skipped.
             # Reuse the independent DSpark adapter without changing the weights.
+            draft_config = parse_dflash_draft_config(draft_hf_config=self.hf_config)
+            block_size = draft_config.resolve_block_size(default=16)
+            if block_size is None or block_size < 2:
+                raise ValueError(
+                    "DSpark requires a DFlash block with at least two positions."
+                )
             self.hf_config.sample_from_anchor = False
-            self.hf_config.dspark_block_size = self.hf_config.block_size - 1
+            self.hf_config.dspark_block_size = block_size - 1
             self.hf_config.architectures[0] = "DSparkDraftModel"
 
         if is_draft_model and isinstance(self.hf_text_config, Dots3Config):

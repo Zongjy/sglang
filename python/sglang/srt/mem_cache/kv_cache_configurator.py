@@ -1107,17 +1107,17 @@ class KVCacheConfigurator:
         max_num_reqs: int,
         extra_max_context_len: int,
     ) -> ReqToTokenPool:
-        # DSPARK/DFLASH commit routes through the backend fold (KDA-only); a
-        # non-KDA model there would scatter a None intermediate_ssm and crash.
+        # DSPARK/DFLASH commit compact state through the GDN and KDA backends.
         _algo = (get_spec().speculative_algorithm or "").upper()
         if (
             get_exec().mamba.enable_linear_replayssm_spec
             and _algo in ("DSPARK", "DFLASH")
             and kimi_linear_config(self.model_config) is None
+            and self.hybrid_gdn_config is None
         ):
             raise ValueError(
-                "--enable-linear-replayssm-spec with DSPARK/DFLASH requires a KDA "
-                "(kimi_linear) model; got a non-KDA model."
+                "--enable-linear-replayssm-spec with DSPARK/DFLASH requires "
+                "a GDN or KDA (Kimi Linear) model."
             )
         req_to_token_pool = HybridReqToTokenPool(
             size=max_num_reqs,

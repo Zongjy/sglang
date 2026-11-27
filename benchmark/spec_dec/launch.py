@@ -102,6 +102,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     warmup_requests: int = 4
     warmup_max_tokens: int = 32
     warmup_concurrency: int = 1
+    gdn_replayssm: bool | None = None
 
 
 class Command(msgspec.Struct, frozen=True, kw_only=True):
@@ -269,9 +270,12 @@ def _native_admission_limit(settings, concurrency):
 
 def _server_command(method, settings, concurrency):
     inherited = os.environ.get("PYTHONPATH")
+    entrypoint = [settings.sglang_bin, "serve"]
+    if settings.gdn_replayssm and settings.sglang_bin == str(REPO / ".venv/bin/sglang"):
+        # A shared virtualenv's CLI script may point at another source tree.
+        entrypoint = [settings.python_bin, "-m", "sglang.launch_server"]
     argv = [
-        settings.sglang_bin,
-        "serve",
+        *entrypoint,
         "--model-path",
         settings.target_model,
         "--tensor-parallel-size",
@@ -298,9 +302,28 @@ def _server_command(method, settings, concurrency):
         argv += ["--min-free-slots-delay", "1"]
     if settings.chunked_prefill_size is not None:
         argv += ["--chunked-prefill-size", str(settings.chunked_prefill_size)]
+    if settings.gdn_replayssm:
+        argv += [
+            "--attention-backend", "flashinfer",
+            "--linear-attn-prefill-backend", "triton",
+            "--linear-attn-decode-backend", "triton",
+            "--mamba-ssm-dtype", "float32",
+            "--language-only",
+            "--disable-custom-all-reduce",
+        ]
+        if "--speculative-algorithm" in method.args:
+            argv += [
+                "--enable-linear-replayssm-spec",
+                "--linear-replayssm-cache-len", "16",
+                "--linear-attn-verify-backend", "triton",
+                "--speculative-draft-attention-backend", "triton",
+            ]
+        else:
+            argv.append("--enable-linear-replayssm")
     env = (
         ("CUDA_VISIBLE_DEVICES", settings.gpus),
         *method.env,
+        *((("NCCL_IB_DISABLE", "1"),) if settings.gdn_replayssm else ()),
         ("PYTHONPATH", f"{REPO}/python" + (f":{inherited}" if inherited else "")),
         ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
         ("HF_HUB_OFFLINE", settings.hf_hub_offline),
@@ -325,6 +348,8 @@ def _worker_env(endpoint, settings):
             NCCL_NET=os.getenv("NCCL_NET", "IB"),
             NCCL_IB_HCA=endpoint["hca"] or os.getenv("NCCL_IB_HCA", "mlx5_0"),
         )
+    elif settings.gdn_replayssm:
+        env["NCCL_IB_DISABLE"] = "1"
     if "SGLANG_PSD_PROFILE_RPC" in os.environ:
         env["SGLANG_PSD_PROFILE_RPC"] = os.environ["SGLANG_PSD_PROFILE_RPC"]
     return env

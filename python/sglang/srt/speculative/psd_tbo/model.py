@@ -49,19 +49,32 @@ def resolve_checkpoint(path):
     return Path(hf_hub_download(path, "config.json", local_files_only=True)).parent
 
 
-def load_checkpoint_tensor(path, key):
+def load_checkpoint_tensor(path, key, *, device="cuda:0"):
     from safetensors import safe_open
 
     checkpoint = resolve_checkpoint(path)
-    if key == "lm_head.weight":
-        config = json.loads((checkpoint / "config.json").read_text())
-        # Qwen3-4B stores the tied output projection as the token embedding.
-        if config.get("tie_word_embeddings", False):
-            key = "model.embed_tokens.weight"
-    for shard in sorted(checkpoint.glob("*.safetensors")):
+    config = json.loads((checkpoint / "config.json").read_text())
+    text_config = config.get("text_config", config)
+    embedding = (
+        "model.language_model.embed_tokens.weight"
+        if config.get("model_type") in ("qwen3_5", "qwen3_5_moe")
+        else "model.embed_tokens.weight"
+    )
+    if key == "model.embed_tokens.weight" or (
+        key == "lm_head.weight" and text_config.get("tie_word_embeddings", False)
+    ):
+        key = embedding
+
+    index = checkpoint / "model.safetensors.index.json"
+    if index.is_file():
+        weight_map = json.loads(index.read_text())["weight_map"]
+        shards = [checkpoint / weight_map[key]] if key in weight_map else []
+    else:
+        shards = sorted(checkpoint.glob("*.safetensors"))
+    for shard in shards:
         with safe_open(shard, framework="pt", device="cpu") as reader:
             if key in reader.keys():
-                return reader.get_tensor(key).to(device="cuda:0", dtype=torch.bfloat16)
+                return reader.get_tensor(key).to(device=device, dtype=torch.bfloat16)
     raise ValueError(f"checkpoint does not contain {key}")
 
 
@@ -124,15 +137,29 @@ class NativeExecutor:
             optimized and draft_algorithm == "standalone"
         )
         tp = 1 if draft else args.target_tp
+        target_path = resolve_checkpoint(args.model)
+        hybrid_options = {}
+        self.hybrid_target = None
+        if not draft:
+            from .hybrid_target import hybrid_target_options
+
+            hybrid_options = hybrid_target_options(target_path, args, optimized=optimized)
         server = ServerArgs(
-            model_path=str(resolve_checkpoint(args.model)),
+            model_path=str(target_path),
             **remote_spec_kwargs(args, draft=draft),
+            **hybrid_options,
             tp_size=tp,
             dtype="bfloat16",
             context_length=self.capacity,
             max_running_requests=self.request_count,
             mem_fraction_static=args.mem_fraction_static,
             disable_overlap_schedule=True,
+            disable_custom_all_reduce=(
+                not draft
+                and tp == 2
+                # SM120 RTX PRO graph IPC registration can reject custom AR.
+                and torch.cuda.get_device_capability(self.device) == (12, 0)
+            ),
             disable_cuda_graph=not self.graph_enabled,
             disable_prefill_cuda_graph=True,
             cuda_graph_max_bs_decode=args.microbatch,
@@ -174,8 +201,6 @@ class NativeExecutor:
         self.runner = self.worker.model_runner
         if self.tree_enabled and not draft:
             self.runner.tree_verify_budget = int(args.tree_budget)
-        if not draft and self.runner.model_config.hf_config.model_type != "qwen3":
-            raise ValueError("psd_tbo supports dense Qwen3 only")
         if not draft:
             # Native SD budgets reserve both models on the target's device.
             # This target has no colocated drafter. Keep its feature-capture
@@ -241,7 +266,7 @@ class NativeExecutor:
                     "eagle_aux_hidden_state_layer_ids"
                 )
         self.worker.init_attention_backends()
-        if not draft:
+        if not draft and not hybrid_options:
             from sglang.srt.layers.attention.flashinfer_verify_tile64 import (
                 enable_verify_tile64,
             )
@@ -259,7 +284,13 @@ class NativeExecutor:
             backends.extend(self.runner.decode_attn_backend_group or [])
             for backend in {id(b): b for b in backends if b is not None}.values():
                 enlarge_prefill_plan_workspace(backend, args.microbatch)
-        self.rows = self.runner.req_to_token_pool.alloc_rows(self.request_count)
+        if hybrid_options:
+            from .hybrid_target import HybridTargetState
+
+            self.hybrid_target = HybridTargetState(self.runner, self.request_count)
+            self.rows = self.hybrid_target.rows
+        else:
+            self.rows = self.runner.req_to_token_pool.alloc_rows(self.request_count)
         if self.rows is None:
             raise RuntimeError("unable to allocate request rows")
         # Request-index rows are separate from the preallocated KV backing.
@@ -480,6 +511,9 @@ class NativeExecutor:
                     )
                 )
             layout = batch.spec_info.ragged_verify_layout
+        hybrid_target = getattr(self, "hybrid_target", None)
+        if hybrid_target is not None:
+            hybrid_target.prepare_batch(batch, ids, starts, prefill=prefill)
         if model_gate is None:
             result = self.runner.forward(batch)
         else:
@@ -1000,8 +1034,11 @@ class TargetExecutor(NativeExecutor):
         """Raw context row sent to the draft, before allocating prefill features."""
         width = 0
         if self.capture_target_features:
-            layers = getattr(self.runner.model.model, "layers_to_capture", ()) or ()
-            width = self.runner.model_config.hf_config.hidden_size * max(1, len(layers))
+            aux = self.runner.spec_aux_config
+            layers = aux.dflash_target_layer_ids or aux.eagle_aux_hidden_state_layer_ids
+            if not layers:
+                layers = getattr(self.runner.model.model, "layers_to_capture", ()) or ()
+            width = self.runner.model_config.hidden_size * max(1, len(layers))
         # The remote protocol requires BF16 features. AR drafters also consume
         # int64 input tokens; optimized standalone drafting has no features.
         return 2 * width + (
@@ -1236,6 +1273,7 @@ class TargetExecutor(NativeExecutor):
         if after_launch is not None:
             after_launch()
         ar_draft = draft_algorithm(self) not in ("dflash", "dspark")
+        hybrid_target = getattr(self, "hybrid_target", None)
         commits, generated, bonus, features, inputs, boundary = workspace.finish(
             candidates,
             self._sample_predictions(out.next_token_logits, lane.get("sampling"), keep),
@@ -1243,6 +1281,7 @@ class TargetExecutor(NativeExecutor):
             out.hidden_states,
             keep,
             return_input_tokens=ar_draft,
+            commit_state=hybrid_target.commit if hybrid_target is not None else None,
         )
         for output, addition in zip(lane["output"], generated):
             output.extend(addition)

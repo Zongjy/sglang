@@ -171,6 +171,8 @@ def parse_args(argv=None, *, allow_unknown=False):
         action="store_true",
         help="Record verify-cut AUC/ECE/log-loss in verify_cut_metrics.json; optional overhead",
     )
+    what.add_argument("--gdn-replayssm", action="store_true", default=None,
+                      help="Benchmark GDN targets with ReplaySSM, Triton GDN and FlashInfer full attention")
     what.add_argument("--draft-cut", type=split, nargs="?", const=("on",),
                       help="Post-backbone draft cut for raw DFlash verify cut: off,on for a paired sweep")
     what.add_argument("--async_overlap", "--async-overlap", type=split, nargs="?",
@@ -455,6 +457,7 @@ def method_options(args):
         psd_dflash_backend=args.psd_dflash_backend,
         psd_draft_head_overrides=args.psd_draft_head_overrides,
         dflash_sps_table=args.dflash_sps_table,
+        gdn_replayssm=args.gdn_replayssm,
         dflash_online_calibration=args.dflash_online_calibration,
         tbo_verify_cut_objective=args.tbo_verify_cut_objective,
         async_overlap=args.async_overlap,
@@ -529,6 +532,7 @@ def launcher_for(args, options):
         ignore_eos=args.ignore_eos,
         fixed_batch=args.fixed_batch,
         steady_concurrency=args.steady_concurrency,
+        gdn_replayssm=args.gdn_replayssm,
         gpus=args.gpus,
         draft_gpus=args.draft_gpus,
         http_port=args.http_port,
@@ -962,7 +966,7 @@ def profile_command(config, argv):
         from profile_block_tree import main as profile
         return profile(remaining)
     from profile_dspark_sps import main as profile_native
-    shared_keys = ("target-model", "gpus", "temperature", "top-p",
+    shared_keys = ("target-model", "gpus", "temperature", "top-p", "gdn-replayssm",
                    "mem-fraction-static", "chunked-prefill-size", "hf-hub-offline", "startup-timeout", "case-timeout")
     shared = {key: benchmark[key] for key in shared_keys if key in benchmark}
     shared.update({out: benchmark[key] for key, out in (

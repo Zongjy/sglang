@@ -54,6 +54,8 @@ def parse_args(argv=None):
     parser.add_argument("--draft-tokens", type=int, default=8,
                         help="Verify window including the anchor; use 16 for ZLab b16")
     parser.add_argument("--gpus", default="0,1")
+    parser.add_argument("--gdn-replayssm", action="store_true", default=None,
+                        help="Profile GDN targets with ReplaySSM, Triton GDN and FlashInfer full attention")
     parser.add_argument("--2d", dest="two_dimensional", action="store_true",
                         help="Profile a compact request-count x budget grid without an existing SPS table")
     parser.add_argument("--fracs", type=budget_fractions,
@@ -167,6 +169,7 @@ def build_plan(args):
         mem_fraction_static=args.mem_fraction_static, chunked_prefill_size=args.chunked_prefill_size,
         startup_timeout=args.startup_timeout,
         case_timeout=args.case_timeout, hf_hub_offline=args.hf_hub_offline,
+        gdn_replayssm=args.gdn_replayssm,
     )
     profiler = launch.Command(
         role="profiler",

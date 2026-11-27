@@ -882,7 +882,17 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def init_cuda_graphs(self):
         if self._dcut_planner is not None and self._need_mamba_verify_commit:
-            raise ValueError("D-Cut currently supports full-attention target models")
+            backend = self.model_runner.attn_backend
+            linear_backend = getattr(backend, "linear_attn_backend", None)
+            if not (
+                getattr(linear_backend, "packed_target_verify", False)
+                and backend.supports_ragged_verify_graph
+            ):
+                raise ValueError(
+                    "DFLASH verify cut on a hybrid target requires packed GDN "
+                    "ReplaySSM (--enable-linear-replayssm-spec) and a full-"
+                    "attention backend with compact verify support."
+                )
         with self.draft_tp_context(self.draft_model_runner.tp_group):
             capture_decode_cuda_graph = (
                 get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED

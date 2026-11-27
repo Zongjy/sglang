@@ -1158,36 +1158,47 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def compute_spec_mrope_positions(
         self, model_runner: ModelRunner, batch: ScheduleBatch, seq_positions=None
     ):
-        # TODO support batched deltas
         batch_size = self.seq_lens.shape[0]
         device = model_runner.device
         mm_inputs = batch.multimodal_inputs
 
-        # target_verify / draft_decode read spec_info.positions; draft_extend
-        # passes its own positions (uniform num_draft_tokens per request).
+        # Draft extend supplies uniform positions explicitly. Target verify may
+        # instead pack a different number of positions per request.
+        ragged_layout = None
         if seq_positions is None:
             seq_positions = batch.spec_info.positions
-        seq_positions = seq_positions.view(batch_size, -1)
-        # Split text-only and mixed batches here because SpecV2 text-only batches can avoid an extra D2H.
+            ragged_layout = getattr(batch.spec_info, "ragged_verify_layout", None)
+        seq_positions = seq_positions.reshape(-1)
         if all(mm_input is None for mm_input in mm_inputs):
-            mrope_delta_tensor = torch.zeros(
-                (batch_size, 1), dtype=torch.int64, device=device
+            self.mrope_positions = (
+                seq_positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
             )
-        else:
-            mrope_deltas = [
-                (
-                    torch.zeros(1, dtype=torch.int64)
-                    if mm_inputs[i] is None
-                    else mm_inputs[i].mrope_position_delta.squeeze(0)
-                )
-                for i in range(batch_size)
-            ]
-            mrope_delta_tensor = torch.stack(mrope_deltas, dim=0).to(device=device)
-        next_input_positions = (
-            (seq_positions + mrope_delta_tensor).flatten().unsqueeze(0).repeat(3, 1)
-        )
+            return
 
-        self.mrope_positions = next_input_positions
+        mrope_deltas = [
+            (
+                torch.zeros(1, dtype=torch.int64)
+                if mm_inputs[i] is None
+                else mm_inputs[i].mrope_position_delta.reshape(1)
+            )
+            for i in range(batch_size)
+        ]
+        deltas = torch.cat(mrope_deltas).to(device=device)
+        if ragged_layout is None:
+            positions = (seq_positions.view(batch_size, -1) + deltas[:, None]).flatten()
+        else:
+            request_ends = ragged_layout.qo_indptr_device[1 : batch_size + 1]
+            token_indices = torch.arange(
+                seq_positions.numel(), device=device, dtype=request_ends.dtype
+            )
+            request_indices = torch.searchsorted(
+                request_ends, token_indices, right=True
+            )
+            # Rows after the final request are CUDA-graph padding with delta 0.
+            positions = seq_positions + torch.cat((deltas, deltas.new_zeros(1)))[
+                request_indices
+            ]
+        self.mrope_positions = positions.unsqueeze(0).repeat(3, 1)
 
     def _expand_mrope_from_input(
         self,

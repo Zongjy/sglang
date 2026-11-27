@@ -103,7 +103,7 @@ class VerifyWorkspace:
         return tokens
 
     def finish(self, candidates, predictions, expected_bonus, hidden, keep,
-               *, return_input_tokens=False):
+               *, return_input_tokens=False, commit_state=None):
         batch, capacity = len(keep), sum(keep)
         record = self.record[:batch]
         bonus = torch.empty(batch, dtype=torch.int64, device=self.device)
@@ -115,6 +115,10 @@ class VerifyWorkspace:
         )
         # One pinned-memory copy contains lengths, anchor validity and output.
         self.host_record[:batch].copy_(record, non_blocking=True)
+        if commit_state is not None:
+            # The same completion event covers accepted GDN state rollback.
+            # An invalid anchor must not advance its recurrent checkpoint.
+            commit_state(torch.where(record[:, 1] != 0, record[:, 0], 0))
         self.ready.record(torch.cuda.current_stream(self.device))
         ends = record[:, 0].cumsum(0)
         width = hidden.shape[1] if hidden is not None else 0

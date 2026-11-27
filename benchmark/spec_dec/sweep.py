@@ -119,6 +119,7 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     psd_dflash_backend: str | None = None
     psd_draft_head_overrides: dict[str, str] | None = None
     dflash_sps_table: Path | None = None
+    gdn_replayssm: bool | None = None
     dflash_online_calibration: bool = False
     draft_cut: tuple[str, ...] | None = None
     async_overlap: tuple[str, ...] | None = None
@@ -251,6 +252,13 @@ def _sglang_args(family, options):
     draft_model = (
         options.dflash_model if algorithm == "dflash" else options.dspark_model
     )
+    if family == "dflash" and options.gdn_replayssm:
+        return (
+            "--speculative-algorithm", "DFLASH",
+            "--speculative-draft-model-path", draft_model,
+            "--speculative-dflash-block-size", str(tokens),
+            "--speculative-num-draft-tokens", str(tokens),
+        )
     args = (
         "--speculative-algorithm",
         "DSPARK",

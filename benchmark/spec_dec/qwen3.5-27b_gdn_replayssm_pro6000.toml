@@ -1,0 +1,88 @@
+# RTX PRO 6000 fixed-batch decode benchmark with 32 held-out warmup prompts per point.
+[benchmark]
+# Four native methods and four TBO methods.
+methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
+method-labels = [
+    "AR",
+    "dflash",
+    "dflash+verify-cut",
+    "dflash+tbo",
+    "dflash+verify-cut+draft-cut",
+    "dflash+tbo+verify-cut",
+    "dflash+tbo+verify-cut+async_overlap",
+    "dflash+tbo+verify-cut+draft-cut+async_overlap",
+]
+draft-cut = ["off", "on"]
+# Compare both TBO auxiliary schedules.
+async_overlap = ["off", "on"]
+# Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
+# Both native and TBO use bounded draft cut.
+dataset-dir = "dataset/dcut_qwen3.5-27b_pro6000"
+datasets = ["humaneval", "mbpp", "math500", "gsm8k"]
+concurrency = [32, 64, 96, 128]
+fixed-batch = true
+request-rate = "saturated"
+repeats = 1
+seed = 1
+
+target-model = "/home/exp/experiments/sglang-gdn-replayssm-pro6000-20261127/models/Qwen3.5-27B"
+dflash-model = "/home/exp/experiments/sglang-gdn-replayssm-pro6000-20261127/models/Qwen3.5-27B-DFlash"
+dflash-draft-tokens = 16
+gdn-replayssm = true
+psd-dflash-backend = "dflash"
+# The plain TBO and VC controls use Torch128. The final method uses Fused256.
+psd-draft-head = "torch"
+psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
+output-root = "../../../results/qwen3.5-27b_tp2_native_tp1_tbo/fixed_batch_1024"
+dflash-sps-table = "../../../cost/qwen3.5-27b_native_tp2_replayssm_b16.json"
+psd-cost-profile = "../../../cost/qwen3.5-27b_tbo_tp1_replayssm_{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+
+gpus = "4,5" # Native TP2 on the two reserved cards.
+psd-gpus = "4" # TBO uses a TP1 target and a separate drafter by default.
+draft-gpus = "5"
+# To use a TP2 TBO target, pass --psd-gpus 4,5 --draft-gpus APPROVED_GPU to
+# both profile and run. Use a separate --psd-cost-profile template and run output.
+draft-host = "local"
+target-address = "127.0.0.1"
+target-iface = "lo"
+draft-iface = "lo"
+http-port = 31710
+transport-port = 33710
+local-port = 33810
+draft-local-port = 33811
+
+mem-fraction-static = 0.70
+psd-target-mem-fraction-static = 0.85
+# Reserve drafter memory for CUDA graphs and communication buffers at C128.
+psd-draft-mem-fraction-static = 0.65
+psd-prefill-token-budget = 2048
+psd-pending-packet-mib = 256
+target-kv-offload-fraction = 0.0
+prompt-max-tokens = 0
+max-tokens = 1024
+ignore-eos = true
+temperature = 0.0
+top-p = 1.0
+warmup-requests = 32
+warmup-max-tokens = 1024
+warmup-concurrency = 32
+startup-timeout = 1800
+case-timeout = 7200
+request-timeout-s = 3600
+cooldown-s = 2
+hf-hub-offline = "1"
+auto-profile-contexts = [128, 512, 1024, 1536]
+auto-profile-samples = 3
+
+[profile]
+kind = "all"
+draft-kind = "dflash"
+2d = true
+batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128]
+verify-caps = [1, 2, 3, 4, 8, 16]
+# Keep the compact native calibration on the same ReplaySSM TP2 path.
+input-len = 1024
+min-steady-steps = 32
+min-steady-seconds = 1.0
+repeats = 1
+reuse = true
