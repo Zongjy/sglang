@@ -15,6 +15,7 @@ import math
 import random
 import time
 from dataclasses import asdict, dataclass, field as dataclass_field
+from itertools import groupby
 from pathlib import Path
 
 import httpx
@@ -24,6 +25,9 @@ from sweep import LoadPoint
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATASET = ROOT / "dataset" / "sharegpt.jsonl"
 DEFAULT_LOAD_POINTS = "4:2:16,8:4:32,16:8:64,32:16:128,64:32:256,128:64:512"
+FIXED_BATCH_START_PROGRESS = 128
+FIXED_BATCH_END_PROGRESS = 384
+FIXED_BATCH_MIN_REQUEST_PROGRESS = 32
 
 
 def parse_load_points(value: str) -> list[LoadPoint]:
@@ -113,6 +117,116 @@ class PointSummary:
     # Pooled token intervals, not percentiles across request mean TPOTs.
     tbt_p90_s: float | None = None
     tbt_p99_s: float | None = None
+
+    # The steady modes window output throughput. Latency, request rate,
+    # MAT and the other counters still cover the whole workload.
+    fixed_batch: bool = False
+    fixed_batch_start_s: float | None = None
+    fixed_batch_end_s: float | None = None
+    fixed_batch_output_tokens: int | None = None
+    fixed_batch_min_request_progress: int | None = None
+    e2e_measurement_duration_s: float | None = None
+    e2e_output_throughput_tok_s: float | None = None
+
+
+@dataclass(frozen=True)
+class FixedBatchWindow:
+    start_s: float
+    end_s: float
+    output_tokens: int
+
+
+def _validated_token_events(row: dict) -> list[tuple[float, int]]:
+    """Return benchmark-relative times and cumulative output counts."""
+    request_index = row["request_index"]
+    events = row.get("token_events")
+    completion_tokens = row.get("completion_tokens")
+    if (
+        row.get("error") is not None
+        or not isinstance(completion_tokens, int)
+        or completion_tokens < 1
+        or not events
+    ):
+        raise ValueError(f"request {request_index} failed or has no output token events")
+    dispatch_s = row.get("dispatch_offset_s")
+    completion_s = row.get("completion_offset_s")
+    if not all(
+        isinstance(t, (int, float)) and math.isfinite(t) and t >= 0
+        for t in (dispatch_s, completion_s)
+    ):
+        raise ValueError(f"request {request_index} has invalid dispatch or completion timestamps")
+
+    absolute_events = []
+    previous_count = 0
+    previous_elapsed_s = 0.0
+    for elapsed_s, count in events:
+        if (
+            not isinstance(elapsed_s, (int, float))
+            or not math.isfinite(elapsed_s)
+            or elapsed_s < previous_elapsed_s
+            or not isinstance(count, int)
+            or not previous_count < count <= completion_tokens
+        ):
+            raise ValueError(f"request {request_index} has non-monotonic token events")
+        absolute_events.append((dispatch_s + elapsed_s, count))
+        previous_count = count
+        previous_elapsed_s = elapsed_s
+    if previous_count != completion_tokens or completion_s != absolute_events[-1][0]:
+        raise ValueError(f"request {request_index} has an inconsistent final token event")
+    return absolute_events
+
+
+def score_fixed_batch(
+    rows: list[dict], concurrency: int, max_tokens: int
+) -> FixedBatchWindow:
+    """Score committed tokens while all requests are decoding in one cohort."""
+    if concurrency < 1 or len(rows) != concurrency or {
+        row.get("request_index") for row in rows
+    } != set(range(concurrency)):
+        raise ValueError(f"expected exactly {concurrency} distinct requests in the fixed cohort")
+    if max_tokens <= FIXED_BATCH_END_PROGRESS:
+        raise ValueError(f"fixed-batch output cap must exceed {FIXED_BATCH_END_PROGRESS} tokens")
+
+    changes = []
+    latest_ready_s = 0.0
+    earliest_finish_s = math.inf
+    for row in rows:
+        request_index = row["request_index"]
+        if row.get("completion_tokens") != max_tokens:
+            raise ValueError(f"request {request_index} did not generate {max_tokens} tokens")
+        events = _validated_token_events(row)
+        previous_count = 0
+        for timestamp_s, count in events:
+            changes.append((timestamp_s, count - previous_count))
+            if previous_count < FIXED_BATCH_MIN_REQUEST_PROGRESS <= count:
+                latest_ready_s = max(latest_ready_s, timestamp_s)
+            previous_count = count
+        earliest_finish_s = min(earliest_finish_s, events[-1][0])
+
+    # Multiple tokens, and sometimes multiple requests, share a receive time.
+    # Use whole timestamp groups at both progress boundaries.
+    start_progress = concurrency * FIXED_BATCH_START_PROGRESS
+    end_progress = concurrency * FIXED_BATCH_END_PROGRESS
+    total = 0
+    start_s = None
+    for timestamp_s, group in groupby(sorted(changes), key=lambda change: change[0]):
+        total += sum(increment for _, increment in group)
+        if start_s is None and total >= start_progress:
+            if timestamp_s < latest_ready_s:
+                raise ValueError(
+                    "at least one request is still ramping up when the fixed-batch window opens "
+                    f"(window start {timestamp_s:.3f}s, last ready {latest_ready_s:.3f}s)"
+                )
+            start_s, start_tokens = timestamp_s, total
+        if total >= end_progress:
+            if timestamp_s >= earliest_finish_s or timestamp_s <= start_s:
+                raise ValueError(
+                    "the fixed cohort is not active for the entire window "
+                    f"(window end {timestamp_s:.3f}s, first completion {earliest_finish_s:.3f}s)"
+                )
+            return FixedBatchWindow(start_s, timestamp_s, total - start_tokens)
+    raise ValueError("the fixed cohort did not reach the final window boundary")
+
 
 
 class MetricState:
@@ -380,6 +494,9 @@ def slo_metrics(results, duration):
 async def run_point(config, point, prompts, metadata=None):
     metadata = metadata or [{} for _ in prompts]
     arrivals, arrival_process = arrival_offsets(point, metadata, config.seed)
+    if arrival_process != "saturated":
+        if getattr(config, "fixed_batch", False):
+            raise ValueError("--fixed-batch requires saturated arrivals without a timed trace")
     count = min(point.max_concurrency, point.num_requests)
     queue, results = asyncio.Queue(), []
     active = peak_active = max_queue = arrivals_at_cap = 0
@@ -569,21 +686,40 @@ async def main_async(config):
             raise ValueError("Use one SLO metric per benchmark point")
     output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
     summaries = []
+    fixed_batch = getattr(config, "fixed_batch", False)
     for point in config.points:
         await warmup(config, point, prompts[measured_count:], output)
         results, summary = await run_point(config, point, prompts, metadata)
-        summaries.append(summary)
         with (output / f"{config.label}_c{point.max_concurrency}.jsonl").open("w") as handle:
             for result in results:
                 handle.write(json.dumps(asdict(result)) + "\n")
+        e2e_duration_s = summary.measurement_duration_s
+        if fixed_batch:
+            rows = [asdict(result) for result in results]
+            try:
+                window = score_fixed_batch(rows, point.max_concurrency, config.max_tokens)
+            except ValueError as exc:
+                raise ValueError(
+                    f"C={point.max_concurrency}: invalid fixed-batch decode window: {exc}"
+                ) from exc
+            summary.fixed_batch = True
+            summary.fixed_batch_start_s = window.start_s
+            summary.fixed_batch_end_s = window.end_s
+            summary.fixed_batch_output_tokens = window.output_tokens
+            summary.fixed_batch_min_request_progress = FIXED_BATCH_MIN_REQUEST_PROGRESS
+            summary.e2e_measurement_duration_s = e2e_duration_s
+            summary.e2e_output_throughput_tok_s = summary.output_throughput_tok_s
+            summary.measurement_duration_s = window.end_s - window.start_s
+            summary.output_throughput_tok_s = window.output_tokens / summary.measurement_duration_s
+        summaries.append(summary)
         print(json.dumps(asdict(summary), indent=2), flush=True)
         if summary.slo_requests:
             groups = {name: slo_metrics([r for r in results if r.source_dataset == name],
-                                       summary.measurement_duration_s)
+                                       e2e_duration_s)
                       for name in sorted({r.source_dataset for r in results if r.source_dataset})}
             (output / f"slo_c{point.max_concurrency}.json").write_text(json.dumps(
-                dict(overall=slo_metrics(results, summary.measurement_duration_s), by_dataset=groups,
-                     metric=summary.slo_metric, duration_s=summary.measurement_duration_s),
+                dict(overall=slo_metrics(results, e2e_duration_s), by_dataset=groups,
+                     metric=summary.slo_metric, duration_s=e2e_duration_s),
                 indent=2) + "\n")
         await asyncio.sleep(config.cooldown_s)
     (output / f"{config.label}_summary.json").write_text(json.dumps([asdict(item) for item in summaries], indent=2))
@@ -599,6 +735,11 @@ def main():
     parser.add_argument("--tokenizer-revision", default="main")
     parser.add_argument("--load-points", default=DEFAULT_LOAD_POINTS)
     parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument(
+        "--fixed-batch",
+        action="store_true",
+        help="measure steady decode throughput in one fixed cohort at each concurrency",
+    )
     parser.add_argument(
         "--ignore-eos",
         action=argparse.BooleanOptionalAction,
@@ -628,6 +769,16 @@ def main():
         parser.error("invalid warmup request/concurrency/token counts")
     if config.prompt_max_tokens < 0 or config.max_tokens < 1:
         parser.error("prompt cap must be nonnegative and output cap must be positive")
+    if config.fixed_batch:
+        if not config.ignore_eos or config.max_tokens <= FIXED_BATCH_END_PROGRESS:
+            parser.error(
+                f"--fixed-batch requires --ignore-eos and --max-tokens > {FIXED_BATCH_END_PROGRESS}"
+            )
+        if any(
+            p.num_requests != p.max_concurrency or not math.isinf(p.request_rate_rps)
+            for p in config.points
+        ):
+            parser.error("--fixed-batch requires each load point to be C:inf:C")
     summaries = asyncio.run(main_async(config))
     incomplete = [item for item in summaries if item.completed != item.num_requests]
     if incomplete:

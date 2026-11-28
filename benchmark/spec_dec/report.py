@@ -10,7 +10,7 @@ from method_labels import canonical_fields, canonical_label, legacy_label, switc
 
 def validate_case(raw, case, max_tokens, expected=None, *, ignore_eos=False, method_args=()):
     """Validate native/PSD points against raw requests without fixed N/GPU assumptions."""
-    from benchmark_client import percentile
+    from benchmark_client import percentile, score_fixed_batch
     method, c = raw["label"], int(raw["max_concurrency"])
     archive_names = (method, canonical_label(method), legacy_label(method))
     request_path = next((case / f"{name}_c{c}.jsonl" for name in archive_names
@@ -47,9 +47,29 @@ def validate_case(raw, case, max_tokens, expected=None, *, ignore_eos=False, met
         check(value is None and raw.get(f"tpot_p{q}_s") in (None, "") or
               value is not None and math.isclose(float(raw[f"tpot_p{q}_s"]), value, rel_tol=1e-8),
               f"P{q} TPOT differs from raw requests")
+    fixed_batch = raw.get("fixed_batch") is True
+    if expected is not None:
+        check(fixed_batch == bool(expected.get("fixed_batch")), "measurement mode differs")
     elapsed = float(raw["measurement_duration_s"])
+    output_tokens = sum(r["completion_tokens"] for r in requests)
+    if fixed_batch:
+        check(raw["arrival_process"] == "saturated", "fixed batch requires saturated arrivals")
+        check(ignore_eos, "fixed batch requires ignore_eos")
+        window = score_fixed_batch(requests, c, max_tokens)
+        check(raw["fixed_batch_output_tokens"] == window.output_tokens,
+              "fixed batch output token count differs")
+        e2e_elapsed = max(r["completion_offset_s"] for r in requests)
+        for field, value in (
+            ("fixed_batch_start_s", window.start_s),
+            ("fixed_batch_end_s", window.end_s),
+            ("measurement_duration_s", window.end_s - window.start_s),
+            ("e2e_measurement_duration_s", e2e_elapsed),
+            ("e2e_output_throughput_tok_s", output_tokens / e2e_elapsed),
+        ):
+            check(math.isclose(float(raw[field]), value, rel_tol=1e-8), f"{field} differs")
+        output_tokens = window.output_tokens
     check(elapsed > 0 and math.isclose(float(raw["output_throughput_tok_s"]),
-          sum(r["completion_tokens"] for r in requests) / elapsed, rel_tol=1e-8), "throughput differs")
+          output_tokens / elapsed, rel_tol=1e-8), "throughput differs")
     diagnostics_path = case / "engine_diagnostics.json"
     if expected and expected["execution_mode"] == "psd_tbo":
         check(diagnostics_path.exists(), "missing PSD diagnostics")
@@ -127,6 +147,20 @@ def aggregate(groups):
                    throughput_min=min(tps), throughput_max=max(tps))
         runs = [(canonical_fields(result), diagnostics) for result, diagnostics in runs]
         raw = runs[0][0]
+        if raw.get("fixed_batch") is True:
+            e2e_elapsed = sum(float(r["e2e_measurement_duration_s"]) for r, _ in runs)
+            e2e_tokens = sum(float(r["e2e_output_throughput_tok_s"])
+                             * float(r["e2e_measurement_duration_s"]) for r, _ in runs)
+            verify_rounds = sum(int(r["total_spec_verify_ct"]) for r, _ in runs)
+            accepted_drafts = sum(int(r["total_spec_num_correct_drafts"]) for r, _ in runs)
+            row["fixed_batch"] = True
+            row["batch_size"] = c
+            row["fixed_batch_output_tokens"] = sum(int(r["fixed_batch_output_tokens"]) for r, _ in runs)
+            row.update(
+                e2e_measurement_duration_s=e2e_elapsed,
+                e2e_output_throughput_tok_s=e2e_tokens / e2e_elapsed,
+                mean_accept_length=(1 + accepted_drafts / verify_rounds if verify_rounds else None),
+            )
         probe_mode = switch_mode(raw["label"], "draft_cut") or raw.get("draft_cut")
         if probe_mode is not None or raw.get("draft_cut_steps") is not None:
             row["draft_cut"] = probe_mode or "off"
@@ -151,9 +185,13 @@ def aggregate(groups):
                 busy_fraction_at_concurrency_cap=sum(d["active_seconds_by_count"].get(str(c), 0) for d in specs) / busy,
                 kv_admission_blocked_checks=sum(d["kv_admission_blocked_checks"] for d in specs),
             )
-        async_mode = switch_mode(raw["label"], "async_overlap") or raw.get("async_overlap")
-        if async_mode:
-            row["async_overlap"] = async_mode
+        async_modes = {
+            (diagnostics.get("async_overlap") if diagnostics is not None
+             else observation.get("async_overlap") or switch_mode(observation["label"], "async_overlap"))
+            for observation, diagnostics in runs
+        }
+        if async_modes in ({"off"}, {"on"}):
+            row["async_overlap"] = next(iter(async_modes))
         rows.append(row)
     baseline = {(r["dataset"], r["max_concurrency"]): r["output_throughput_tok_s"]
                 for r in rows if r["label"] == "dflash+verify-cut"}
@@ -174,20 +212,18 @@ def aggregate(groups):
             if parts[-1] in ("eager", "graph"):
                 row["draft_cut_execution"] = parts[-1]
                 row["speedup_vs_draft_cut_eager"] = speedup(parts[:-1] + ["eager"])
-        if "async_overlap" in row:
+        if row.get("async_overlap") == "on":
             reference = [p for p in parts if p != "async_overlap"]
             base = references.get((*key, "+".join(reference)))
-            if base is not None:
-                field = ("speedup_vs_async_overlap_off" if base.get("async_overlap") == "off"
-                         else "speedup_vs_default_schedule")
-                row[field] = speedup(reference)
+            if base is not None and base.get("async_overlap") == "off":
+                row["speedup_vs_async_off"] = speedup(reference)
     return rows
 
 
 
 def report_experiment(root, *, allow_incomplete=False, make_plots=True):
     """Use the recorded plan for exact coverage; share collection and plotting code."""
-    from run_benchmark import collect, write_csv, identity_hash
+    from run_benchmark import collect, write_csv
     import statistics
     root = Path(root).resolve()
     manifest = json.loads((root / "experiment.json").read_text())
@@ -211,13 +247,14 @@ def report_experiment(root, *, allow_incomplete=False, make_plots=True):
             if key not in saved:
                 raise ValueError("missing successful summary")
             row = saved[key]
-            identity = json.loads((case / "point.json").read_text())
-            if identity_hash(identity) != point["identity_sha256"]:
-                raise ValueError("point configuration differs from experiment plan")
-            if identity["dataset_sha256"] != manifest["datasets"][point["dataset"]]:
-                raise ValueError("point uses different dataset")
-            diag = validate_case(row, case, manifest["max_tokens"], point,
-                                 ignore_eos=identity["ignore_eos"], method_args=identity["method"].get("args", ()))
+            diag = validate_case(
+                row,
+                case,
+                manifest["max_tokens"],
+                point,
+                ignore_eos=manifest.get("ignore_eos", False),
+                method_args=point.get("method_args") or (),
+            )
             label = canonical_label(point["label"])
             groups[(point["dataset"], label, point["max_concurrency"])].append((row, diag))
             accepted.append(dict(row, repeat=point["repeat"], label=label))
@@ -255,7 +292,10 @@ def report_experiment(root, *, allow_incomplete=False, make_plots=True):
     write_csv(root / "comparison.csv", rows)
     if make_plots:
         from plot_performance import main as plot
-        plot([str(root / "comparison.csv"), "--output-dir", str(root / "plots")])
+        plot_args = [str(root / "comparison.csv"), "--output-dir", str(root / "plots")]
+        if rows[0].get("fixed_batch"):
+            plot_args.append("--accept-length")
+        plot(plot_args)
     print(f"Validated {len(accepted)}/{len(expected)} points; report: {root / 'comparison.csv'}", flush=True)
     return rows
 

@@ -65,6 +65,7 @@ def canonical_fields(row):
         "cut_policy": "verify_cut_policy",
         "dcut": "verify_cut",
         "speedup_vs_cut": "speedup_vs_verify_cut",
+        "speedup_vs_async_overlap_off": "speedup_vs_async_off",
         "speedup_vs_draft_probe_off": "speedup_vs_draft_cut_off",
         "speedup_vs_draft_probe_eager": "speedup_vs_draft_cut_eager",
         "dcut_keep_ratio": "verify_cut_keep_ratio",

@@ -2,8 +2,8 @@
 [benchmark]
 methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
 draft-cut = ["off", "on"]
-# TP2 default is the measured original schedule; explicit off gates graph replays.
-async_overlap = ["default", "on"]
+# Compare both auxiliary schedules for the TP2 target.
+async_overlap = ["off", "on"]
 # Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
 dataset-dir = "dataset/dcut_sharegpt_288"
 datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]

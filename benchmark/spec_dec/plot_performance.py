@@ -9,7 +9,8 @@ Colors and markers identify methods; all batch sizes use the same method marker.
 Cut variants share their drafter color and use dashed/dotted lines with hollow markers.
 --include draws only the listed methods, --exclude drops the listed ones; both accept
 repeats and comma-separated lists, and both filter throughput_points.csv.
-For this online benchmark, B is max_concurrency, not a measured fixed batch size.
+In fixed-batch results, B is the total decode cohort across both TBO lanes.
+Otherwise, B is max_concurrency.
 --goodput also draws SLO-compliant output token/s from goodput_tok_s.
 --x-axis auto uses request rate for trace workloads or a rate sweep at fixed
 concurrency; ordinary throughput sweeps retain their concurrency axis.
@@ -250,6 +251,7 @@ def load_groups(args):
                     continue
                 parsed = dict(row)
                 parsed["label"] = label
+                parsed["fixed_batch"] = str(row.get("fixed_batch", "")).lower() in ("true", "1")
                 parsed["max_concurrency"] = positive_int(row["max_concurrency"])
                 parsed["batch_size"] = positive_int(
                     row.get("batch_size") or row["max_concurrency"]
@@ -257,8 +259,13 @@ def load_groups(args):
                 parsed["batch_size_source"] = (
                     "batch_size" if row.get("batch_size") else "max_concurrency"
                 )
-                parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
-                parsed["tps_tok_s_per_request"] = 1 / parsed["mean_tpot_s"]
+                if parsed["fixed_batch"] and not row.get("mean_tpot_s"):
+                    parsed["mean_tpot_s"] = None
+                else:
+                    parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
+                parsed["tps_tok_s_per_request"] = (
+                    None if parsed["fixed_batch"] else 1 / parsed["mean_tpot_s"]
+                )
                 parsed["num_gpus"] = gpu_count(args, dataset, row["label"], parsed)
                 parsed["throughput_tok_s"] = positive_number(
                     row["output_throughput_tok_s"]
@@ -322,12 +329,12 @@ def save_figure(fig, output_dir, name):
     plt.close(fig)
 
 
-def style_concurrency_axis(ax, groups):
+def style_concurrency_axis(ax, groups, *, fixed_batch=False):
     """One tick per measured load point, shared by the concurrency plots."""
     ticks = sorted({r["max_concurrency"] for rows in groups.values() for r in rows})
     ax.set_xticks(ticks, [str(x) for x in ticks])
     ax.minorticks_off()
-    ax.set_xlabel("Concurrency")
+    ax.set_xlabel("Batch size" if fixed_batch else "Concurrency")
 
 
 def load_axis(args, groups):
@@ -378,7 +385,7 @@ def load_curves(args, groups, label):
 def style_load_axis(ax, args, groups):
     column = load_axis(args, groups)
     if column == "max_concurrency":
-        style_concurrency_axis(ax, groups)
+        style_concurrency_axis(ax, groups, fixed_batch=args.fixed_batch)
     else:
         ticks = sorted({row[column] for rows in groups.values() for row in rows})
         ax.set_xticks(ticks, [f"{value:g}" for value in ticks])
@@ -424,12 +431,12 @@ def plot_throughput_per_gpu(args, datasets, labels):
                 continue
             style = curve_style(label)
             ax.plot(
-                [r["tps_tok_s_per_request"] for r in rows],
+                [r["batch_size" if args.fixed_batch else "tps_tok_s_per_request"] for r in rows],
                 [r["throughput_tok_s_per_gpu"] for r in rows],
                 label=display_name(label),
                 **style,
             )
-            if args.annotate_batches:
+            if args.annotate_batches and not args.fixed_batch:
                 for row in rows:
                     x, y = row["tps_tok_s_per_request"], row["throughput_tok_s_per_gpu"]
                     ax.annotate(
@@ -441,9 +448,12 @@ def plot_throughput_per_gpu(args, datasets, labels):
                         color=style["color"],
                     )
         ax.set_title(dataset_title(dataset, args.csv_path))
-        ax.set_xlabel("TPS (token/s/request)")
-        ax.set_ylabel("Throughput (token/s/GPU)")
-        ax.set_xlim(left=0)
+        if args.fixed_batch:
+            style_concurrency_axis(ax, groups, fixed_batch=True)
+        else:
+            ax.set_xlabel("TPS (token/s/request)")
+            ax.set_xlim(left=0)
+        ax.set_ylabel(f"{args.throughput_name} (token/s/GPU)")
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.2)
         ax.spines[["top", "right"]].set_visible(False)
@@ -461,13 +471,16 @@ def plot_throughput_per_gpu(args, datasets, labels):
         if sources == {"max_concurrency"}
         else f"B = {batch_values} (batch_size when supplied, otherwise request concurrency cap)"
     )
+    if args.fixed_batch:
+        batch_note = f"B = {batch_values} (total requests per batch)"
     if any("tbo" in label.split("+") for label in labels):
         batch_note += "; TBO: two microbatches, each up to B/2"
     fig.text(0.5, 0.04, batch_note, ha="center", fontsize=8)
     fig.text(
         0.5,
         0.012,
-        "TPS = 1 / mean TPOT; throughput normalized by all target + draft GPUs",
+        ("Throughput normalized by all target + draft GPUs" if args.fixed_batch else
+         "TPS = 1 / mean TPOT; throughput normalized by all target + draft GPUs"),
         ha="center",
         fontsize=8,
     )
@@ -526,7 +539,7 @@ def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
 def plot_throughput(args, datasets, labels):
     """Total output throughput per load point, without GPU normalization."""
     plot_load_metric(args, datasets, labels, "throughput_tok_s",
-                     "Throughput (token/s)", "throughput")
+                     f"{args.throughput_name} (token/s)", "throughput")
 
 
 def plot_goodput(args, datasets, labels):
@@ -543,12 +556,13 @@ def plot_goodput(args, datasets, labels):
 
 
 def plot_latency(args, datasets, labels):
+    scope = "Whole-run " if args.fixed_batch else ""
     for column, ylabel, name in (
         ("tpot_p99_s", "TPOT p99 (ms)", "tpot"),
         ("tpot_p90_s", "TPOT p90 (ms)", "tpot_p90"),
         ("ttft_p50_s", "TTFT p50 (ms)", "ttft"),
     ):
-        plot_load_metric(args, datasets, labels, column, ylabel, name,
+        plot_load_metric(args, datasets, labels, column, scope + ylabel, name,
                          scale=1000, zero_origin=False)
     for column, ylabel, name in (
         ("tbt_p90_s", "Pooled token TBT p90 (ms)", "tbt_p90"),
@@ -556,7 +570,7 @@ def plot_latency(args, datasets, labels):
     ):
         if any(row.get(column) is not None for groups in datasets.values()
                for rows in groups.values() for row in rows):
-            plot_load_metric(args, datasets, labels, column, ylabel, name,
+            plot_load_metric(args, datasets, labels, column, scope + ylabel, name,
                              scale=1000, zero_origin=False)
 
 
@@ -674,6 +688,12 @@ def main(argv=None):
                 f"invalid --gpu-count {override!r}; expected LABEL=positive_integer"
             )
     datasets = load_groups(args)
+    fixed_batch_modes = {row["fixed_batch"] for groups in datasets.values()
+                         for rows in groups.values() for row in rows}
+    if len(fixed_batch_modes) != 1:
+        parser.error("Plot fixed-batch and ordinary serving results separately")
+    args.fixed_batch = fixed_batch_modes.pop()
+    args.throughput_name = "Decode throughput" if args.fixed_batch else "Throughput"
     for groups in datasets.values():
         load_axis(args, groups)
     if args.goodput and not any(

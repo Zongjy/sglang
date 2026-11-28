@@ -101,6 +101,7 @@ class Method(msgspec.Struct, frozen=True, kw_only=True):
     draft_algorithm: str = "dflash"
     draft_model: str | None = None
     draft_tokens: int | None = None
+    psd_draft_head: str | None = None
     args: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
 
@@ -116,10 +117,12 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     dflash_draft_tokens: int = 8
     dflash_model: str = "deepseek-ai/dflash_qwen3_8b_block7"
     psd_dflash_backend: str | None = None
+    psd_draft_head_overrides: dict[str, str] | None = None
     dflash_sps_table: Path | None = None
     dflash_online_calibration: bool = False
     draft_cut: tuple[str, ...] | None = None
     async_overlap: tuple[str, ...] | None = None
+    supports_async_overlap: bool = True
     tbo_verify_cut_objective: str | None = None
     target_kv_offload_fraction: float = 0.
     slo_max_tokens: int = 0
@@ -550,17 +553,20 @@ def select_verify_cut_policy(names, policy):
     return tuple(selected)
 
 
-def methods(names, options):
-    """Build one Method per family, rejecting obsolete names and duplicate labels."""
+def methods(names, options, *, selected_labels=None):
+    """Expand method families and optionally select specific labels in run order."""
     base_names = {cut_family(name)[0].removesuffix("-online") for name in names}
     if options.dflash_online_calibration and not base_names.intersection(
         {"dflash-verify-cut", "dflash-tbo-verify-cut"}
     ):
         raise ValueError("--dflash-online-calibration requires a DFlash chain verify cut method")
-    if options.async_overlap and (
-        "dflash-tbo-verify-cut" not in base_names or options.psd_dflash_backend != "dflash"
-    ):
-        raise ValueError("--async_overlap requires dflash-tbo-verify-cut with --psd-dflash-backend dflash")
+    if options.async_overlap:
+        if not set(options.async_overlap) <= {"off", "on"}:
+            raise ValueError("--async_overlap accepts off and on")
+        if "dflash-tbo-verify-cut" not in base_names or options.psd_dflash_backend != "dflash":
+            raise ValueError("--async_overlap requires dflash-tbo-verify-cut with --psd-dflash-backend dflash")
+        if not options.supports_async_overlap:
+            raise ValueError("--async_overlap requires optimized TP1/TP2, both CUDA graphs and resident target KV")
     if options.tbo_verify_cut_objective not in (None, "period"):
         raise ValueError("TBO verify cut now uses the period objective; overlap is retired")
     if options.tbo_verify_cut_objective == "period" and not base_names.intersection(
@@ -591,16 +597,33 @@ def methods(names, options):
             variants = [msgspec.structs.replace(
                 method, name=f"{method.name}+draft-cut-{mode}", args=method.args + (flag, mode),
             ) for mode in options.draft_cut]
-        if options.async_overlap and cut_family(family)[0].removesuffix("-online") == "dflash-tbo-verify-cut":
-            variants = [item if mode == "default" else msgspec.structs.replace(
-                            item, name=f"{item.name}+async_overlap-{mode}",
-                            args=item.args + ("--async_overlap", mode))
-                        for item in variants for mode in options.async_overlap]
+        if (method.draft_algorithm == "dflash"
+                and cut_family(family)[0].removesuffix("-online") == "dflash-tbo-verify-cut"):
+            # Explicit off gives implicit runs the same identity as the ablation.
+            modes = options.async_overlap or (("off",) if options.supports_async_overlap else ())
+            if modes:
+                variants = [msgspec.structs.replace(
+                                item, name=f"{item.name}+async_overlap-{mode}",
+                                args=item.args + ("--async_overlap", mode))
+                            for item in variants for mode in modes]
         table.extend(msgspec.structs.replace(item, name=canonical_label(item.name)) for item in variants)
-    labels = [method.name for method in table]
-    if len(set(labels)) != len(labels):
-        raise ValueError(f"duplicate method labels: {sorted(labels)}")
-    return table
+    by_name = {method.name: method for method in table}
+    if len(by_name) != len(table):
+        raise ValueError(f"duplicate method labels: {sorted(method.name for method in table)}")
+    for label, head in (options.psd_draft_head_overrides or {}).items():
+        method = by_name.get(label)
+        if method is None:
+            raise ValueError(f"--psd-draft-head-overrides label not available from --methods: {label}")
+        if (method.execution_mode != "psd_tbo" or method.draft_algorithm != "dflash"
+                or "--tree-budget" in method.args):
+            raise ValueError(f"--psd-draft-head-overrides requires chain DFlash TBO: {label}")
+        by_name[label] = msgspec.structs.replace(method, psd_draft_head=head)
+    if selected_labels:
+        unknown_labels = set(selected_labels) - by_name.keys()
+        if unknown_labels:
+            raise ValueError(f"--method-labels not available from --methods: {', '.join(sorted(unknown_labels))}")
+        return [by_name[label] for label in selected_labels]
+    return list(by_name.values())
 
 
 def points(methods, datasets, concurrencies):

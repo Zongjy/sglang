@@ -66,6 +66,8 @@ def chunked_greedy(hidden, weight, chunk=128, *, fused=False):
             probability = (maximum - torch.logsumexp(logits, -1)).exp()
         proposed.append(token)
         confidence.append(probability)
+    if len(proposed) == 1:
+        return proposed[0], confidence[0]
     return torch.cat(proposed), torch.cat(confidence)
 
 
@@ -122,6 +124,7 @@ def execution_config(args):
                 )
             )
         ),
+        draft_head=getattr(args, "draft_head", None),
         prefill="eager",
         tree_budget=getattr(args, "tree_budget", 0),
         tree_policy=getattr(args, "tree_policy", None),
@@ -199,6 +202,8 @@ class DraftHead:
 
     def __init__(self, weight, window, max_batch, *, fused=False):
         self.fused = fused
+        # Wider chunks amortize vocabulary reduction and GEMM launches.
+        self.chunk = 256 if fused else 128
         self.weight, self.window = weight, window
         self.proposed = torch.empty(
             (max_batch, window - 1), device=weight.device, dtype=torch.int64
@@ -210,7 +215,9 @@ class DraftHead:
         hidden = hidden.view(batch, self.window, -1)[:, 1:].reshape(
             -1, self.weight.shape[1]
         )
-        proposed, confidence = chunked_greedy(hidden, self.weight, fused=self.fused)
+        proposed, confidence = chunked_greedy(
+            hidden, self.weight, chunk=self.chunk, fused=self.fused
+        )
         return proposed.view(batch, -1), confidence.view(batch, -1)
 
     def capture_hook(self, runner, out, forward_batch, num_tokens):

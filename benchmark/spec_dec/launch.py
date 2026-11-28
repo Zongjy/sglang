@@ -52,6 +52,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     gpus: str
     draft_gpus: str | None = None
     ignore_eos: bool = False
+    fixed_batch: bool | None = None
     prompt_capacity: int = 0
     python_bin: str = sys.executable
     sglang_bin: str = str(REPO / ".venv/bin/sglang")
@@ -149,6 +150,17 @@ def gpu_count(method, settings):
     return total if method.engine == "sglang" else total + len(draft_devices(settings))
 
 
+def uses_chain_dflash(method):
+    return (method.engine == "psd" and method.execution_mode == "psd_tbo"
+            and method.draft_algorithm == "dflash" and "--tree-budget" not in method.args)
+
+
+def psd_draft_head(method, settings):
+    return method.psd_draft_head or settings.psd_draft_head or (
+        "fused" if uses_chain_dflash(method) else None
+    )
+
+
 def uses_psd_cost_profile(method, pre_draft_branches="auto"):
     if method.execution_mode == "pre_draft" and pre_draft_branches == "auto":
         return True
@@ -160,7 +172,7 @@ def uses_psd_cost_profile(method, pre_draft_branches="auto"):
 
 
 def cost_profile_method(method):
-    """Bind the VC profile independently of auxiliary scheduling and online draft cutting."""
+    """Bind the VC profile independently of auxiliary scheduling and draft cutting."""
     args = list(method.args)
     parts = canonical_label(method.name).split("+")
     parts = [part for part in parts if part not in ("async_overlap", "draft-cut")]
@@ -168,7 +180,7 @@ def cost_profile_method(method):
         if flag in args:
             index = args.index(flag)
             del args[index:index+2]
-    return msgspec.structs.replace(method, name="+".join(parts), args=tuple(args))
+    return msgspec.structs.replace(method, name="+".join(parts), args=tuple(args), psd_draft_head=None)
 
 
 def cost_profile_path(method, settings, concurrency):
@@ -177,13 +189,20 @@ def cost_profile_path(method, settings, concurrency):
     try:
         template = str(settings.psd_cost_profile)
         label = cost_profile_method(method).name
-        path = Path(template.format(concurrency=concurrency, method=label)).expanduser().resolve()
+        head_suffix = "_fused256" if psd_draft_head(method, settings) == "fused" else ""
+        sampling_suffix = ""
+        if uses_chain_dflash(method) and settings.temperature >= 1e-6:
+            sampling_suffix = f"_target_t{settings.temperature}_p{settings.top_p}"
+        fields = dict(concurrency=concurrency, draft_head_suffix=head_suffix, sampling_suffix=sampling_suffix)
+        path = Path(template.format(method=label, **fields)).expanduser().resolve()
         if path.exists():
             return path
-        old_path = Path(template.format(concurrency=concurrency, method=legacy_label(label))).expanduser().resolve()
+        old_path = Path(template.format(method=legacy_label(label), **fields)).expanduser().resolve()
         return old_path if old_path.is_file() else path
     except (KeyError, ValueError) as error:
-        raise ValueError("--psd-cost-profile supports only {concurrency} and {method}") from error
+        raise ValueError(
+            "--psd-cost-profile supports {concurrency}, {method}, {draft_head_suffix}, and {sampling_suffix}"
+        ) from error
 
 
 def _endpoint(role, settings):
@@ -242,6 +261,11 @@ def _context_capacity(settings, method=None):
     return prompt_capacity + max(settings.warmup_max_tokens, settings.max_tokens, probe) + reserve
 
 
+def _native_admission_limit(settings, concurrency):
+    # Keep a slot for in-flight chunked prefill while capturing decode for C.
+    return concurrency + 1 if settings.fixed_batch else concurrency
+
+
 def _server_command(method, settings, concurrency):
     inherited = os.environ.get("PYTHONPATH")
     argv = [
@@ -254,7 +278,7 @@ def _server_command(method, settings, concurrency):
         "--mem-fraction-static",
         str(_mem_fraction("sglang", settings)),
         "--max-running-requests",
-        str(concurrency),
+        str(_native_admission_limit(settings, concurrency)),
         "--disable-prefill-cuda-graph",
         "--cuda-graph-max-bs-decode",
         str(concurrency),
@@ -269,6 +293,8 @@ def _server_command(method, settings, concurrency):
         str(settings.http_port),
         *method.args,
     ]
+    if settings.fixed_batch:
+        argv += ["--min-free-slots-delay", "1"]
     if settings.chunked_prefill_size is not None:
         argv += ["--chunked-prefill-size", str(settings.chunked_prefill_size)]
     env = (
@@ -333,6 +359,7 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
             next(args)
         elif role != "draft" or arg != "--online-calibration":
             worker_args.append(arg)
+    head = psd_draft_head(method, settings)
     argv = [
         endpoint["python"],
         "-m",
@@ -370,7 +397,7 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--timeout",
         str(settings.startup_timeout),
         *worker_args,
-        *((("--draft-head", settings.psd_draft_head) if settings.psd_draft_head else ())),
+        *(("--draft-head", head) if head is not None else ()),
         "--auto-profile-contexts",
         ",".join(map(str, settings.auto_profile_contexts)),
         "--auto-profile-samples",
@@ -378,6 +405,8 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--auto-overlap-margin",
         str(settings.auto_overlap_margin),
     ]
+    if role == "target" and uses_chain_dflash(method) and settings.temperature >= 1e-6:
+        argv += ["--profile-temperature", str(settings.temperature), "--profile-top-p", str(settings.top_p)]
     if settings.psd_prefill_token_budget is not None:
         argv += ["--prefill-token-budget", str(settings.psd_prefill_token_budget)]
     if settings.psd_pending_packet_mib is not None:
@@ -397,12 +426,11 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
             "--sbo-spectre-retry-min-count", str(settings.sbo_spectre_retry_min_count),
             "--sbo-spectre-eagle-feature-policy", settings.sbo_spectre_eagle_feature_policy,
         ]
-    disabled = {
-        "target": settings.disable_target_cuda_graph,
-        "draft": settings.disable_draft_cuda_graph,
-    }[role]
-    if disabled:
-        argv.append(f"--disable-{role}-cuda-graph")
+    # Both workers use these flags to resolve auxiliary scheduling eligibility.
+    if settings.disable_target_cuda_graph:
+        argv.append("--disable-target-cuda-graph")
+    if settings.disable_draft_cuda_graph:
+        argv.append("--disable-draft-cuda-graph")
     return argv
 
 
@@ -516,6 +544,7 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         "--dataset",
         str(dataset),
         "--ignore-eos" if ignore_eos else "--no-ignore-eos",
+        *(("--fixed-batch",) if settings.fixed_batch else ()),
         "--tokenizer",
         settings.target_model,
         "--load-points",
@@ -624,9 +653,10 @@ def _identify(method, settings, concurrency, info):
             raise RuntimeError("another server is answering on the benchmark port")
         return
     detailed = _answers(f"{base_url(settings)}/get_server_info") or {}
-    if detailed.get("max_running_requests") != concurrency:
+    expected = _native_admission_limit(settings, concurrency)
+    if detailed.get("max_running_requests") != expected:
         raise RuntimeError(
-            f"server identity mismatch: expected max_running_requests={concurrency}, "
+            f"server identity mismatch: expected max_running_requests={expected}, "
             f"got {detailed.get('max_running_requests')}"
         )
 
