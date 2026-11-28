@@ -94,10 +94,6 @@ class Spec(msgspec.Struct):
         str,
         Arg(help="Training-free post-backbone DFlash draft cut.", choices=["off", "on"]),
     ] = "off"
-    speculative_dflash_draft_cut_plan: A[
-        Optional[str],
-        "K:P in candidate rows per request. Pins verify K for matched on/off experiments.",
-    ] = None
     speculative_dflash_verify_cut_sps_table_path: A[
         Optional[str],
         "Verify cut cost table (SPS or additive JSON); profile for this target/drafter/window/TP/context.",

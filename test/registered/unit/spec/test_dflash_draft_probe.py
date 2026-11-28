@@ -2,50 +2,6 @@ import unittest
 
 import torch
 
-from sglang.srt.speculative.dflash_draft_probe import (
-    probe_plan, project_prefixes,
-)
-
-
-def selected(q, limits, k, precision):
-    scores = q.to(precision).cumprod(1)
-    legal = torch.arange(q.shape[1])[None, :] < torch.tensor(limits)[:, None]
-    return scores.masked_fill(~legal, -1).T.flatten().argsort(descending=True, stable=True)[:k]
-
-
-class DraftProbeTest(unittest.TestCase):
-    def test_certification_and_accounting(self):
-        batch, depth = 43, 15
-        n = batch * depth
-        ix = torch.arange(n).reshape(batch, depth, 1)
-        gen = torch.Generator().manual_seed(13)
-        history = torch.randint(0, depth + 1, (batch,), generator=gen)
-        for tp in (torch.float32, torch.float64):
-            for prob in (torch.rand(n, generator=gen), torch.ones(n), torch.zeros(n)):
-                for limits in ([15] * batch, [i % 16 for i in range(batch)], [0] * batch):
-                    k = min(4 * batch, sum(limits))
-                    projected = []
-                    def head(rows):
-                        projected.append(len(rows))
-                        return rows[:, 0] + 7, prob[rows[:, 0]]
-                    ids, q, counts = project_prefixes(
-                        ix, head, k, 6, history, limits=limits,
-                        native_fp32=tp == torch.float32)
-                    expected = selected(prob.view(batch, depth), limits, k, tp)
-                    actual = selected(q, limits, k, tp)
-                    self.assertTrue(torch.equal(expected, actual))
-                    self.assertTrue(torch.equal(ids.T.flatten()[actual], (ix[:, :, 0]+7).T.flatten()[actual]))
-                    self.assertTrue(torch.equal(prob.view(batch, depth).T.flatten()[actual], q.T.flatten()[actual]))
-                    self.assertEqual(counts["projected_rows"], sum(projected))
-                    self.assertLessEqual(counts["evaluated_rows"], n)
-
-    def test_plans(self):
-        self.assertEqual(probe_plan("4:6", 15), (4, 6))
-        for spec in ("0:1", "8:4", "16:16", "-1:0", "auto"):
-            with self.assertRaises(ValueError):
-                probe_plan(spec, 15)
-
-
 class NativeBoundaryProbeTest(unittest.TestCase):
     def test_boundary_rows_follow_current_k_and_membership(self):
         from sglang.srt.speculative.dflash_draft_probe import boundary_probe_rows
@@ -60,38 +16,72 @@ class NativeBoundaryProbeTest(unittest.TestCase):
         self.assertEqual(counts([0, 1, 5], 6), [1, 2, 5])
         self.assertEqual(counts([5, 1, 0], 0), [1, 1, 1])
 
-    def test_current_allocation_and_next_native_budget(self):
-        from sglang.srt.speculative.dflash_draft_probe import project_dcut_boundaries
 
-        gen = torch.Generator().manual_seed(933)
-        for b,d in [(1, 5), (7, 8), (19, 15), (64, 15)]:
-            n = b*d
-            hidden = torch.arange(n).reshape(b,d,1)
-            history = torch.randint(-1, d+1, (b,), generator=gen)
-            qvals = [torch.rand(n, generator=gen), torch.rand(n, generator=gen).round(),
-                     torch.rand(n, generator=gen)*.1+.899, torch.zeros(n), torch.ones(n)]
-            rates = [torch.ones(n+1, dtype=torch.float64),
-                     1/(1+torch.arange(n+1, dtype=torch.float64).div(b,rounding_mode="floor")*.4),
-                     1/(1+torch.rand(n+1, generator=gen, dtype=torch.float64))]
-            def next_budget(q, rate):
-                scores = q.float().cumprod(1).flatten().double().sort(descending=True).values
-                return int(((b+torch.nn.functional.pad(scores.cumsum(0), (1,0))) * rate).argmax())
-            for q in qvals:
-                gold = q.reshape(b,d)
-                for rate in rates:
-                    for k in {0, 1, b, n//2, n-1, n}:
-                        calls = []
-                        def project(rows):
-                            calls.append(len(rows))
-                            return rows[:,0]+9, q[rows[:,0]]
-                        ids, measured, st = project_dcut_boundaries(hidden,project,k,history,rate)
-                        ix = selected(gold, [d]*b, k, torch.float32)
-                        self.assertTrue(torch.equal(ix, selected(measured, [d]*b, k, torch.float32)))
-                        self.assertTrue(torch.equal((hidden[:,:,0]+9).T.flatten()[ix], ids.T.flatten()[ix]))
-                        self.assertTrue(torch.equal(gold.T.flatten()[ix], measured.T.flatten()[ix]))
-                        self.assertEqual(next_budget(gold,rate),next_budget(measured,rate))
-                        self.assertEqual(sum(calls),st["projected_rows"])
-                        self.assertLessEqual(sum(calls),n)
+class BoundedBoundaryProbeTest(unittest.TestCase):
+    def test_repair_caps_and_stays_prefix_closed(self):
+        from sglang.srt.speculative.dflash_draft_probe import (
+            boundary_probe_rows,
+            impute_tail_confidence,
+            project_bounded_boundaries,
+        )
+
+        batch, depth = 9, 15
+        hidden = torch.arange(batch * depth).reshape(batch, depth, 1)
+        generator = torch.Generator().manual_seed(78)
+        history = torch.randint(-1, depth + 1, (batch,), generator=generator)
+        for confidence in (
+            torch.zeros(batch * depth),
+            torch.ones(batch * depth),
+            torch.rand(batch * depth, generator=generator),
+        ):
+            for budget in (None, 0, 1, batch, 5 * batch, batch * depth - 1, batch * depth):
+                calls = []
+
+                def project(rows):
+                    calls.append(rows.shape[0])
+                    row_ids = rows[:, 0]
+                    return row_ids + 1, confidence[row_ids]
+
+                ids, measured, counts = project_bounded_boundaries(
+                    hidden, project, budget, history,
+                )
+                known = measured >= 0
+                minimum = batch * depth if budget is None else budget
+                self.assertGreaterEqual(known.sum().item(), minimum)
+                self.assertFalse((known[:, 1:] & ~known[:, :-1]).any())
+                self.assertTrue(torch.equal(ids[known], (hidden[:, :, 0] + 1)[known]))
+                self.assertLessEqual(counts["repair_rows"], 2 * batch)
+                self.assertLessEqual(len(calls), 2)
+                self.assertEqual(sum(calls), counts["evaluated_rows"])
+                forecast = impute_tail_confidence(measured, known)
+                self.assertTrue(torch.equal(forecast[known], measured[known]))
+                if counts["active_steps"]:
+                    seed = boundary_probe_rows(history, budget, depth).numel()
+                    self.assertEqual(counts["evaluated_rows"], seed + counts["repair_rows"])
+
+    def test_unprojected_zero_confidence_cannot_win_ties(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sglang.srt.speculative.dflash_dcut import DFlashDcutPlanner
+
+        with patch(
+            "sglang.srt.speculative.dflash_dcut.load_sps_table_from_path",
+            return_value=object(),
+        ):
+            planner = DFlashDcutPlanner(mode="auto", window=5, table_path="test")
+        confidence = torch.zeros(2, 4)
+        forecast = torch.tensor([[0.0] * 4, [0.0, 0.2, 0.2, 0.2]])
+        layout = planner.plan(
+            confidence=confidence,
+            model_runner=SimpleNamespace(decode_cuda_graph_runner=None),
+            staged_budget=4,
+            projected_lens=torch.tensor([4, 1]),
+            staging_confidence=forecast,
+        )
+        self.assertEqual(layout.verify_lens.tolist(), [4, 2])
+        self.assertEqual(layout.total_verify_tokens, 6)
+        torch.testing.assert_close(planner._staged_confidence, forecast)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA graph replay")
@@ -112,49 +102,37 @@ class NativeBoundaryGraphTest(unittest.TestCase):
             torch.testing.assert_close(q, max_probability(x, gamma=1),
                                        rtol=0, atol=0, equal_nan=True)
 
-    def test_graph_reuse_across_shapes_and_histories(self):
+    def test_bounded_graph_matches_eager(self):
+        from sglang.srt.speculative.dflash_draft_probe import project_bounded_boundaries
         from sglang.srt.speculative.dflash_probe_graph import DFlashProbeGraphs
-        from sglang.srt.speculative.draft_distribution_confidence import max_probability
-        from sglang.srt.speculative.dflash_draft_probe import boundary_probe_rows
-        from sglang.srt.speculative.dflash_dcut import ScheduleVerifyLensTopk
-        from sglang.srt.speculative.dspark_components.dspark_planner import DSparkScheduleConfig
+        from sglang.srt.speculative.draft_distribution_confidence import (
+            greedy_tokens_and_confidence,
+        )
 
         class IdentityHead:
             def compute_base_logits(self, hidden):
                 return hidden, None
 
-        d = 7
-        cfg = DSparkScheduleConfig(gamma=d, survival_eps=0)
-        graphs = DFlashProbeGraphs(IdentityHead(), 17, d, (8, 16, 32, 48, 64, 96, 119),
-                                   33, torch.float32, "cuda")
-        for b in (17, 9, 1, 12, 17):
-            n = b*d
-            hidden = torch.randn(b, d+1, 33, device="cuda")[:, 1:]
+        depth, width = 7, 32
+        graphs = DFlashProbeGraphs(
+            IdentityHead(), 9, depth, (8, 16, 32, 48, 63), width,
+            torch.float32, "cuda",
+        )
+        for batch in (9, 3, 1, 7, 9):
+            hidden = torch.randn(batch, depth + 1, width, device="cuda")[:, 1:]
             hidden[::3].fill_(0)
-            ids = hidden.argmax(-1)
-            gold = max_probability(hidden.reshape(n, 33), gamma=1).view(b, d)
-            rates = (torch.rand(n+1, dtype=torch.float64, device="cuda")+1).reciprocal()
-            hist = torch.randint(-1, d+1, (b,), device="cuda")
-            def price(q):
-                ranked = q.cumprod(1).flatten().sort(descending=True).values
-                return ((torch.nn.functional.pad(ranked.double().cumsum(0), (1,0))+b)*rates).argmax()
-            for k in (None, 0, b, n//2, n-1, n):
-                out, q, st = graphs.project(hidden, k, hist, rates)
-                if k is None or k == n:
-                    self.assertTrue(torch.equal(out, ids))
-                    self.assertTrue(torch.equal(q, gold))
-                else:
-                    lens = ScheduleVerifyLensTopk.torch(confidence=gold, budget=k, cfg=cfg)
-                    mask = torch.arange(1,d+1,device="cuda")[None,:] < lens[:,None]
-                    self.assertTrue(torch.equal(lens, ScheduleVerifyLensTopk.torch(
-                        confidence=q, budget=k, cfg=cfg)))
-                    self.assertTrue(torch.equal(out[mask], ids[mask]))
-                    self.assertTrue(torch.equal(q[mask], gold[mask]))
-                    self.assertEqual(st["evaluated_rows"]-st["repair_rows"],
-                                     boundary_probe_rows(hist,k,d).numel())
-                self.assertEqual(price(q).item(), price(gold).item())
-                self.assertLessEqual(st["evaluated_rows"], n)
-                self.assertGreaterEqual(st["projected_rows"], st["evaluated_rows"])
-                saved = q.clone()
-                graphs.project(hidden, n, hist, rates)
-                self.assertTrue(torch.equal(saved, q))
+            history = torch.randint(-1, depth + 1, (batch,), device="cuda")
+            for budget in (None, 0, 1, 3 * batch, batch * depth - 1, batch * depth):
+                eager_ids, eager_q, _ = project_bounded_boundaries(
+                    hidden, greedy_tokens_and_confidence, budget, history,
+                )
+                graph_ids, graph_q, counts = graphs.project(hidden, budget, history)
+                torch.testing.assert_close(graph_q, eager_q, rtol=0, atol=0)
+                known = eager_q >= 0
+                self.assertTrue(torch.equal(graph_ids[known], eager_ids[known]))
+                self.assertLessEqual(counts["repair_rows"], 2 * batch)
+                self.assertGreaterEqual(counts["projected_rows"], counts["evaluated_rows"])
+                self.assertEqual(counts["evaluated_rows"], known.sum().item())
+                saved = graph_q.clone()
+                graphs.project(hidden, None, history)
+                self.assertTrue(torch.equal(graph_q, saved))

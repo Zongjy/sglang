@@ -5,6 +5,12 @@ import os
 import torch
 import torch.nn.functional as F
 
+from ..dflash_draft_probe import (
+    BOUNDED_REPAIR_BATCH_MULTIPLIER,
+    boundary_probe_mask,
+    bounded_boundary_mask,
+)
+
 
 def batch_buckets(count):
     """Power-of-two batch sizes up to `count`, plus `count` itself."""
@@ -217,52 +223,36 @@ class DraftHead:
 DRAFT_CUT_ROW_QUANTUM = 32
 
 
-def _draft_cut_rows(priority, count):
-    batch = priority.shape[0]
-    # Depth-major ties preserve prefix order, even when a probability is zero.
-    ranked = priority.T.flatten().argsort(descending=True, stable=True)[:count]
-    return (
-        ranked.remainder(batch) * priority.shape[1]
-        + ranked.div(batch, rounding_mode="floor")
-    )
-
-
-def project_draft_cut(hidden, project, limits, history, pilot, repair):
-    """Project two bounded sets of rows with a continuous prefix per request."""
+def project_bounded_draft_cut(hidden, project, limits, history, budget, pilot, repair):
+    """Run both projection graphs with GPU-selected rows and fixed capacities."""
     batch, depth, width = hidden.shape
-    flat = hidden.reshape(batch * depth, width)
-    level = torch.arange(depth, device=hidden.device)[None, :]
-    legal = level < limits[:, None]
-    first = history[:, None] - level
-    first = first.masked_fill(level == 0, 2 * depth).to(torch.float32)
-    first = first.masked_fill(~legal, -torch.inf)
-    ids = torch.zeros(batch * depth, device=hidden.device, dtype=torch.int64)
-    confidence = torch.zeros(batch * depth, device=hidden.device, dtype=torch.float32)
-    known = torch.zeros(batch * depth, device=hidden.device, dtype=torch.bool)
+    count = batch * depth
+    # Pad the captured shapes with a separate row so extra work cannot become
+    # a candidate or overwrite an actual proposal.
+    flat = F.pad(hidden.reshape(count, width), (0, 0, 0, 1))
+    ids = torch.zeros(count + 1, device=hidden.device, dtype=torch.int64)
+    confidence = torch.full(
+        (count + 1,), -1.0, device=hidden.device, dtype=torch.float32
+    )
+    observed = confidence[:count].view(batch, depth)
+    legal = torch.arange(depth, device=hidden.device)[None, :] < limits[:, None]
 
-    def evaluate(rows):
+    def evaluate(mask, capacity):
+        valid, rows = mask.flatten().int().topk(capacity, sorted=False)
+        rows = torch.where(valid.bool(), rows, count)
         tokens, scores = project(flat.index_select(0, rows))
         ids.index_copy_(0, rows, tokens)
         confidence.index_copy_(0, rows, scores)
-        known.index_fill_(0, rows, True)
 
-    evaluate(_draft_cut_rows(first, pilot))
+    seed = boundary_probe_mask(history, budget, legal)
+    evaluate(seed, pilot)
     if repair:
-        observed = confidence.view(batch, depth)
-        have = known.view(batch, depth)
-        # Score unknown successors using the current observed prefix and a
-        # batch-pooled confidence estimate for this request's missing rows.
-        sums = observed.sum(dim=1, keepdim=True)
-        counts = have.sum(dim=1, keepdim=True)
-        pooled = sums.sum() / counts.sum().clamp_min(1)
-        estimated = (sums + pooled) / (counts + 1)
-        prefix = torch.where(have, observed, estimated).cumprod(dim=1)
-        priority = prefix.masked_fill(have | ~legal, -torch.inf)
-        evaluate(_draft_cut_rows(priority, repair))
-    return (
-        ids.view(batch, depth), confidence.view(batch, depth),
-        known.view(batch, depth).sum(dim=1),
-    )
+        extra = bounded_boundary_mask(
+            observed, budget, min(repair, BOUNDED_REPAIR_BATCH_MULTIPLIER * batch), legal
+        )
+        evaluate(extra, repair)
+    lengths = (observed >= 0).sum(dim=1)
+    return ids[:count].view(batch, depth), observed.clamp_min(0), lengths, lengths - seed.sum(dim=1)
 
 
 class BoundedDraftHead:

@@ -151,12 +151,6 @@ def parse_args(argv=None, *, allow_unknown=False):
     )
     what.add_argument("--draft-cut", type=split, nargs="?", const=("on",),
                       help="Post-backbone draft cut for raw DFlash verify cut: off,on for a paired sweep")
-    what.add_argument("--draft-cut-execution", type=split, metavar="eager,graph",
-                      help="Run native adaptive vocabulary pruning eagerly or with segmented CUDA graphs")
-    what.add_argument("--draft-cut-plan",
-                      help="Native DFlash only: adaptive, calibrated (fixed B64), or K:P")
-    what.add_argument("--draft-cut-mat-hint", type=float,
-                      help="Relative MAT drop that triggers a more cautious comparison of TBO draft-cut plans")
     what.add_argument("--async_overlap", "--async-overlap", type=split, nargs="?",
                       const=("on",), metavar="MODE[,MODE]",
                       help="DFlash TBO with verify cut auxiliary scheduling: default (omit worker flag), off or on")
@@ -404,9 +398,7 @@ def method_options(args):
         dflash_online_calibration=args.dflash_online_calibration,
         tbo_verify_cut_objective=args.tbo_verify_cut_objective,
         async_overlap=args.async_overlap,
-        draft_cut=args.draft_cut, draft_cut_plan=args.draft_cut_plan,
-        draft_cut_mat_hint=args.draft_cut_mat_hint,
-        draft_cut_execution=args.draft_cut_execution,
+        draft_cut=args.draft_cut,
         slo_max_tokens=args.slo_max_tokens,
         slo_reserve_ratio=args.slo_reserve_ratio,
         slo_rescue_max=args.slo_rescue_max,
@@ -570,7 +562,8 @@ def run_point(run, dataset, method, concurrency, directory):
         if method.execution_mode in ("psd_tbo", "pre_draft", "sbo_spectre"):
             capture_diagnostics(engines.url, directory)
         if method.engine == "sglang" and method.draft_algorithm in ("dflash", "dspark"):
-            capture_dspark_info(engines.url, directory)
+            capture_dspark_info(engines.url, directory,
+                                capture_probe=launch.native_verify_metrics_enabled(method))
 
 
 def capture_diagnostics(url, directory):
@@ -583,13 +576,15 @@ def capture_diagnostics(url, directory):
     return payload
 
 
-def capture_dspark_info(url, directory):
+def capture_dspark_info(url, directory, *, capture_probe):
     """Preserve runtime counters and optional DSpark core records before shutdown."""
     with urlopen(f"{url}/server_info", timeout=30) as response:
         payload = json.load(response)
     (directory / "dspark_server_info.json").write_text(
         json.dumps(payload, indent=2) + "\n"
     )
+    if not capture_probe:
+        return
     metrics = [
         s.get("verify_cut_metrics", s.get("cut_metrics"))
         for s in payload.get("internal_states", [])
@@ -687,7 +682,7 @@ def tag_gpu_count(directory, method, settings):
     diagnostics = directory / "engine_diagnostics.json"
     runtime = canonical_fields(json.loads(diagnostics.read_text())) if diagnostics.is_file() else {}
     counters = runtime.get("draft_cut_counts")
-    if method.engine == "sglang" and (directory / "verify_cut_metrics.json").exists():
+    if launch.native_verify_metrics_enabled(method) and (directory / "verify_cut_metrics.json").exists():
         native = json.loads((directory / "verify_cut_metrics.json").read_text())["per_dp_rank"][0]
         counters = canonical_fields(native).get("draft_cut_counts")
     for row in rows:
@@ -769,8 +764,7 @@ def json_value(value):
         # Optional placement overrides must not invalidate existing manifests
         # when unused. Explicit overrides remain part of the run identity.
         optional = {"psd_target_mem_fraction_static", "psd_draft_mem_fraction_static",
-                    "async_overlap", "draft_cut", "draft_cut_plan", "draft_cut_mat_hint",
-                    "draft_cut_execution", "psd_dflash_backend", "psd_prefill_token_budget",
+                    "async_overlap", "draft_cut", "psd_dflash_backend", "psd_prefill_token_budget",
                     "psd_pending_packet_mib",
                     "chunked_prefill_size", "psd_draft_head"}
         return {k: json_value(v) for k, v in value.items()
@@ -802,18 +796,13 @@ def point_identity(run, dataset, method, concurrency):
     profiles = {arg: file_hash(arg) for arg in method.args if Path(arg).is_file()}
     if method.engine == "psd" and switch_mode(method.name, "draft_cut") == "on":
         source = launch.REPO / "python/sglang/srt/speculative/psd_tbo"
-        for name in ("online_draft_cut.py", "scheduler.py", "model.py", "cuda_graph.py"):
+        for name in ("draft_cut.py", "scheduler.py", "model.py", "cuda_graph.py"):
             profiles[name] = file_hash(source / name)
     if method.engine == "sglang" and switch_mode(method.name, "draft_cut") == "on":
-        if "--speculative-dflash-draft-cut-plan" in method.args and method.args[
-            method.args.index("--speculative-dflash-draft-cut-plan") + 1
-        ] == "adaptive":
-            source = launch.REPO / "python/sglang/srt/speculative"
-            for name in ("dflash_probe_graph.py", "dflash_draft_probe.py",
-                         "draft_distribution_confidence.py", "dspark_components/dspark_worker_v2.py"):
-                profiles[name] = file_hash(source / name)
-            key = "SGLANG_DFLASH_DRAFT_CUT_GRAPH"
-            profiles[key] = dict(method.env).get(key, os.environ.get(key, "1"))
+        source = launch.REPO / "python/sglang/srt/speculative"
+        for name in ("dflash_probe_graph.py", "dflash_draft_probe.py",
+                     "draft_distribution_confidence.py", "dspark_components/dspark_worker_v2.py"):
+            profiles[name] = file_hash(source / name)
 
     profile = launch.cost_profile_path(method, settings, concurrency)
     if profile is not None:
@@ -948,7 +937,7 @@ def profile_psd(args, *, reuse):
     # Do not construct native verify cut methods here: their table may not exist yet.
     names = [name for name in args.methods
              if name in ("pre_draft", "pre_draft+verify-cut") or ("-tbo" in name and "tree" not in name)]
-    options = msgspec.structs.replace(method_options(args), draft_cut_plan=None, draft_cut_execution=None)
+    options = method_options(args)
     methods = [m for m in sweep.methods(names, options) if launch.uses_psd_cost_profile(m, args.pre_draft_branches)]
     if not methods:
         print("No remote verify cut methods selected for profiling.", flush=True)

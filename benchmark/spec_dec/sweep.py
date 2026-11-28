@@ -119,9 +119,6 @@ class MethodOptions(msgspec.Struct, frozen=True, kw_only=True):
     dflash_sps_table: Path | None = None
     dflash_online_calibration: bool = False
     draft_cut: tuple[str, ...] | None = None
-    draft_cut_plan: str | None = None
-    draft_cut_mat_hint: float | None = None
-    draft_cut_execution: tuple[str, ...] | None = None
     async_overlap: tuple[str, ...] | None = None
     tbo_verify_cut_objective: str | None = None
     target_kv_offload_fraction: float = 0.
@@ -573,27 +570,10 @@ def methods(names, options):
     unknown = [name for name in names if name not in FAMILIES]
     if unknown:
         raise ValueError(f"unknown method family: {', '.join(unknown)}")
-    if options.draft_cut_plan is not None and (
-        not options.draft_cut or "dflash-verify-cut" not in names
-    ):
-        raise ValueError("--draft-cut-plan applies to native DFlash verify cut with --draft-cut")
-    if options.draft_cut_mat_hint is not None:
-        if "dflash-tbo-verify-cut" not in names or "on" not in (options.draft_cut or ()):
-            raise ValueError("--draft-cut-mat-hint requires DFlash TBO verify cut with draft cut on")
-        if not 0 <= options.draft_cut_mat_hint < 1:
-            raise ValueError("--draft-cut-mat-hint must be in [0, 1)")
     if options.draft_cut and (not set(options.draft_cut) <= {"off", "on"}
             or not set(names).intersection({"dflash-verify-cut", "dflash-tbo-verify-cut"})
             or options.dflash_online_calibration or options.verify_cut_metrics):
         raise ValueError("draft-cut requires raw DFlash verify cut without calibration/quality histograms")
-    if options.draft_cut_execution is not None and (
-        not options.draft_cut_execution
-        or not set(options.draft_cut_execution) <= {"eager", "graph"}
-        or "dflash-verify-cut" not in names
-        or "on" not in (options.draft_cut or ())
-        or options.draft_cut_plan not in (None, "adaptive")
-    ):
-        raise ValueError("--draft-cut-execution requires native adaptive DFlash verify cut with draft cut on")
     table = []
     for family in names:
         if "-tree" in family:
@@ -601,47 +581,16 @@ def methods(names, options):
             continue
         method = _method(family, options)
         variants = [method]
-        if options.draft_cut and family == "dflash-tbo-verify-cut":
-            if method.draft_algorithm != "dflash" or method.draft_tokens != 16:
-                raise ValueError("online TBO draft cut requires a DFlash B16 remote drafter")
-            variants = []
-            for mode in options.draft_cut:
-                args = method.args + ("--draft-cut", mode)
-                if mode == "on" and options.draft_cut_mat_hint is not None:
-                    args += ("--draft-cut-mat-hint", str(options.draft_cut_mat_hint))
-                variants.append(msgspec.structs.replace(
-                    method, name=f"{method.name}+draft-cut-{mode}", args=args,
-                ))
-        if options.draft_cut and family == "dflash-verify-cut":
-            spec = options.draft_cut_plan or "adaptive"
-            if spec == "calibrated":
-                # MATH500 history split, B64, B16, 2 ms draft-side overhead.
-                model = options.dflash_model.lower()
-                if method.draft_tokens != 16 or not any(s in model for s in ("qwen3-4b", "qwen3-8b")):
-                    raise ValueError("calibrated plans require Qwen3-4B/8B DFlash B16")
-                spec = "7:10"
-            if spec != "adaptive":
-                from sglang.srt.speculative.dflash_draft_probe import probe_plan
-
-                probe_plan(spec, method.draft_tokens - 1)
+        if options.draft_cut and family in ("dflash-verify-cut", "dflash-tbo-verify-cut"):
+            if method.engine == "psd":
+                if method.draft_algorithm != "dflash" or method.draft_tokens != 16:
+                    raise ValueError("TBO draft cut requires a DFlash B16 remote drafter")
+                flag = "--draft-cut"
+            else:
+                flag = "--speculative-dflash-draft-cut"
             variants = [msgspec.structs.replace(
-                method, name=f"{method.name}+draft-cut-{mode}",
-                args=method.args + ("--speculative-dflash-draft-cut", mode,
-                                    "--speculative-dflash-draft-cut-plan", spec),
+                method, name=f"{method.name}+draft-cut-{mode}", args=method.args + (flag, mode),
             ) for mode in options.draft_cut]
-        if options.draft_cut_execution and family == "dflash-verify-cut":
-            expanded = []
-            for item in variants:
-                if item.name.endswith("+draft-cut-on"):
-                    for execution in options.draft_cut_execution:
-                        expanded.append(msgspec.structs.replace(
-                            item, name=f"{item.name}+{execution}",
-                            env=(*item.env, ("SGLANG_DFLASH_DRAFT_CUT_GRAPH",
-                                            "1" if execution == "graph" else "0")),
-                        ))
-                else:
-                    expanded.append(item)
-            variants = expanded
         if options.async_overlap and cut_family(family)[0].removesuffix("-online") == "dflash-tbo-verify-cut":
             variants = [item if mode == "default" else msgspec.structs.replace(
                             item, name=f"{item.name}+async_overlap-{mode}",

@@ -15,7 +15,7 @@ from .calibration import calibrate
 from .acceptance_trace import AcceptanceTrace
 from .cuda_graph import execution_config
 from .dcut import CostModel
-from .online_draft_cut import OnlineDraftCut
+from .draft_cut import BoundedDraftCut
 from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
 from .model import TargetExecutor
 from .transport import MAX_PACKET_BYTES, tensor_bytes
@@ -204,16 +204,10 @@ class TwoMicroBatchScheduler:
         self.batches = [None] * lane_count
         self.ready = [None] * lane_count
         self.draft_cut = (
-            OnlineDraftCut(
-                args.block_size, mat_hint=getattr(args, "draft_cut_mat_hint", 0.02)
-            )
+            BoundedDraftCut(args.block_size)
             if rank == 0 and getattr(args, "draft_cut", "off") == "on"
             else None
         )
-        self.draft_cut_trials = [None] * lane_count
-        self.draft_cut_prev_verify = None
-        self.draft_cut_cycle = None
-        self.draft_cut_prefill_epoch = 0
         split = (executor.request_count + lane_count - 1) // lane_count
         self.free = [list(range(i * split, min((i + 1) * split, executor.request_count)))
                      for i in range(lane_count)]
@@ -342,10 +336,6 @@ class TwoMicroBatchScheduler:
                                download_ms=0., download_ms_samples=0)
                     for phase in ("prefill", "decode")},
         )
-        # The controller keeps its measurements across the warmup boundary,
-        # while the next learning interval starts with a fresh verification.
-        self.draft_cut_prev_verify = None
-        self.draft_cut_cycle = None
         self.activity_time = time.monotonic()
         self.peak_active_requests = 0
         self.peak_kv_reserved_tokens = 0
@@ -373,8 +363,9 @@ class TwoMicroBatchScheduler:
             self.stats,
             async_overlap=getattr(self, "async_overlap", None),
             draft_cut=getattr(self.args, "draft_cut", "off"),
-            draft_cut_plan=("online" if getattr(self.args, "draft_cut", "off") == "on" else None),
-            online_draft_cut=self.draft_cut.metrics() if self.draft_cut is not None else None,
+            draft_cut_plan=(
+                "bounded" if getattr(self.args, "draft_cut", "off") == "on" else None
+            ),
             verify_cut_policy=self.cut_policy,
             lane_count=len(self.batches),
             verify_cut_objective=("off" if getattr(self.args, "verify_cut", "off") != "auto"
@@ -478,8 +469,7 @@ class TwoMicroBatchScheduler:
             )
         self.pending_verifies = []
         choices, self.pending_choices = self.pending_choices, []
-        # Learn the VC baseline's draft costs on full proposals. The separate
-        # draft-cut controller learns the cost of each sparse action online.
+        # Update the VC cost model using full proposals.
         dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
         if self.cost is not None and self.rank == 0 and dense:
             if not choices and not self.pending_had_prefill:
@@ -610,7 +600,7 @@ class TwoMicroBatchScheduler:
             for req, output in zip(requests, batch["output"])
         )
         # Budget the draft from ordinary VC decisions. Sparse caps must not
-        # make the estimated demand shrink after a short exploratory proposal.
+        # shrink the demand estimate after a bounded proposal.
         reference = [req.get("draft_cut_reference_keep") for req in requests]
         known = [length for length in reference if length is not None]
         default = round(sum(known) / len(known)) if known else depth
@@ -622,55 +612,19 @@ class TwoMicroBatchScheduler:
             bs, limits, estimated_k, context=context, paired=paired, peer_batch_size=peer_size,
         )
         packet["draft_cut_budget"] = list(plan)
+        packet["draft_cut_k"] = estimated_k
         packet["probe_limits"] = list(limits)
         packet["probe_history"] = [req.get("draft_cut_keep", default) for req in requests]
-        self.draft_cut_trials[lane] = (
-            bs, limits, estimated_k, context, peer_size, self.draft_cut_prefill_epoch,
-        ) if paired else None
 
-    def _observe_draft_cut(self, lane, batch, response, result, discarded):
-        controller = getattr(self, "draft_cut", None)
-        if controller is None:
+    def _update_draft_cut_history(self, batch, response, keep):
+        if self.draft_cut is None:
             return
-        start = result["verify_start_ns"]
-        previous = self.draft_cut_prev_verify
-        epoch = self.draft_cut_prefill_epoch
-        bs = len(batch["ids"])
-        commits = sum(result["per_request_commits"]) - discarded
-        self.draft_cut_prev_verify = lane, start, epoch, bs, commits
-        trial, self.draft_cut_trials[lane] = self.draft_cut_trials[lane], None
-        actual = tuple(response.get("draft_cut_budget", (0, 0)))
-        for slot, length in zip(batch["ids"], result["per_request_keep"]):
+        dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
+        for slot, length in zip(batch["ids"], keep):
             request = self.members[slot]
             request["draft_cut_keep"] = length - 1
-            if actual == (0, 0):
+            if dense:
                 request["draft_cut_reference_keep"] = length - 1
-
-        cycle, self.draft_cut_cycle = self.draft_cut_cycle, None
-        if self.cancelled:
-            return
-        if cycle is not None:
-            peer_lane, peer_size, start_epoch, begin, geometry, plan, mat_commits, cycle_commits = cycle
-            if lane == peer_lane and bs == peer_size and epoch == start_epoch:
-                trial_bs, limits, estimated_k, context = geometry
-                controller.observe(
-                    trial_bs, limits, estimated_k, context=context, paired=True, peer_batch_size=peer_size,
-                    plan=plan, commits=mat_commits, cycle_commits=cycle_commits,
-                    elapsed_ms=(start - begin) / 1e6,
-                )
-        if trial is None or previous is None:
-            return
-        trial_bs, limits, estimated_k, context, peer_size, dispatch_epoch = trial
-        peer_lane, peer_start, peer_epoch, observed_peer_size, peer_commits = previous
-        if (peer_lane == lane or peer_epoch != epoch or dispatch_epoch != epoch
-                or observed_peer_size != peer_size or bs != trial_bs):
-            return
-        # An action can change both its draft time and its verify length.
-        # Close the interval at the next peer verify, which accounts for both.
-        self.draft_cut_cycle = (
-            peer_lane, peer_size, epoch, peer_start, (bs, limits, estimated_k, context),
-            actual, commits, peer_commits + commits,
-        )
 
     def dispatch(self):
         if self.pending_lane is not None or getattr(self, "deferred_handoff", None):
@@ -856,8 +810,6 @@ class TwoMicroBatchScheduler:
         self.peak_active_requests = max(self.peak_active_requests, len(self.members))
         if self.pending_lane is not None:
             self.pending_had_prefill = True
-        if getattr(self, "draft_cut", None) is not None:
-            self.draft_cut_prefill_epoch += 1
         added = self.executor.prefill(slots, [r["tokens"] for r in requests])
         # Emit each new request's first token once; existing requests have not advanced.
         original = self.batches[lane]
@@ -1136,7 +1088,7 @@ class TwoMicroBatchScheduler:
                 self.eos_token_ids,
             )
             self.stats["eos_discarded_tokens"] += discarded
-            self._observe_draft_cut(lane, batch, response, result, discarded)
+            self._update_draft_cut_history(batch, response, actual_keep)
             if decision is not None and self.pending_lane is not None:
                 # Update the contention model using the peer that actually ran.
                 self.pending_choices.append(

@@ -199,19 +199,52 @@ def test_async_overlap_sweep_shares_profile_and_launches_both_modes(tmp_path):
             assert parse_worker(list(cmd.argv[3:])).async_overlap == mode
 
 
-def test_native_probe_execution_variants(tmp_path):
-    (tmp_path / "sps.json").write_text("{}")
+def test_native_draft_cut_switch_resets_metrics(tmp_path):
+    sps = tmp_path / "sps.json"
+    sps.write_text("{}")
     args = benchmark.parse_args([
         "--methods", "dflash-verify-cut", "--draft-cut", "off,on",
-        "--draft-cut-plan", "adaptive", "--draft-cut-execution", "eager,graph",
-        "--dflash-sps-table", str(tmp_path / "sps.json"),
+        "--dflash-draft-tokens", "16", "--prompt-max-tokens", "128",
+        "--dflash-sps-table", str(sps),
     ])
-    variants = sweep.methods(args.methods, benchmark.method_options(args))
-    assert [m.name for m in variants] == [
-        "dflash+verify-cut", "dflash+verify-cut+draft-cut+eager",
-        "dflash+verify-cut+draft-cut+graph",
-    ]
-    assert [dict(m.env).get("SGLANG_DFLASH_DRAFT_CUT_GRAPH") for m in variants] == [None,"0","1"]
+    options = benchmark.method_options(args)
+    variants = sweep.methods(args.methods, options)
+    assert [m.name for m in variants] == ["dflash+verify-cut", "dflash+verify-cut+draft-cut"]
+    settings = benchmark.launcher_for(args, options)
+    for mode, method in zip(("off", "on"), variants):
+        assert method.args[-2:] == ("--speculative-dflash-draft-cut", mode)
+        assert "SGLANG_DFLASH_DRAFT_CUT_GRAPH" not in dict(method.env)
+        command = launch.client_command(method, settings, dataset=sps,
+                                        concurrency=32, directory=tmp_path)
+        assert ("--reset-verify-cut-metrics" in command.argv) == (mode == "on")
+
+    import msgspec
+
+    explicit_metrics = msgspec.structs.replace(
+        variants[0], args=variants[0].args + ("--speculative-verify-cut-metrics",),
+    )
+    command = launch.client_command(explicit_metrics, settings, dataset=sps,
+                                    concurrency=32, directory=tmp_path)
+    assert "--reset-verify-cut-metrics" in command.argv
+
+
+def test_native_draft_cut_off_report_accepts_absent_probe_metrics(tmp_path):
+    label = "dflash+verify-cut"
+    raw = dict(label=label, max_concurrency=1, completed=1, num_requests=1,
+               num_gpus=1, request_rate_rps=1., arrival_process="poisson",
+               measurement_duration_s=1., output_throughput_tok_s=5.)
+    point = {**raw, "engine": "sglang", "execution_mode": None}
+    (tmp_path / f"{label}_c1.jsonl").write_text(json.dumps({
+        "request_index": 0, "error": None, "completion_tokens": 5,
+    }) + "\n")
+    off = ("--speculative-dflash-draft-cut", "off")
+    assert report.validate_case(raw, tmp_path, 16, point, method_args=off) is None
+    with pytest.raises(ValueError, match="missing native draft-cut counters"):
+        report.validate_case(raw, tmp_path, 16, point,
+                             method_args=("--speculative-dflash-draft-cut", "on"))
+    with pytest.raises(ValueError, match="missing native draft-cut counters"):
+        report.validate_case(raw, tmp_path, 16, point,
+                             method_args=off + ("--speculative-verify-cut-metrics",))
 
 
 @pytest.mark.parametrize("probe,overlap,expected", [
@@ -291,29 +324,27 @@ def test_remote_draft_head_binds_profile_and_worker():
         assert parse_worker(list(command.argv[3:])).draft_head == "fused"
 
 
-def test_online_tbo_draft_cut_worker_and_native_flags(tmp_path):
+def test_tbo_draft_cut_switch_and_cost_profile_binding(tmp_path):
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args as parse_worker
+
+    common = ["--dflash-draft-tokens", "16", "--psd-dflash-backend", "dflash",
+              "--draft-cut", "off,on", "--async_overlap", "off"]
+    args = benchmark.parse_args(common + ["--methods", "dflash-tbo-verify-cut"])
+    off, on = sweep.methods(args.methods, benchmark.method_options(args))
+    assert [m.name for m in (off, on)] == [
+        "dflash+tbo+verify-cut", "dflash+tbo+verify-cut+draft-cut",
+    ]
+    assert launch.cost_profile_method(off) == launch.cost_profile_method(on)
+    settings = launch.LaunchSettings(target_model="target", draft_model="draft",
+        draft_tokens=16, max_tokens=1024, prompt_max_tokens=128, gpus="0")
+    for mode, method in (("off", off), ("on", on)):
+        assert method.args[-4:] == ("--draft-cut", mode, "--async_overlap", "off")
+        for role in ("target", "draft"):
+            command = launch.worker_command(role, method, settings, 32, directory=tmp_path)
+            assert parse_worker(list(command.argv[3:])).draft_cut == mode
 
     sps = tmp_path / "sps.json"
     sps.write_text("{}")
-    common = ["--dflash-draft-tokens", "16", "--psd-dflash-backend", "dflash",
-              "--draft-cut", "off,on", "--dflash-sps-table", str(sps)]
-    args = benchmark.parse_args(common + [
-        "--methods", "dflash-verify-cut,dflash-tbo-verify-cut", "--draft-cut-plan", "adaptive",
-        "--draft-cut-mat-hint", "0.03",
-    ])
-    _, native, off, on = sweep.methods(args.methods, benchmark.method_options(args))
-    assert native.args[-4:] == ("--speculative-dflash-draft-cut", "on",
-                                "--speculative-dflash-draft-cut-plan", "adaptive")
-    assert on.args[-4:] == ("--draft-cut", "on", "--draft-cut-mat-hint", "0.03")
-    assert launch.cost_profile_method(off) == launch.cost_profile_method(on)
-    worker = ["--role", "target", "--host", "127.0.0.1", "--max-running-requests", "32",
-              "--context-capacity", "4096"]
-    assert parse_worker(worker + list(on.args)).draft_cut_mat_hint == 0.03
-    assert parse_worker(worker + list(on.args[:-2])).draft_cut_mat_hint == 0.02
-    with pytest.raises(SystemExit):
-        parse_worker(worker + list(on.args) + ["--draft-cut-plan", "vc-preserving"])
-    args = benchmark.parse_args(common + ["--methods", "dflash-tbo-verify-cut",
-                                         "--draft-cut-plan", "adaptive"])
-    with pytest.raises(ValueError, match="applies to native DFlash"):
-        sweep.methods(args.methods, benchmark.method_options(args))
+    args = benchmark.parse_args(common + ["--methods", "dflash-verify-cut,dflash-tbo-verify-cut",
+                                         "--dflash-sps-table", str(sps)])
+    assert sweep.methods(args.methods, benchmark.method_options(args))[-2:] == [off, on]

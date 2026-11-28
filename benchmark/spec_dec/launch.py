@@ -164,7 +164,7 @@ def cost_profile_method(method):
     args = list(method.args)
     parts = canonical_label(method.name).split("+")
     parts = [part for part in parts if part not in ("async_overlap", "draft-cut")]
-    for flag in ("--async_overlap", "--draft-cut", "--draft-cut-mat-hint"):
+    for flag in ("--async_overlap", "--draft-cut"):
         if flag in args:
             index = args.index(flag)
             del args[index:index+2]
@@ -325,7 +325,7 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
     # independent of target-only policy names and rescue controls.
     target_values = {"--verify-cut-policy", "--slo-max-tokens", "--slo-reserve-ratio",
                      "--slo-rescue-max", "--slo-rescue-extra", "--tbo-verify-cut-objective",
-                     "--target-kv-offload-fraction", "--draft-cut-mat-hint"}
+                     "--target-kv-offload-fraction"}
     worker_args = []
     args = iter(method.args)
     for arg in args:
@@ -488,6 +488,15 @@ def format_command(command):
     return shlex.join([*(f"{k}={v}" for k, v in env), *command.argv])
 
 
+def native_verify_metrics_enabled(method):
+    if method.engine != "sglang":
+        return False
+    args = method.args
+    flag = "--speculative-dflash-draft-cut"
+    return ("--speculative-verify-cut-metrics" in args
+            or (flag in args and args[args.index(flag) + 1] == "on"))
+
+
 def client_command(method, settings, *, dataset, concurrency, directory, ignore_eos=None,
                    num_requests=None, point=None, seed=1):
     if ignore_eos is None:
@@ -525,7 +534,7 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         str(settings.warmup_max_tokens),
         "--warmup-concurrency",
         str(settings.warmup_concurrency or concurrency),
-        *(("--reset-verify-cut-metrics",) if ("--speculative-verify-cut-metrics" in method.args or "--speculative-dflash-draft-cut-plan" in method.args) else ()),
+        *(("--reset-verify-cut-metrics",) if native_verify_metrics_enabled(method) else ()),
         *(("--reset-psd-metrics",) if method.execution_mode in ("psd_tbo", "pre_draft") else ()),
         *(("--send-slo",) if "--verify-cut-policy" in method.args
           and method.args[method.args.index("--verify-cut-policy") + 1] in sweep.SLO_CUT_POLICIES else ()),

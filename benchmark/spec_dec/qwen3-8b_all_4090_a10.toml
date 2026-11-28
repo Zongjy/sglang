@@ -5,8 +5,6 @@ draft-cut = ["off", "on"]
 # TP2 default is the measured original schedule; explicit off gates graph replays.
 async_overlap = ["default", "on"]
 # Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
-# Native uses its adaptive planner. TBO learns its draft budget from serving feedback.
-# Relative MAT drop hint for TBO draft cut: defaults to 0.02.
 dataset-dir = "dataset/dcut_sharegpt_288"
 datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]
 concurrency = [32, 64, 96, 128]

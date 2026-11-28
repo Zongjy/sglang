@@ -18,6 +18,7 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
     ScheduleVerifyLensTopk,
     compute_sort_survival,
+    schedule_verify_lens_topk_from_survival,
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkScheduleConfig,
@@ -185,7 +186,6 @@ class DFlashDcutPlanner:
                 draft_request_ratio,
             )
         self._graph_cost_tables = {}
-        self._probe_step_rates = {}
         self.kept_tokens = self.total_tokens = self.graph_tokens = self.steps = 0
         self.drafted_requests = self.total_requests = 0
         # Previous step's confidence, copied off the critical path, prices the
@@ -196,7 +196,6 @@ class DFlashDcutPlanner:
         self._staged_event = None
         self.calibrator = None
         self.forced_budget_frac = None
-        self.probe_budget_per_request = None
         self.metrics = None
         self._metric_pending = None
         if record_metrics:
@@ -310,25 +309,17 @@ class DFlashDcutPlanner:
             confidence.detach().to(dtype=torch.float32, device="cpu").clone()
         )
 
-    def prepare_boundary_probe(self, bs, model_runner, device):
-        grid = ragged_capture_num_tokens(model_runner=model_runner)
+    def prepare_draft_cut_budget(self, bs, model_runner):
         if self._staged_bs is None or batch_size_jumped(self._staged_bs, bs):
-            # D-Cut prices the current full distribution on the first step or
-            # after a large change in batch size, so its K is still unknown.
-            return None, None
-        n = bs * (self.window - 1)
-        budget = min(self._budget_from_staged(grid), n)
-        key = (bs, tuple(grid or ()), device)
-        if key not in self._probe_step_rates:
-            table = self._cost_table_for_graph(bs, grid)
-            if isinstance(table, SpsAdditiveCostTable):
-                rates = [1. / table.step_time(num_reqs=bs, budget=k) for k in range(n + 1)]
-            else:
-                rates = [table.lookup(bs + k) for k in range(n + 1)]
-            self._probe_step_rates[key] = torch.tensor(rates, device=device, dtype=torch.float64)
-        return budget, self._probe_step_rates[key]
+            # A first step or sharp batch change is priced from dense logits.
+            return None
+        grid = ragged_capture_num_tokens(model_runner=model_runner)
+        return min(self._budget_from_staged(grid), bs * (self.window - 1))
 
-    def plan(self, *, confidence, model_runner, batch_size=None, staged_budget=None):
+    def plan(
+        self, *, confidence, model_runner, batch_size=None, staged_budget=None,
+        projected_lens=None, staging_confidence=None,
+    ):
         # Confidence contains only the selected prefix; AR rows never participate
         # in the top-k, even when all candidate probabilities underflow to zero.
         draft_bs = confidence.shape[0]
@@ -342,8 +333,6 @@ class DFlashDcutPlanner:
             # Native SPS profiling pins the extra-token budget independently of
             # predictions, then measures this same compact verify/commit path.
             budget = int(self.forced_budget_frac * draft_bs * (self.window - 1))
-        elif self.probe_budget_per_request is not None:
-            budget = self.probe_budget_per_request * draft_bs
         else:
             # Token ids are chosen with this step's confidence either way.
             # Only the budget integer lags, and only while the batch size stays
@@ -356,7 +345,8 @@ class DFlashDcutPlanner:
                 )
             else:
                 budget = self._budget_from_staged(grid)
-            self._stage_confidence(confidence, bs=bs, draft_bs=draft_bs)
+            next_confidence = confidence if staging_confidence is None else staging_confidence
+            self._stage_confidence(next_confidence, bs=bs, draft_bs=draft_bs)
         # A lagged auto budget can exceed the current candidate count after
         # requests finish or the drafted subset shrinks. Cap it before deriving
         # layout metadata and graph padding; every retained token must exist.
@@ -368,9 +358,19 @@ class DFlashDcutPlanner:
         # Use the deterministic reference scheduler; it keeps ties prefix-closed
         # and all TP ranks choose the same lengths, including underflow ties.
         lens = torch.ones(bs, dtype=torch.int32, device=confidence.device)
-        if draft_bs:
+        if draft_bs and projected_lens is None:
             lens[:draft_bs] = ScheduleVerifyLensTopk.torch(
                 confidence=confidence, budget=budget, cfg=self.cfg
+            )
+        elif draft_bs:
+            # Even legitimately scored zero-probability positions can win ties.
+            # Keep all unprojected rows outside the verify candidate window.
+            depths = torch.arange(self.window - 1, device=confidence.device)
+            survival = compute_sort_survival(confidence).masked_fill(
+                depths >= projected_lens[:, None], -torch.inf
+            )
+            lens[:draft_bs] = schedule_verify_lens_topk_from_survival(
+                survival_probs=survival, budget=budget, cfg=self.cfg,
             )
         layout = RaggedVerifyLayout._assemble_device(
             verify_lens=lens, graph_num_tokens=graph_tokens, total_verify_tokens=total

@@ -4,8 +4,6 @@ methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify
 draft-cut = ["off", "on"]
 async_overlap = ["off", "on"] # Applies to TBO + verify cut.
 # Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
-# Native uses its adaptive planner. TBO learns its draft budget from serving feedback.
-# Relative MAT drop hint for TBO draft cut: defaults to 0.02.
 dataset-dir = "dataset/dcut_sharegpt_288"
 datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]
 concurrency = [32, 64, 96, 128]

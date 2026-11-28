@@ -554,14 +554,16 @@ class RemoteDraftExecutor(NativeExecutor):
             # Keep the normal dense draft graph for the online baseline. The
             # bounded path needs the same backbone with its head left outside.
             dense_backend = self.runner.attn_backend
+            capture_head = self.draft_head.capture_hook
             self.runner.attn_backend = self.runner._get_attention_backend()
-            self.runner.capture_tail_hooks.remove(self.draft_head.capture_hook)
+            self.runner.capture_tail_hooks.remove(capture_head)
             try:
                 self.runner.init_decode_cuda_graph()
                 self.bounded_graph = self.runner.decode_cuda_graph_runner
             finally:
                 self.runner.attn_backend = dense_backend
                 self.runner.decode_cuda_graph_runner = self.dense_graph
+                self.runner.capture_tail_hooks.append(capture_head)
             self.bounded_head = BoundedDraftHead(
                 self.head, args.microbatch * (self.window - 1), fused=fused
             )
@@ -637,6 +639,7 @@ class RemoteDraftExecutor(NativeExecutor):
                 ids, prefix, bonus,
                 model_gate=message.get("model_gate"),
                 draft_cut_budget=message["draft_cut_budget"],
+                draft_cut_k=message.get("draft_cut_k"),
                 probe_limits=message.get("probe_limits"),
                 probe_history=message.get("probe_history"),
             )
@@ -645,8 +648,8 @@ class RemoteDraftExecutor(NativeExecutor):
         return self.propose(ids, prefix, bonus)
 
     def propose(self, ids, prefix, bonus, *, model_gate=None, draft_cut_budget=None,
-                probe_limits=None, probe_history=None):
-        from .cuda_graph import project_draft_cut
+                draft_cut_k=None, probe_limits=None, probe_history=None):
+        from .cuda_graph import project_bounded_draft_cut
 
         batch = len(ids)
         depth = self.window - 1
@@ -658,20 +661,22 @@ class RemoteDraftExecutor(NativeExecutor):
         if draft_cut_budget is not None:
             pilot, repair = draft_cut_budget
             if (
-                probe_limits is None or probe_history is None
+                type(draft_cut_k) is not int or draft_cut_k < 0
+                or probe_limits is None or probe_history is None
                 or len(probe_limits) != batch or len(probe_history) != batch
                 or any(type(n) is not int or not 0 <= n <= depth
                        for n in (*probe_limits, *probe_history))
             ):
                 raise ValueError("invalid per-request draft cut geometry")
-        bounded = (
-            self.bounded_head is not None and self.bounded_graph is not None
+        sparse = (
+            draft_cut_budget is not None
+            and self.bounded_head is not None and self.bounded_graph is not None
             and self.bounded_head.supports(pilot, repair)
             and pilot + repair <= sum(probe_limits)
         )
-        if bounded and model_gate is not None:
+        if sparse and model_gate is not None:
             model_gate.include_vocab_output = True
-        if bounded:
+        if sparse:
             cut_geometry = torch.tensor((probe_limits, probe_history), pin_memory=True)
             cut_geometry = cut_geometry.to(self.device, non_blocking=True)
             self.runner.decode_cuda_graph_runner = self.bounded_graph
@@ -688,21 +693,27 @@ class RemoteDraftExecutor(NativeExecutor):
             graph = self.runner.decode_cuda_graph_runner
             reference_bs = getattr(graph, "bs", batch) if self.last_graph else batch
         finally:
-            if bounded:
+            if sparse:
                 self.runner.decode_cuda_graph_runner = self.dense_graph
         response = {}
-        if bounded:
+        evaluated_rows = batch * depth
+        repair_rows = 0
+        if sparse:
             hidden = out.hidden_states[:batch * self.window].reshape(batch, self.window, -1)[:, 1:]
-            proposed, scores, lengths = project_draft_cut(
-                hidden, self.bounded_head.project, *cut_geometry.unbind(), pilot, repair,
+            limits, history = cut_geometry.unbind()
+            proposed, scores, lengths, repairs = project_bounded_draft_cut(
+                hidden, self.bounded_head.project, limits, history, draft_cut_k, pilot, repair,
             )
+            layout = torch.stack((lengths, repairs), dim=1)
             if model_gate is not None:
                 model_gate.finish_vocab_output()
             # Transfer the lengths and confidence together after both heads
             # have run. The second projection never waits for a host read.
-            rows = torch.cat((lengths[:, None].to(scores.dtype), scores), dim=1).cpu().tolist()
+            rows = torch.cat((layout.to(scores.dtype), scores), dim=1).cpu().tolist()
             response["draft_candidate_limits"] = [int(row[0]) for row in rows]
-            response["confidence"] = [row[1:] for row in rows]
+            response["confidence"] = [row[2:] for row in rows]
+            evaluated_rows = sum(response["draft_candidate_limits"])
+            repair_rows = sum(int(row[1]) for row in rows)
         else:
             pilot = repair = 0
             if self.last_graph:
@@ -716,10 +727,10 @@ class RemoteDraftExecutor(NativeExecutor):
             dense_rows = reference_bs * depth
             response["draft_cut_budget"] = [pilot, repair]
             response["draft_cut_counts"] = dict(
-                steps=1, active_steps=int(bounded), available_rows=batch * depth,
-                evaluated_rows=pilot + repair if bounded else batch * depth,
-                projected_rows=pilot + repair if bounded else dense_rows,
-                dense_reference_rows=dense_rows, repair_rows=repair,
+                steps=1, active_steps=int(sparse), available_rows=batch * depth,
+                evaluated_rows=evaluated_rows,
+                projected_rows=pilot + repair if sparse else dense_rows,
+                dense_reference_rows=dense_rows, repair_rows=repair_rows,
             )
         tokens[:, 1:] = proposed
         return response, {"candidates": tokens}

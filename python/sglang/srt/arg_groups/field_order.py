@@ -274,7 +274,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_dflash_verify_cut_mode",
     "speculative_dflash_draft_request_ratio",
     "speculative_dflash_draft_cut",
-    "speculative_dflash_draft_cut_plan",
     "speculative_dflash_verify_cut_sps_table_path",
     "speculative_dflash_verify_cut_confidence_head",
     "speculative_dflash_verify_cut_online_calibration",

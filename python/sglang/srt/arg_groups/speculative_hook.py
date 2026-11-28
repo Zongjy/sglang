@@ -184,7 +184,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
-    if cfg.speculative_dflash_draft_cut == "on" or cfg.speculative_dflash_draft_cut_plan is not None:
+    if cfg.speculative_dflash_draft_cut == "on":
         if cfg.speculative_algorithm != "DSPARK" or cfg.speculative_dflash_verify_cut_mode != "auto":
             raise ValueError("Native draft cut requires the DSPARK DFlash path with verify cut auto")
 

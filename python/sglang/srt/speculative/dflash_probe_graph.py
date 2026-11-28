@@ -8,7 +8,11 @@ import triton.language as tl
 
 from sglang.srt.distributed.parallel_state import graph_capture
 
-from .dflash_draft_probe import empty_counts, unresolved_boundary_mask
+from .dflash_draft_probe import (
+    BOUNDED_REPAIR_BATCH_MULTIPLIER,
+    bounded_boundary_mask,
+    empty_counts,
+)
 from .draft_distribution_confidence import greedy_tokens_and_confidence
 
 
@@ -29,10 +33,12 @@ class DFlashProbeGraphs:
 
     Model weights and all inter-graph tensors have stable addresses. Graphs run
     serially on the worker stream and share only temporary allocation storage.
-    A request's logical P and both repair counts can change on every replay.
+    The number of real pilot and repair rows can change on each replay.
     """
 
-    def __init__(self, model, max_bs, depth, capacities, width, dtype, device, *, tp_size=1):
+    def __init__(
+        self, model, max_bs, depth, capacities, width, dtype, device, *, tp_size=1,
+    ):
         self.model = model
         self.max_bs = max_bs
         self.depth = depth
@@ -41,16 +47,14 @@ class DFlashProbeGraphs:
         self.hidden = torch.zeros((self.n + 1, width), dtype=dtype, device=device)
         self.ids = torch.zeros(self.n + 1, device=device, dtype=torch.long)
         self.q = torch.zeros(self.n + 1, device=device, dtype=torch.float32)
-        self.rates = torch.zeros(self.n + 1, device=device, dtype=torch.float64)
         self.bs = torch.ones((), device=device, dtype=torch.long)
         self.k = torch.zeros_like(self.bs)
         self.history = torch.zeros(max_bs, device=device, dtype=torch.long)
         self.requests = torch.arange(max_bs, device=device)
         self.pos = torch.arange(depth, device=device)
-        self.budgets = torch.arange(self.n + 1, device=device)
-        self.row_ids = self.budgets[:-1]
+        self.row_ids = torch.arange(self.n, device=device)
         self.rows = self.row_ids.clone()
-        self.counts = torch.zeros(3, device=device, dtype=torch.int32)
+        self.counts = torch.zeros(2, device=device, dtype=torch.int32)
         self.host_counts = torch.empty_like(self.counts, device='cpu', pin_memory=True)
         self.pool = torch.cuda.graph_pool_handle()
 
@@ -67,8 +71,7 @@ class DFlashProbeGraphs:
                 for cap in reversed(self.capacities)
             }
             self.seed = self._capture(self._seed, stream)
-            self.optimistic = self._capture(lambda: self._decide(False), stream)
-            self.certify = self._capture(lambda: self._decide(True), stream)
+            self.repair = self._capture(self._pack_repairs, stream)
         stream.synchronize()
 
     def _capture(self, fn, stream):
@@ -110,18 +113,16 @@ class DFlashProbeGraphs:
         self.ids.index_copy_(0, rows, ids)
         self.q.index_copy_(0, rows, q)
 
-    def _decide(self, certify):
-        mask = unresolved_boundary_mask(
-            self.q[:-1].view(self.max_bs, self.depth), self.k, self.bs,
-            self.rates, self.budgets, certify=certify,
+    def _pack_repairs(self):
+        observed = self.q[:-1].view(self.max_bs, self.depth)
+        mask = bounded_boundary_mask(
+            observed, self.k, BOUNDED_REPAIR_BATCH_MULTIPLIER * self.bs,
+            (self.requests < self.bs)[:, None],
         )
-        self._pack(mask, 2 if certify else 1)
-        if certify:
-            self.host_counts[2:].copy_(self.counts[2:], non_blocking=True)
-        else:
-            self.host_counts[:2].copy_(self.counts[:2], non_blocking=True)
+        self._pack(mask, 1)
+        self.host_counts.copy_(self.counts, non_blocking=True)
 
-    def project(self, hidden, budget, history, rates):
+    def project(self, hidden, budget, history):
         bs, depth, width = hidden.shape
         n = bs * depth
         self.hidden[:n].view(bs, depth, width).copy_(hidden)
@@ -137,32 +138,24 @@ class DFlashProbeGraphs:
             self.bs.fill_(bs)
             self.k.fill_(budget)
             self.history[:bs].copy_(history)
-            self.rates[: n + 1].copy_(rates)
-            self.rates[n + 1 :].zero_()
             cap = self._capacity(min(budget + bs, n))
             self.seed.replay()
             self.heads[cap].replay()
-            self.optimistic.replay()
+            self.repair.replay()
             stream = torch.cuda.current_stream(hidden.device)
             stream.synchronize()  # graph includes D2H of both branch sizes
-            seed, repair = self.host_counts[:2].tolist()
+            seed, repair = self.host_counts.tolist()
             evaluated = seed + repair
             projected = cap
             if repair:
                 cap = self._capacity(repair)
                 self.heads[cap].replay()
                 projected += cap
-                if evaluated < n:
-                    self.certify.replay()
-                    stream.synchronize()
-                    final = self.host_counts[2].item()
-                    if final:
-                        cap = self._capacity(final)
-                        self.heads[cap].replay()
-                        projected += cap
-                        evaluated += final
             counts.update(active_steps=1, evaluated_rows=evaluated, projected_rows=projected,
-                          repair_rows=evaluated - seed)
+                          repair_rows=repair)
         # Results outlive the graph buffers, e.g. when staged for the next K.
-        return (self.ids[:n].view(bs, depth).clone(),
-                self.q[:n].view(bs, depth).clamp_min(0), counts)
+        return (
+            self.ids[:n].view(bs, depth).clone(),
+            self.q[:n].view(bs, depth).clone(),
+            counts,
+        )

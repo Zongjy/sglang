@@ -70,6 +70,10 @@ def validate_case(raw, case, max_tokens, expected=None, *, ignore_eos=False, met
             metrics_path = case / "verify_cut_metrics.json"
             if not metrics_path.is_file():
                 metrics_path = case / "cut_metrics.json"
+            if (mode == "off" and not metrics_path.is_file()
+                    and expected and expected.get("engine") == "sglang"
+                    and "--speculative-verify-cut-metrics" not in method_args):
+                return None
             check(metrics_path.is_file(), "missing native draft-cut counters")
             probe = json.loads(metrics_path.read_text())["per_dp_rank"][0]
         probe = canonical_fields(probe)

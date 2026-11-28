@@ -148,40 +148,53 @@ def test_target_cut_only_uses_drafter_projected_prefixes():
         planner({"confidence": q, "draft_candidate_limits": [2, 2]})
 
 
-def test_online_draft_cut_observes_full_cycle_and_actual_budget():
-    observations = []
-    controller = SimpleNamespace(
-        choose=lambda *args, **kwargs: (64, 32),
-        observe=lambda *args, **kwargs: observations.append((args, kwargs)),
-    )
+def test_draft_cut_forecast_uses_dense_reference_and_recent_pilot_history():
+    chosen = []
+
+    def choose(*args, **kwargs):
+        chosen.append((args, kwargs))
+        return 64, 32
+
     scheduler = TwoMicroBatchScheduler.__new__(TwoMicroBatchScheduler)
-    scheduler.draft_cut = controller
-    scheduler.draft_cut_trials = [None, None]
-    scheduler.draft_cut_prefill_epoch = 7
-    scheduler.draft_cut_prev_verify = (0, 100_000, 7, 1, 5)
-    scheduler.draft_cut_cycle = None
+    scheduler.draft_cut = SimpleNamespace(choose=choose)
     scheduler.cancelled = set()
     scheduler.args = SimpleNamespace(block_size=16)
-    scheduler.members = {0: {"limit": 48}, 3: {"limit": 48, "draft_cut_reference_keep": 9}}
-    packet = dict(starts=[32], counts=[9])
-    batch = dict(ids=[3], prefix=[41], output=[[1]], packet=packet)
+    scheduler.members = {
+        3: {"limit": 48, "draft_cut_reference_keep": 9},
+        5: {"limit": 4},
+    }
+    packet = dict(starts=[32, 16], counts=[9, 4])
+    batch = dict(ids=[3, 5], prefix=[41, 20], output=[[1], [1, 2]], packet=packet)
     scheduler.batches = [dict(ids=[0]), batch]
+
     scheduler._plan_draft_cut(1, batch, packet, paired=True)
     assert packet["draft_cut_budget"] == [64, 32]
-    result = dict(verify_start_ns=2_100_000, per_request_keep=[6], per_request_commits=[4])
-    # The drafter can use its ordinary full graph if the sparse request is unsupported.
-    scheduler._observe_draft_cut(1, batch, {"draft_cut_budget": [0, 0]}, result, 1)
-    assert not observations
-    peer_result = dict(verify_start_ns=3_100_000, per_request_keep=[5], per_request_commits=[4])
-    scheduler._observe_draft_cut(0, scheduler.batches[0], {}, peer_result, 0)
-    args, kwargs = observations.pop()
-    assert args == (1, (15,), 9)
-    assert kwargs["plan"] == (0, 0) and kwargs["peer_batch_size"] == 1
-    assert kwargs["elapsed_ms"] == 3.0 and kwargs["commits"] == 3
-    assert kwargs["cycle_commits"] == 8
-    assert scheduler.members[3]["draft_cut_reference_keep"] == 5
+    assert packet["draft_cut_k"] == 10
+    assert packet["probe_limits"] == [15, 1]
+    assert packet["probe_history"] == [9, 9]
+    assert chosen == [((2, (15, 1), 10), dict(context=30.5, paired=True, peer_batch_size=1))]
+
+    scheduler._update_draft_cut_history(batch, {"draft_cut_budget": [64, 32]}, [3, 2])
     scheduler._plan_draft_cut(1, batch, packet, paired=True)
-    scheduler._observe_draft_cut(1, batch, {"draft_cut_budget": [64, 32]}, result, 0)
-    scheduler.draft_cut_prefill_epoch += 1
-    scheduler._observe_draft_cut(0, scheduler.batches[0], {}, peer_result, 0)
-    assert not observations
+    assert packet["draft_cut_k"] == 10
+    assert packet["probe_history"] == [2, 1]
+
+    # A fallback at the worker is a full proposal and refreshes the VC forecast.
+    scheduler._update_draft_cut_history(batch, {"draft_cut_budget": [0, 0]}, [6, 2])
+    scheduler._plan_draft_cut(1, batch, packet, paired=True)
+    assert packet["draft_cut_k"] == 6
+    assert packet["probe_history"] == [5, 1]
+
+
+def test_draft_cut_worker_only_exposes_on_off_flag():
+    from sglang.srt.speculative.psd_tbo.__main__ import parse_args
+
+    base = ["--role", "target", "--host", "localhost", "--verify-cut", "auto",
+            "--max-running-requests", "8", "--context-capacity", "512"]
+    assert parse_args(base).draft_cut == "off"
+    assert parse_args(base + ["--draft-cut", "on"]).draft_cut == "on"
+    for removed in (["--draft-cut-plan", "bounded"], ["--draft-cut-mat-hint", "0.02"]):
+        with pytest.raises(SystemExit):
+            parse_args(base + ["--draft-cut", "on"] + removed)
+    with pytest.raises(SystemExit):
+        parse_args(base + ["--draft-cut", "on", "--disable-draft-cuda-graph"])

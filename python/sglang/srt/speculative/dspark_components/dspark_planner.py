@@ -575,6 +575,8 @@ class DSparkVerifyPlanner:
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
         staged_dcut_budget: Optional[int] = None,
+        dcut_projected_lens: Optional[torch.Tensor] = None,
+        dcut_staging_confidence: Optional[torch.Tensor] = None,
     ) -> Optional[RaggedVerifyLayout]:
         if self._dcut_planner is not None:
             if confidence is None:
@@ -583,7 +585,11 @@ class DSparkVerifyPlanner:
             # prefix survival and its lagged-auto budget policy. Its
             # layout is consumed by the existing compact verify and KV commit.
             return self._dcut_planner.plan(
-                confidence=confidence, model_runner=self.model_runner, staged_budget=staged_dcut_budget
+                confidence=confidence,
+                model_runner=self.model_runner,
+                staged_budget=staged_dcut_budget,
+                projected_lens=dcut_projected_lens,
+                staging_confidence=dcut_staging_confidence,
             )
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None

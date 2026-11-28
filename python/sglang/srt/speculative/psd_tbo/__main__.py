@@ -20,12 +20,7 @@ def parse_args(argv=None):
     parser.add_argument("--http-port", type=int, default=31000)
     parser.add_argument(
         "--draft-cut", choices=("off", "on"), default="off",
-        help="Enable online post-backbone DFlash draft cut.",
-    )
-    parser.add_argument(
-        "--draft-cut-mat-hint", type=float,
-        help="Relative MAT drop above which adopting a plan requires stronger throughput evidence "
-             "(default: 0.02).",
+        help="Enable bounded post-backbone DFlash draft cut.",
     )
     parser.add_argument("--draft-head", choices=("torch", "fused"), default="torch",
                         help="Vocabulary reduction for remote DFlash drafting")
@@ -232,18 +227,11 @@ def parse_args(argv=None):
     elif args.async_overlap is not None:
         parser.error("--async_overlap requires optimized TP1/TP2 chain DFlash psd_tbo "
                      "with --verify-cut auto, CUDA graphs and resident target KV")
-    if args.draft_cut_mat_hint is not None:
-        if args.draft_cut != "on":
-            parser.error("--draft-cut-mat-hint requires --draft-cut on")
-        if not 0 <= args.draft_cut_mat_hint < 1:
-            parser.error("--draft-cut-mat-hint must be in [0, 1)")
     if args.draft_cut == "on":
         if (not supports_async_overlap or args.block_size != 16
                 or args.online_calibration or args.cut_policy != "cut"):
             parser.error("--draft-cut on requires TP1/TP2 DFlash B16 chain TBO with raw "
                          "confidence verify cut, CUDA graphs and resident target KV")
-        if args.draft_cut_mat_hint is None:
-            args.draft_cut_mat_hint = 0.02
     if args.cut_policy == "cut-feedback":
         args.online_calibration = True
     if args.slo_max_tokens < 0:
