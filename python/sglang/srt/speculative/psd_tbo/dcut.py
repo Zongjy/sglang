@@ -109,7 +109,10 @@ class CostModel:
         grid = profile.get("verify_graph_tokens", [])
         if grid != sorted(set(grid)) or any(type(n) is not int or n <= 0 for n in grid):
             raise ValueError("invalid verify graph grid")
-        for kind in ("verify", "draft", "overlap_draft"):
+        kinds = ["verify", "draft", "overlap_draft"]
+        if "serial_verify" in profile:
+            kinds.append("serial_verify")
+        for kind in kinds:
             if not profile.get(kind):
                 raise ValueError(f"empty {kind} cost profile")
             keys = set()
@@ -122,7 +125,7 @@ class CostModel:
                 keys.add(key)
 
         self._tables, self._knots, self._buckets, self._bounds = {}, {}, {}, {}
-        for kind in ("verify", "draft", "overlap_draft"):
+        for kind in kinds:
             table = {}
             for r in profile[kind]:
                 table.setdefault(r["batch_size"], {}).setdefault(r["context"], {})[
@@ -143,6 +146,9 @@ class CostModel:
                 (min(r[f] for r in profile[kind]), max(r[f] for r in profile[kind]))
                 for f in ("batch_size", "context", "length")
             ]
+
+    def max_profiled_batch(self, kind):
+        return self._knots[kind][0][-1]
 
     @staticmethod
     def executed_positions_for_grid(positions, grid):

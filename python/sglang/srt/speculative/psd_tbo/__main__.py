@@ -23,6 +23,8 @@ def parse_args(argv=None):
         "--draft-cut", choices=("off", "on"), default="off",
         help="Enable bounded post-backbone DFlash draft cut.",
     )
+    parser.add_argument("--tail-merge", action="store_true",
+                        help="Allow the chain DFlash TBO target to merge undersized verify lanes")
     parser.add_argument("--draft-head", choices=("torch", "fused"),
                         help="Vocabulary reduction for remote DFlash drafting (chain TBO defaults to fused)")
     parser.add_argument("--profile-temperature", type=float, default=0.0,
@@ -240,6 +242,9 @@ def parse_args(argv=None):
         args.async_overlap = "off"
     elif not supports_async_overlap and args.async_overlap is not None:
         parser.error("--async_overlap requires optimized TP1/TP2 chain DFlash psd_tbo "
+                     "with --verify-cut auto, CUDA graphs and resident target KV")
+    if args.tail_merge and (args.role != "target" or not supports_async_overlap):
+        parser.error("--tail-merge requires an optimized TP1/TP2 chain DFlash psd_tbo target "
                      "with --verify-cut auto, CUDA graphs and resident target KV")
     if args.draft_cut == "on":
         if (not supports_async_overlap or args.block_size != 16

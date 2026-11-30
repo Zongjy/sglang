@@ -18,6 +18,7 @@ from .dcut import CostModel
 from .draft_cut import BoundedDraftCut
 from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
 from .model import TargetExecutor
+from .tail_merge import TailLane, choose_tail_merge
 from .transport import MAX_PACKET_BYTES, tensor_bytes
 
 
@@ -211,6 +212,8 @@ class TwoMicroBatchScheduler:
         split = (executor.request_count + lane_count - 1) // lane_count
         self.free = [list(range(i * split, min((i + 1) * split, executor.request_count)))
                      for i in range(lane_count)]
+        self.tail_merge_enabled = getattr(args, "tail_merge", False) in (True, "on")
+        self._tail_slot_width = split
         self.members = {}
         allocator = getattr(executor.runner, "token_to_kv_pool_allocator", None)
         self.kv_token_capacity = (
@@ -336,6 +339,14 @@ class TwoMicroBatchScheduler:
                                download_ms=0., download_ms_samples=0)
                     for phase in ("prefill", "decode")},
         )
+        if getattr(self, "tail_merge_enabled", False):
+            self._tail_merge_state = "paired"
+            self._tail_merge_armed = False
+            self._tail_merge_last_sizes = None
+            self._tail_pending_rpc = None
+            self._tail_paired_rpc = [None, None]
+            self._tail_merge_choice = None
+            self.stats["tail_merge"] = dict(merges=0, restores=0, last_merge=None)
         self.activity_time = time.monotonic()
         self.peak_active_requests = 0
         self.peak_kv_reserved_tokens = 0
@@ -457,6 +468,7 @@ class TwoMicroBatchScheduler:
             )
             self.stats["draft_rpc_wall_overlap_steps"] += int(overlap_ns > 0)
             self.stats["draft_rpc_wall_overlap_ms"] += overlap_ns / 1e6
+        duration = 0.0
         if "cut_decision" in response:
             start, end = response["cut_plan_start_ns"], response["cut_plan_end_ns"]
             duration = (end - start) / 1e6
@@ -467,6 +479,12 @@ class TwoMicroBatchScheduler:
                 max(0, min(end, stop) - max(start, begin)) / 1e6
                 for begin, stop in self.pending_verifies
             )
+        if getattr(self, "_tail_pending_rpc", None) is not None:
+            if not self.pending_had_prefill:
+                self._tail_paired_rpc[lane] = (
+                    self._tail_pending_rpc, draft_service_ms, duration
+                )
+            self._tail_pending_rpc = None
         self.pending_verifies = []
         choices, self.pending_choices = self.pending_choices, []
         # Update the VC cost model using full proposals.
@@ -504,6 +522,139 @@ class TwoMicroBatchScheduler:
         batch = self.batches[lane]
         size = len(batch["ids"])
         return size, sum(batch["prefix"]) / size, sum(batch["packet"]["counts"]) / size
+
+    def _tail_lane(self, lane, peer_size):
+        size, context, committed = self.draft_geometry(lane)
+        batch = self.batches[lane]
+        advancement = verify = 0.0
+        remaining = 0
+        for slot, output in zip(batch["ids"], batch["output"]):
+            request = self.members[slot]
+            left = max(0, request["limit"] - len(output))
+            rounds = max(1, request["verify_ct"])
+            advancement += min(left, 1 + request["correct"] / rounds)
+            verify += min(left, max(1, request["kept"] / rounds))
+            remaining += left
+        sample = self._tail_paired_rpc[lane]
+        if sample is not None and sample[0] == (size, peer_size):
+            _, rpc_ms, cut_ms = sample
+        else:
+            rpc_ms, cut_ms = None, 0.0
+        return TailLane(
+            batch_size=size,
+            context=context,
+            draft_context_tokens=committed,
+            verify_tokens=verify / size,
+            expected_advance=advancement,
+            remaining_tokens=remaining,
+            paired_rpc_ms=rpc_ms,
+            cut_ms=cut_ms,
+        )
+
+    def _tail_merge_sizes(self):
+        left, right = self.batches
+        if left is None or right is None:
+            return None
+        sizes = len(left["ids"]), len(right["ids"])
+        if sum(sizes) > min(self.args.microbatch, self._tail_slot_width):
+            return None
+        if not all(left["packet"]["starts"]) or not all(right["packet"]["starts"]):
+            return None
+        if packet_bytes(left) + packet_bytes(right) > MAX_PACKET_BYTES:
+            return None
+        return sizes
+
+    def _tail_quiescent(self):
+        return (
+            self.pending_lane is None
+            and self.future is None
+            and all(ready is None for ready in self.ready)
+            and self.deferred_handoff is None
+            and self.aux_gate is None
+        )
+
+    def _restore_tail_lanes(self):
+        batch = self.batches[0]
+        if batch is not None:
+            home = [[], []]
+            for index, slot in enumerate(batch["ids"]):
+                home[slot // self._tail_slot_width].append(index)
+            self.batches = [select_batch(batch, indices) for indices in home]
+        self.turn = 0
+        self._tail_merge_state = "paired"
+        self._tail_merge_last_sizes = None
+        self.stats["tail_merge"]["restores"] += 1
+
+    def maybe_merge_tail(self):
+        if not getattr(self, "tail_merge_enabled", False):
+            return False
+        state = self._tail_merge_state
+        if state == "paired" and (not self._tail_merge_armed or self.cost is None):
+            return False
+        waiting = any(request["rid"] not in self.cancelled for request in self.waiting)
+
+        if state == "merged":
+            if not self.members:
+                self._tail_merge_state = "paired"
+                self._tail_merge_last_sizes = None
+                return True
+            if not waiting:
+                return False
+            self._tail_merge_state = "split_pending"
+            state = "split_pending"
+
+        if state == "merge_pending" and (waiting or self.cancelled):
+            self._tail_merge_state = "paired"
+            self._tail_merge_choice = None
+            self._tail_merge_last_sizes = None
+            return True
+
+        if state == "paired":
+            if waiting or self.cancelled or self.deferred_handoff is not None:
+                return False
+            sizes = self._tail_merge_sizes()
+            if sizes is None or sizes == self._tail_merge_last_sizes:
+                return False
+            self._tail_merge_last_sizes = sizes
+            choice = None
+            if self.rank == 0:
+                choice = choose_tail_merge(
+                    self.cost, self._tail_lane(0, sizes[1]), self._tail_lane(1, sizes[0])
+                )
+            choice = shared(choice, self.rank)
+            if choice is None:
+                return False
+            self._tail_merge_choice = choice
+            self._tail_merge_state = "merge_pending"
+            state = "merge_pending"
+
+        # Keep accepting RPCs and verifying ready packets, but pause dispatch
+        # and admission until there is no prepared layout tied to either lane.
+        progressed = self.deferred_handoff is not None
+        if progressed:
+            self.finish_handoff(dispatch=False)
+        if not self._tail_quiescent():
+            return progressed
+
+        if state == "split_pending":
+            self._restore_tail_lanes()
+            return True
+
+        choice, self._tail_merge_choice = self._tail_merge_choice, None
+        sizes = self._tail_merge_sizes()
+        self._tail_merge_state = "paired"
+        if sizes is None:
+            return True
+        self.batches = [merge_batches(*self.batches), None]
+        self.turn = 0
+        self._tail_merge_state = "merged"
+        self._tail_merge_armed = False
+        stats = self.stats["tail_merge"]
+        stats["merges"] += 1
+        stats["last_merge"] = dict(
+            choice=choice, decision_batch_sizes=self._tail_merge_last_sizes, batch_sizes=sizes
+        )
+        return True
 
     def kv_reservation(self, request):
         # Reserve each request's possible lifetime KV, including the verify
@@ -627,14 +778,16 @@ class TwoMicroBatchScheduler:
                 request["draft_cut_reference_keep"] = length - 1
 
     def dispatch(self):
-        if self.pending_lane is not None or getattr(self, "deferred_handoff", None):
+        state = getattr(self, "_tail_merge_state", "paired")
+        if (self.pending_lane is not None or getattr(self, "deferred_handoff", None)
+                or state in ("merge_pending", "split_pending")):
             return False
         for lane in self.lane_order():
             batch = self.batches[lane]
             if batch is None or self.ready[lane] is not None:
                 continue
             # Fill this lane while its accumulated context still fits the budget.
-            if self.free[lane] and self.can_admit_next(lane):
+            if state == "paired" and self.free[lane] and self.can_admit_next(lane):
                 if self.prefill_fits(lane):
                     continue
                 self.stats["packet_budget_dispatches"] += 1
@@ -650,6 +803,10 @@ class TwoMicroBatchScheduler:
             if self.rank == 0:
                 peer_lane = 1 - lane
                 paired = self.ready[peer_lane] is not None
+                if getattr(self, "tail_merge_enabled", False) and paired and all(packet["starts"]):
+                    self._tail_pending_rpc = (
+                        len(batch["ids"]), len(self.batches[peer_lane]["ids"])
+                    )
                 self._plan_draft_cut(lane, batch, packet, paired=paired)
                 plan = None
                 if self.cost is not None and paired:
@@ -687,6 +844,9 @@ class TwoMicroBatchScheduler:
             return
         self.record_activity()
         keep = []
+        state_is_merged = getattr(self, "_tail_merge_state", "paired") in (
+            "merged", "split_pending"
+        )
         for i, slot in enumerate(batch["ids"]):
             request = self.members[slot]
             cancelled = request["rid"] in self.cancelled
@@ -706,7 +866,8 @@ class TwoMicroBatchScheduler:
                 self.release_slots.append(slot)
                 self.kv_reserved_tokens -= self.kv_reservations.pop(slot, 0)
                 del self.members[slot]
-                self.free[lane].append(slot)
+                home = slot // self._tail_slot_width if state_is_merged else lane
+                self.free[home].append(slot)
             else:
                 keep.append(i)
         if len(keep) == len(batch["ids"]) and all(
@@ -765,6 +926,8 @@ class TwoMicroBatchScheduler:
             )
 
     def prefill(self):
+        if getattr(self, "_tail_merge_state", "paired") != "paired":
+            return False
         self.waiting = deque(r for r in self.waiting if r["rid"] not in self.cancelled)
         self.cancelled.intersection_update(r["rid"] for r in self.members.values())
         if not self.can_admit_next():
@@ -808,6 +971,12 @@ class TwoMicroBatchScheduler:
             self.peak_kv_reserved_tokens, self.kv_reserved_tokens
         )
         self.peak_active_requests = max(self.peak_active_requests, len(self.members))
+        if (
+            getattr(self, "tail_merge_enabled", False)
+            and len(self.members) == self.executor.request_count
+        ):
+            self._tail_merge_armed = True
+            self._tail_merge_last_sizes = None
         if self.pending_lane is not None:
             self.pending_had_prefill = True
         sampling = [r.get("sampling") for r in requests]
@@ -1219,7 +1388,8 @@ def engine_main(rank, args, commands, events):
                 scheduler.controls(messages)
                 if scheduler.stopping:
                     break
-                progress = scheduler.dispatch()
+                progress = scheduler.maybe_merge_tail()
+                progress = scheduler.dispatch() or progress
                 progress = scheduler.prefill() or progress
                 progress = scheduler.dispatch() or progress
                 progress = scheduler.verify() or progress

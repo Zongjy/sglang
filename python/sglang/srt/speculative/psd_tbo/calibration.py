@@ -33,6 +33,7 @@ def calibrate(executor, client, args, rank, shared):
         args.execution_mode == "psd_tbo" and getattr(args, "draft_algorithm", "dflash") == "dflash"
         and not getattr(args, "tree_budget", 0)
     )
+    tail_merge = getattr(args, "tail_merge", False)
     head = getattr(args, "draft_head", "torch")
     temperature = getattr(args, "profile_temperature", 0.0)
     top_p = getattr(args, "profile_top_p", 1.0)
@@ -64,6 +65,8 @@ def calibrate(executor, client, args, rank, shared):
                 raise ValueError(
                     f"cost profile draft head or sampling mismatch: {measured!r} != {requested!r}"
                 )
+        if tail_merge and not profile.get("serial_verify"):
+            raise ValueError("tail merge requires standalone verify samples (serial_verify) in the cost profile")
         CostModel(profile)
         return profile
     if getattr(args, "tree_budget", 0):
@@ -131,6 +134,8 @@ def calibrate(executor, client, args, rank, shared):
     )
     if chain_dflash:
         profile.update(draft_head=head, profile_temperature=temperature, profile_top_p=top_p)
+    if tail_merge:
+        profile["serial_verify"] = []
     sizes = sorted(
         {args.microbatch}
         | {2**i for i in range(args.microbatch.bit_length()) if 2**i <= args.microbatch}
@@ -226,6 +231,17 @@ def calibrate(executor, client, args, rank, shared):
         for bs in active_sizes:
             ids = list(range(bs))
 
+            def run_verify(keep):
+                scratch = dict(
+                    ids=ids,
+                    prefix=[context] * bs,
+                    bonus=bonus[:bs],
+                    output=[[int(t)] for t in bonus[:bs].cpu().tolist()],
+                )
+                if sample is not None:
+                    scratch["sampling"] = [sample] * bs
+                return executor.verify(scratch, [keep] * bs, proposed[:bs])
+
             def step(keep, committed, *, refresh=False, branches=None):
                 tensors = dict(
                     features=tail[:bs, -committed:]
@@ -259,17 +275,7 @@ def calibrate(executor, client, args, rank, shared):
                 if pre_draft:
                     spine = proposed[:bs]
                 future = submit(packet, tensors, spine, branches) if rank == 0 else None
-                result = None
-                if keep is not None:
-                    scratch = dict(
-                        ids=ids,
-                        prefix=[context] * bs,
-                        bonus=bonus[:bs],
-                        output=[[int(t)] for t in bonus[:bs].cpu().tolist()],
-                    )
-                    if sample is not None:
-                        scratch["sampling"] = [sample] * bs
-                    result = executor.verify(scratch, [keep] * bs, proposed[:bs])
+                result = run_verify(keep) if keep is not None else None
                 timings = None
                 if rank == 0:
                     response, _ = future.result()
@@ -307,6 +313,16 @@ def calibrate(executor, client, args, rank, shared):
                             measured_row(bs, context, positions / bs, verify_samples)
                         )
                         profile["overlap_draft"].append(rpc_row)
+                        if tail_merge:
+                            # The paired samples have drained their RPCs. Replay
+                            # the identical graph points without a draft in flight.
+                            serial_samples = [
+                                run_verify(keep)["verify_wall_ms"]
+                                for _ in range(args.auto_profile_samples + 1)
+                            ][1:]
+                            profile["serial_verify"].append(
+                                measured_row(bs, context, positions / bs, serial_samples)
+                            )
                     if branch_table is not None:
                         branch_table["overlap_draft"].append(rpc_row)
                 for committed in commit_lengths:
