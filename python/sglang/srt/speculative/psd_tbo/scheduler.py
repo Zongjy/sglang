@@ -212,7 +212,6 @@ class TwoMicroBatchScheduler:
         split = (executor.request_count + lane_count - 1) // lane_count
         self.free = [list(range(i * split, min((i + 1) * split, executor.request_count)))
                      for i in range(lane_count)]
-        self.tail_merge_enabled = getattr(args, "tail_merge", False) in (True, "on")
         self._tail_slot_width = split
         self.members = {}
         allocator = getattr(executor.runner, "token_to_kv_pool_allocator", None)
@@ -226,6 +225,8 @@ class TwoMicroBatchScheduler:
         self.waiting = deque()
         self.cancelled = set()
         self.async_overlap = getattr(args, "async_overlap", None)
+        # Both auxiliary scheduling modes support the same tail policy.
+        self.tail_merge_enabled = self.async_overlap is not None
         self.aux_gate = None
         self.deferred_handoff = None
         self.handoff_stream = torch.cuda.Stream(device=executor.device) if self.async_overlap == "on" else None
@@ -1239,8 +1240,9 @@ class TwoMicroBatchScheduler:
                     wait_ms = self.aux_gate.peer_wait_ms if getattr(self, "aux_gate", None) else 0.0
                     if wait_ms:
                         self.stats["aux_target_wait_ms"] += wait_ms
+                    isolated = self.tail_merge_enabled and self.pending_lane is None
                     self.cost.observe(
-                        "verify",
+                        "serial_verify" if isolated else "verify",
                         len(batch["ids"]),
                         context,
                         result["verify_graph_tokens"] / len(batch["ids"]),

@@ -178,8 +178,6 @@ def parse_args(argv=None, *, allow_unknown=False):
     what.add_argument("--async_overlap", "--async-overlap", type=split, nargs="?",
                       const=("on",), metavar="MODE[,MODE]",
                       help="DFlash TBO with verify cut auxiliary scheduling: off (default), on, or off,on")
-    what.add_argument("--tail-merge", action="store_true",
-                      help="Enable tail merging for DFlash TBO with automatic verify cut")
     what.add_argument("--tbo-verify-cut-objective", choices=["period"],
                       help="Compatibility flag: remote chain TBO verify cut uses G/max(V,D) by default")
     what.add_argument("--psd-draft-head", choices=("torch", "fused"),
@@ -556,7 +554,6 @@ def launcher_for(args, options):
         auto_profile_samples=args.auto_profile_samples,
         auto_overlap_margin=args.auto_overlap_margin,
         psd_cost_profile=args.psd_cost_profile,
-        tail_merge=args.tail_merge,
         pre_draft_branches=args.pre_draft_branches,
         sbo_spectre_retry_fail_ratio=args.sbo_spectre_retry_fail_ratio,
         sbo_spectre_retry_min_count=args.sbo_spectre_retry_min_count,
@@ -887,11 +884,6 @@ def cli_values(options):
     return result
 
 
-def check_tail_merge_profile(path):
-    if not json.loads(path.read_text()).get("serial_verify"):
-        raise ValueError(f"Cost profile lacks standalone verify samples (serial_verify): {path}")
-
-
 def check_profiles(args, methods):
     if any(m.engine == "sglang" and m.draft_algorithm == "dflash"
            and "--speculative-dflash-verify-cut-mode" in m.args for m in methods):
@@ -904,11 +896,8 @@ def check_profiles(args, methods):
         settings = settings_for(run, method)
         for concurrency in args.concurrency:
             path = launch.cost_profile_path(method, settings, concurrency)
-            if path is not None:
-                if not path.is_file():
-                    raise FileNotFoundError(f"Missing cost profile: {path}; run profile --config CONFIG first")
-                if launch.tail_merge_enabled(method, settings):
-                    check_tail_merge_profile(path)
+            if path is not None and not path.is_file():
+                raise FileNotFoundError(f"Missing cost profile: {path}; run profile --config CONFIG first")
 
 
 def profile_psd(args, *, reuse):
@@ -947,8 +936,6 @@ def profile_psd(args, *, reuse):
         if path.exists():
             if not reuse:
                 raise FileExistsError(f"Cost profile exists: {path}; use --reuse or choose another path")
-            if launch.tail_merge_enabled(method, settings):
-                check_tail_merge_profile(path)
             print(f"Reusing remote profile: {path}", flush=True)
             continue
         work = path.with_suffix(".profile")

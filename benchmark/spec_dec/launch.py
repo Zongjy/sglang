@@ -76,7 +76,6 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     auto_profile_samples: int = 3
     auto_overlap_margin: float = 1.0
     psd_cost_profile: Path | None = None
-    tail_merge: bool = False
     pre_draft_branches: int | str = "auto"
     sbo_spectre_retry_fail_ratio: str = "auto"
     sbo_spectre_retry_min_count: int = 4
@@ -174,11 +173,6 @@ def uses_psd_cost_profile(method, pre_draft_branches="auto"):
             and method.args[method.args.index("--verify-cut") + 1] == "auto")
 
 
-def tail_merge_enabled(method, settings):
-    return (settings.tail_merge and uses_chain_dflash(method)
-            and uses_psd_cost_profile(method, settings.pre_draft_branches))
-
-
 def cost_profile_method(method):
     """Bind the VC profile independently of auxiliary scheduling and draft cutting."""
     args = list(method.args)
@@ -202,18 +196,10 @@ def cost_profile_path(method, settings, concurrency):
         if uses_chain_dflash(method) and settings.temperature >= 1e-6:
             sampling_suffix = f"_target_t{settings.temperature}_p{settings.top_p}"
         fields = dict(concurrency=concurrency, draft_head_suffix=head_suffix, sampling_suffix=sampling_suffix)
-        tail_merge = tail_merge_enabled(method, settings)
-
-        def candidate(method_label):
-            path = Path(template.format(method=method_label, **fields)).expanduser()
-            if tail_merge:
-                path = path.with_stem(f"{path.stem}_tail_merge")
-            return path.resolve()
-
-        path = candidate(label)
+        path = Path(template.format(method=label, **fields)).expanduser().resolve()
         if path.exists():
             return path
-        old_path = candidate(legacy_label(label))
+        old_path = Path(template.format(method=legacy_label(label), **fields)).expanduser().resolve()
         return old_path if old_path.is_file() else path
     except (KeyError, ValueError) as error:
         raise ValueError(
@@ -438,7 +424,6 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         str(settings.startup_timeout),
         *worker_args,
         *(("--draft-head", head) if head is not None else ()),
-        *(("--tail-merge",) if role == "target" and tail_merge_enabled(method, settings) else ()),
         "--auto-profile-contexts",
         ",".join(map(str, settings.auto_profile_contexts)),
         "--auto-profile-samples",

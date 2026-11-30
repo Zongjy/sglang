@@ -33,7 +33,7 @@ def calibrate(executor, client, args, rank, shared):
         args.execution_mode == "psd_tbo" and getattr(args, "draft_algorithm", "dflash") == "dflash"
         and not getattr(args, "tree_budget", 0)
     )
-    tail_merge = getattr(args, "tail_merge", False)
+    measure_serial = chain_dflash and getattr(args, "async_overlap", None) is not None
     head = getattr(args, "draft_head", "torch")
     temperature = getattr(args, "profile_temperature", 0.0)
     top_p = getattr(args, "profile_top_p", 1.0)
@@ -65,8 +65,6 @@ def calibrate(executor, client, args, rank, shared):
                 raise ValueError(
                     f"cost profile draft head or sampling mismatch: {measured!r} != {requested!r}"
                 )
-        if tail_merge and not profile.get("serial_verify"):
-            raise ValueError("tail merge requires standalone verify samples (serial_verify) in the cost profile")
         CostModel(profile)
         return profile
     if getattr(args, "tree_budget", 0):
@@ -134,7 +132,7 @@ def calibrate(executor, client, args, rank, shared):
     )
     if chain_dflash:
         profile.update(draft_head=head, profile_temperature=temperature, profile_top_p=top_p)
-    if tail_merge:
+    if measure_serial:
         profile["serial_verify"] = []
     sizes = sorted(
         {args.microbatch}
@@ -313,7 +311,7 @@ def calibrate(executor, client, args, rank, shared):
                             measured_row(bs, context, positions / bs, verify_samples)
                         )
                         profile["overlap_draft"].append(rpc_row)
-                        if tail_merge:
+                        if measure_serial:
                             # The paired samples have drained their RPCs. Replay
                             # the identical graph points without a draft in flight.
                             serial_samples = [

@@ -147,6 +147,12 @@ class CostModel:
                 for f in ("batch_size", "context", "length")
             ]
 
+        if "serial_verify" not in profile:
+            # Seed unmeasured serial costs from the same verify graph grid.
+            # Timing feedback remains separate for the two execution modes.
+            for lookup in (self._tables, self._knots, self._buckets, self._bounds):
+                lookup["serial_verify"] = lookup["verify"]
+
     def max_profiled_batch(self, kind):
         return self._knots[kind][0][-1]
 

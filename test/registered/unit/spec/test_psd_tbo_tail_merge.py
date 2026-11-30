@@ -55,6 +55,19 @@ def test_tail_merge_skips_batches_without_serial_profile_coverage():
     assert choose_tail_merge(cost_model(), left, right) is None
 
 
+def test_existing_profile_seeds_serial_costs_and_learns_them_separately():
+    profile = cost_model().profile.copy()
+    profile["verify"] = profile["verify"] + profile.pop("serial_verify")
+    cost = CostModel(profile)
+    left = TailLane(8, 512, 4, 3, 12, 192)
+    right = TailLane(8, 512, 4, 1, 8, 192)
+    assert choose_tail_merge(cost, left, right)["serial_ms"] == 12
+
+    cost.observe("serial_verify", 16, 512, 2, 6)
+    assert cost.predict("serial_verify", 16, 512, 2) < 7
+    assert cost.predict("verify", 16, 512, 2) == 7
+
+
 def test_tail_scheduler_drains_and_restores_lane_ownership(monkeypatch):
     from collections import deque
     from types import SimpleNamespace
