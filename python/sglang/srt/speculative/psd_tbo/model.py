@@ -541,7 +541,8 @@ class RemoteDraftExecutor(NativeExecutor):
             self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
             self.sbo_spectre_draft = SboSpectreDraftRunner(self)
             return
-        fused = getattr(args, "draft_head", "torch") == "fused"
+        default_head = "fused" if args.execution_mode == "psd_tbo" else "torch"
+        fused = getattr(args, "draft_head", default_head) == "fused"
         self.draft_head = DraftHead(self.head, self.window, args.microbatch, fused=fused)
         self.bounded_head = None
         self.bounded_graph = None
@@ -961,6 +962,7 @@ class RemoteDSparkDraftExecutor(RemoteDraftExecutor):
 class TargetExecutor(NativeExecutor):
     def __init__(self, args, rank):
         super().__init__(args, draft=False, rank=rank)
+        self.target_sampling_generator = None
         self.execution_optimized = os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
         if self.execution_optimized:
             from .execution import VerifyWorkspace
@@ -1006,7 +1008,124 @@ class TargetExecutor(NativeExecutor):
             8 if draft_algorithm(self) not in ("dflash", "dspark") else 0
         )
 
-    def prefill(self, ids, prompts):
+    def _sample_predictions(self, logits, sampling, counts):
+        if sampling is None:
+            return logits.argmax(-1)
+
+        from sglang.srt.distributed import get_tp_group
+
+        # Draw once so that every TP rank commits an identical prefix and bonus.
+        group = get_tp_group()
+        if group.is_first_rank:
+            predictions = self._sample_target_rows(logits, sampling, counts)
+        else:
+            predictions = torch.empty(
+                logits.shape[0], dtype=torch.int64, device=logits.device
+            )
+        return group.broadcast(predictions)
+
+    def _sample_target_rows(self, logits, sampling, counts):
+        from flashinfer.sampling import (
+            min_p_sampling_from_probs,
+            sampling_from_probs,
+            softmax,
+            top_k_renorm_probs,
+            top_k_top_p_sampling_from_probs,
+            top_p_renorm_probs,
+        )
+
+        if len(sampling) != len(counts) or sum(counts) != logits.shape[0]:
+            raise ValueError("target sampling does not match the compact logits")
+
+        vocab = logits.shape[-1]
+        groups = {"pure": [], "joint": [], "min_p": []}
+        offset = 0
+        sampled_count = 0
+        for params, count in zip(sampling, counts):
+            start = offset
+            offset += count
+            if params is None or count == 0:
+                continue
+            temperature, top_k, top_p, min_p = params
+            if temperature <= 0 or top_k == 1:
+                continue
+            top_k = min(top_k, vocab) if top_k > 0 else vocab
+            mode = "pure"
+            if min_p > 0:
+                mode = "min_p"
+            elif top_k < vocab or top_p < 1:
+                mode = "joint"
+            groups[mode].append((start, count, temperature, top_k, top_p, min_p))
+            sampled_count += count
+
+        if sampled_count == 0:
+            return logits.argmax(-1)
+        if self.target_sampling_generator is None:
+            # A distinct generator keeps target draws independent of proposals.
+            self.target_sampling_generator = torch.Generator(
+                device=logits.device
+            ).manual_seed(0x5053445F54415247)
+
+        def copy_to_device(values, dtype):
+            # The target forward may still be running on the current stream.
+            host = torch.tensor(values, dtype=dtype, device="cpu", pin_memory=True)
+            return host.to(logits.device, non_blocking=True)
+
+        def row_parameter(values, group_counts, dtype):
+            if all(value == values[0] for value in values):
+                return values[0]
+            expanded = [
+                value for value, count in zip(values, group_counts) for _ in range(count)
+            ]
+            return copy_to_device(expanded, dtype)
+
+        predictions = (
+            logits.argmax(-1)
+            if sampled_count < offset
+            else torch.empty(offset, dtype=torch.int64, device=logits.device)
+        )
+        for mode, items in groups.items():
+            if not items:
+                continue
+            starts, group_counts, temperatures, top_ks, top_ps, min_ps = zip(*items)
+            indices = None
+            selected = logits
+            if sum(group_counts) != offset:
+                rows = [
+                    row
+                    for start, count in zip(starts, group_counts)
+                    for row in range(start, start + count)
+                ]
+                indices = copy_to_device(rows, torch.int64)
+                selected = logits.index_select(0, indices)
+
+            temperature = row_parameter(temperatures, group_counts, torch.float32)
+            probs = softmax(selected, temperature=temperature)
+            if mode == "pure":
+                tokens = sampling_from_probs(
+                    probs, generator=self.target_sampling_generator
+                )
+            else:
+                top_k = row_parameter(top_ks, group_counts, torch.int32)
+                top_p = row_parameter(top_ps, group_counts, torch.float32)
+                if mode == "min_p":
+                    # Match the native sampler's filter order for min-p requests.
+                    probs = top_p_renorm_probs(top_k_renorm_probs(probs, top_k), top_p)
+                    min_p = row_parameter(min_ps, group_counts, torch.float32)
+                    tokens = min_p_sampling_from_probs(
+                        probs, min_p, generator=self.target_sampling_generator
+                    )
+                else:
+                    tokens = top_k_top_p_sampling_from_probs(
+                        probs, top_k, top_p, filter_apply_order="joint",
+                        generator=self.target_sampling_generator,
+                    )
+            if indices is None:
+                return tokens.long()
+            predictions.index_copy_(0, indices, tokens.long())
+        return predictions
+
+    def prefill(self, ids, prompts, *, sampling=None):
         self.release(ids)
         counts = [len(p) for p in prompts]
         tokens = torch.tensor(
@@ -1015,7 +1134,9 @@ class TargetExecutor(NativeExecutor):
         out = self.forward(
             ids=ids, starts=[0] * len(ids), counts=counts, tokens=tokens, prefill=True
         )
-        bonus = out.next_token_logits.argmax(-1)
+        bonus = self._sample_predictions(
+            out.next_token_logits, sampling, [1] * len(ids) if sampling else None
+        )
         if bonus.numel() != len(ids) or (
             getattr(self, "capture_target_features", True) and out.hidden_states is None
         ):
@@ -1117,7 +1238,7 @@ class TargetExecutor(NativeExecutor):
         ar_draft = draft_algorithm(self) not in ("dflash", "dspark")
         commits, generated, bonus, features, inputs, boundary = workspace.finish(
             candidates,
-            out.next_token_logits.argmax(-1),
+            self._sample_predictions(out.next_token_logits, lane.get("sampling"), keep),
             lane["bonus"],
             out.hidden_states,
             keep,
@@ -1137,7 +1258,9 @@ class TargetExecutor(NativeExecutor):
         out = self.forward(
             ids=lane["ids"], starts=lane["prefix"], counts=keep, tokens=tokens
         )
-        predictions = out.next_token_logits.argmax(-1).cpu().tolist()
+        predictions = self._sample_predictions(
+            out.next_token_logits, lane.get("sampling"), keep
+        ).cpu().tolist()
         candidate_list = candidates.cpu().tolist()
         commits, next_bonus, features, boundary = [], [], [], []
         offset = 0

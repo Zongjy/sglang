@@ -29,6 +29,14 @@ def fitting_sizes(sizes, context, window, capacity):
 
 
 def calibrate(executor, client, args, rank, shared):
+    chain_dflash = (
+        args.execution_mode == "psd_tbo" and getattr(args, "draft_algorithm", "dflash") == "dflash"
+        and not getattr(args, "tree_budget", 0)
+    )
+    head = getattr(args, "draft_head", "torch")
+    temperature = getattr(args, "profile_temperature", 0.0)
+    top_p = getattr(args, "profile_top_p", 1.0)
+    sample = (temperature, 0, top_p, 0.0) if temperature >= 1e-6 else None
     if getattr(args, "cost_profile", None):
         from pathlib import Path
 
@@ -45,6 +53,17 @@ def calibrate(executor, client, args, rank, shared):
         for key, value in expected.items():
             if profile.get(key) != value:
                 raise ValueError(f"cost profile {key} mismatch: {profile.get(key)!r} != {value!r}")
+        if chain_dflash:
+            measured = (
+                profile.get("draft_head", "torch"),
+                profile.get("profile_temperature", 0.0),
+                profile.get("profile_top_p", 1.0),
+            )
+            requested = (head, temperature, top_p)
+            if measured != requested:
+                raise ValueError(
+                    f"cost profile draft head or sampling mismatch: {measured!r} != {requested!r}"
+                )
         CostModel(profile)
         return profile
     if getattr(args, "tree_budget", 0):
@@ -110,6 +129,8 @@ def calibrate(executor, client, args, rank, shared):
         samples=args.auto_profile_samples,
         skipped_shapes=[],
     )
+    if chain_dflash:
+        profile.update(draft_head=head, profile_temperature=temperature, profile_top_p=top_p)
     sizes = sorted(
         {args.microbatch}
         | {2**i for i in range(args.microbatch.bit_length()) if 2**i <= args.microbatch}
@@ -180,7 +201,8 @@ def calibrate(executor, client, args, rank, shared):
         ]
         for first in range(0, context_batch, chunk_size):
             ids = list(range(first, min(context_batch, first + chunk_size)))
-            batch = executor.prefill(ids, [prompt] * len(ids))
+            options = {"sampling": [sample] * len(ids)} if sample is not None else {}
+            batch = executor.prefill(ids, [prompt] * len(ids), **options)
             packet = dict(batch["packet"], op="draft")
             payload = None
             if rank == 0:
@@ -245,6 +267,8 @@ def calibrate(executor, client, args, rank, shared):
                         bonus=bonus[:bs],
                         output=[[int(t)] for t in bonus[:bs].cpu().tolist()],
                     )
+                    if sample is not None:
+                        scratch["sampling"] = [sample] * bs
                     result = executor.verify(scratch, [keep] * bs, proposed[:bs])
                 timings = None
                 if rank == 0:

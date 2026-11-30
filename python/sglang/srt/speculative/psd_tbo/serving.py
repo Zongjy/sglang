@@ -13,6 +13,24 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .cuda_graph import execution_config
 
 
+def sampling_options(params):
+    temperature = params.get("temperature", 0)
+    top_k = params.get("top_k", -1)
+    top_p = params.get("top_p", 1)
+    min_p = params.get("min_p", 0)
+    if type(temperature) not in (float, int) or not 0 <= temperature <= 3.4028234663852886e38:
+        raise HTTPException(400, "temperature must be finite and nonnegative in FP32")
+    if type(top_k) is not int or not -1 <= top_k <= 2**31 - 1:
+        raise HTTPException(400, "top_k must be -1, zero, or a positive int32")
+    if type(top_p) not in (float, int) or not 0 < top_p <= 1:
+        raise HTTPException(400, "top_p must be in (0, 1]")
+    if type(min_p) not in (float, int) or not 0 <= min_p <= 1:
+        raise HTTPException(400, "min_p must be in [0, 1]")
+    if temperature < 1e-6 or top_k == 1:
+        return None
+    return (float(temperature), max(0, top_k), float(top_p), float(min_p))
+
+
 class Frontend:
     def __init__(self, args, tokenizer, commands, events, processes):
         self.args, self.tokenizer, self.commands, self.events, self.processes = (
@@ -129,11 +147,15 @@ class Frontend:
                     400, "text and a supported positive max_new_tokens are required"
                 )
             ignore_eos = params.get("ignore_eos", True)
-            if params.get("temperature", 0) != 0 or not isinstance(ignore_eos, bool):
-                raise HTTPException(
-                    400,
-                    "this PSD endpoint supports temperature=0 and a boolean ignore_eos",
-                )
+            if not isinstance(ignore_eos, bool):
+                raise HTTPException(400, "ignore_eos must be a boolean")
+            sampling = sampling_options(params)
+            if sampling is not None and (
+                self.args.execution_mode != "psd_tbo"
+                or self.args.draft_algorithm != "dflash"
+                or self.args.tree_budget
+            ):
+                raise HTTPException(400, "random sampling requires chain DFlash TBO")
             tokens = await asyncio.to_thread(
                 self.tokenizer.encode, body["text"], add_special_tokens=False
             )
@@ -164,6 +186,7 @@ class Frontend:
                     tokens=tokens,
                     limit=limit,
                     ignore_eos=ignore_eos,
+                    sampling=sampling,
                     tpot_slo_ms=slo,
                 )
             )

@@ -810,7 +810,9 @@ class TwoMicroBatchScheduler:
         self.peak_active_requests = max(self.peak_active_requests, len(self.members))
         if self.pending_lane is not None:
             self.pending_had_prefill = True
-        added = self.executor.prefill(slots, [r["tokens"] for r in requests])
+        sampling = [r.get("sampling") for r in requests]
+        options = {"sampling": sampling} if any(sampling) else {}
+        added = self.executor.prefill(slots, [r["tokens"] for r in requests], **options)
         # Emit each new request's first token once; existing requests have not advanced.
         original = self.batches[lane]
         self.batches[lane] = added
@@ -889,6 +891,8 @@ class TwoMicroBatchScheduler:
                 continue
             batch = self.batches[lane]
             response, candidates = self.ready[lane]
+            sampling = [self.members[slot].get("sampling") for slot in batch["ids"]]
+            batch["sampling"] = sampling if any(sampling) else None
             batch["output_limits"] = [
                 self.members[slot]["limit"] for slot in batch["ids"]
             ]

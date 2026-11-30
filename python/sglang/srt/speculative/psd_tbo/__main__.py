@@ -1,6 +1,7 @@
 """Start a target or draft worker for parallel speculative decoding."""
 
 import argparse
+import math
 import os
 
 
@@ -22,8 +23,12 @@ def parse_args(argv=None):
         "--draft-cut", choices=("off", "on"), default="off",
         help="Enable bounded post-backbone DFlash draft cut.",
     )
-    parser.add_argument("--draft-head", choices=("torch", "fused"), default="torch",
-                        help="Vocabulary reduction for remote DFlash drafting")
+    parser.add_argument("--draft-head", choices=("torch", "fused"),
+                        help="Vocabulary reduction for remote DFlash drafting (chain TBO defaults to fused)")
+    parser.add_argument("--profile-temperature", type=float, default=0.0,
+                        help="Nominal temperature for synthetic chain TBO timing probes")
+    parser.add_argument("--profile-top-p", type=float, default=1.0,
+                        help="Nominal target top-p for synthetic chain TBO timing probes")
     parser.add_argument("--target-tp", type=int, default=2)
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
     parser.add_argument("--draft-model")
@@ -58,7 +63,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--async_overlap", "--async-overlap", choices=("off", "on"), nargs="?", const="on",
         help="Overlap auxiliary work around paired DFlash TBO with verify cut. "
-             "Omitting the flag preserves the original schedule for this TP size.",
+             "Defaults to off when auxiliary overlap is supported.",
     )
     parser.add_argument("--verify-cut", choices=["off", "auto"])
     parser.add_argument("--verify-cut-policy", dest="cut_policy",
@@ -210,9 +215,20 @@ def parse_args(argv=None):
     elif args.tree_budget < 0:
         parser.error("tree budget must be nonnegative")
     args.verify_cut = args.verify_cut or "off"
-    if args.draft_head == "fused" and (args.draft_algorithm != "dflash"
-            or args.execution_mode != "psd_tbo" or args.tree_budget):
+    chain_dflash = (
+        args.execution_mode == "psd_tbo" and args.draft_algorithm == "dflash"
+        and not args.tree_budget
+    )
+    if args.draft_head == "fused" and not chain_dflash:
         parser.error("fused draft head requires chain DFlash psd_tbo")
+    if args.draft_head is None:
+        args.draft_head = "fused" if chain_dflash else "torch"
+    if not math.isfinite(args.profile_temperature) or not 0 <= args.profile_temperature <= 3.4028234663852886e38:
+        parser.error("--profile-temperature must be finite and nonnegative in FP32")
+    if not 0 < args.profile_top_p <= 1:
+        parser.error("--profile-top-p must be in (0, 1]")
+    if args.profile_temperature >= 1e-6 and not chain_dflash:
+        parser.error("random sampling calibration requires chain DFlash TBO")
     supports_async_overlap = (
         args.execution_mode == "psd_tbo" and args.verify_cut == "auto" and not args.tree_budget
         and args.draft_algorithm == "dflash" and args.target_tp in (1, 2)
@@ -220,11 +236,9 @@ def parse_args(argv=None):
         and not args.disable_target_cuda_graph
         and os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
     )
-    if supports_async_overlap:
-        # Preserve the original TP2 schedule when no ablation is selected.
-        if args.target_tp == 1 and args.async_overlap is None:
-            args.async_overlap = "off"
-    elif args.async_overlap is not None:
+    if supports_async_overlap and args.async_overlap is None:
+        args.async_overlap = "off"
+    elif not supports_async_overlap and args.async_overlap is not None:
         parser.error("--async_overlap requires optimized TP1/TP2 chain DFlash psd_tbo "
                      "with --verify-cut auto, CUDA graphs and resident target KV")
     if args.draft_cut == "on":

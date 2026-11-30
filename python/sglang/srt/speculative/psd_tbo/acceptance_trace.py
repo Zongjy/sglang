@@ -5,7 +5,6 @@ the scheduler's existing reset-metrics boundary. This is diagnostic I/O, so
 trace-enabled runs should not be compared with production throughput runs.
 """
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,7 +27,7 @@ class AcceptanceTrace:
         self.rows = 0
         self.batches = 0
         self.file.write(json.dumps(dict(
-            type="metadata", schema="psd_acceptance_trace_v1",
+            type="metadata",
             model=args.model, draft_model=args.draft_model,
             window=args.block_size, execution_mode=args.execution_mode,
             verify_cut=args.verify_cut, max_running_requests=args.max_running_requests,
@@ -50,12 +49,7 @@ class AcceptanceTrace:
             start = len(output) - count
             state = request.get("_acceptance_trace")
             if state is None:
-                state = dict(
-                    prompt_sha256=hashlib.sha256(
-                        json.dumps(request["tokens"], separators=(",", ":")).encode()
-                    ).hexdigest(),
-                    first_eos=None,
-                )
+                state = dict(first_eos=None)
                 request["_acceptance_trace"] = state
                 scan_start = 0  # Also inspect the token emitted by prefill.
             else:
@@ -69,7 +63,6 @@ class AcceptanceTrace:
                 raise ValueError("trace confidence width differs from draft window")
             rows.append(dict(
                 type="verify", request_id=request["rid"],
-                prompt_sha256=state["prompt_sha256"],
                 prompt_tokens=len(request["tokens"]),
                 round=request["verify_ct"], step=scheduler.stats["steps"],
                 lane=lane, batch_size=len(batch["ids"]),

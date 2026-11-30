@@ -109,18 +109,25 @@ def test_aux_gate_propagates_remote_failure():
 def test_async_overlap_off_default_and_supported_scope():
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args
 
-    base = ["--role", "target", "--host", "localhost", "--target-tp", "1",
-            "--verify-cut", "auto", "--max-running-requests", "8", "--context-capacity", "512"]
-    assert parse_args(base).async_overlap == "off"
-    assert parse_args(base + ["--async_overlap"]).async_overlap == "on"
-    with pytest.raises(SystemExit):
-        parse_args(base + ["--async_overlap", "legacy"])
-    for mode in ("on", "off"):
-        assert parse_args(base + ["--async_overlap", mode]).async_overlap == mode
-        assert parse_args(base + ["--async_overlap", mode, "--target-tp", "2"]).async_overlap == mode
+    base = ["--role", "target", "--host", "localhost", "--verify-cut", "auto",
+            "--max-running-requests", "8", "--context-capacity", "512"]
+    for tp in ("1", "2"):
+        worker = base + ["--target-tp", tp]
+        assert parse_args(worker).async_overlap == "off"
+        enabled = parse_args(worker + ["--async_overlap"])
+        assert enabled.async_overlap == "on"
+        for mode in ("on", "off"):
+            assert parse_args(worker + ["--async_overlap", mode]).async_overlap == mode
+    for invalid in ("default", "legacy"):
         with pytest.raises(SystemExit):
-            parse_args(base + ["--async_overlap", mode, "--target-tp", "3"])
-    assert parse_args(base + ["--target-tp", "2"]).async_overlap is None
+            parse_args(base + ["--async_overlap", invalid])
+    for unsupported in (["--target-tp", "3"], ["--verify-cut", "off"],
+                        ["--disable-target-cuda-graph"], ["--draft-algorithm", "dspark"]):
+        worker = base + unsupported
+        assert parse_args(worker).async_overlap is None
+        for mode in ("on", "off"):
+            with pytest.raises(SystemExit):
+                parse_args(worker + ["--async_overlap", mode])
 
 
 def test_target_cut_only_uses_drafter_projected_prefixes():
