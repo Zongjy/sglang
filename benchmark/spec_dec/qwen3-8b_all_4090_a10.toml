@@ -1,15 +1,27 @@
-# GPU07-R benchmark. ShareGPT uses 256 measured and 32 held-out full prompts up to 818 tokens.
+# GPU07-R fixed-concurrency serving benchmark with 32 held-out warmup prompts per point.
 [benchmark]
+# Four native methods and four TBO methods.
 methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
+method-labels = [
+    "AR",
+    "dflash",
+    "dflash+verify-cut",
+    "dflash+tbo",
+    "dflash+verify-cut+draft-cut",
+    "dflash+tbo+verify-cut",
+    "dflash+tbo+verify-cut+async_overlap",
+    "dflash+tbo+verify-cut+draft-cut+async_overlap",
+]
 draft-cut = ["off", "on"]
 # Compare both auxiliary schedules for the TP2 target.
 async_overlap = ["off", "on"]
 # Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
 dataset-dir = "dataset/dcut_sharegpt_288"
-datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]
+datasets = ["humaneval", "mbpp", "math500", "gsm8k"]
 concurrency = [32, 64, 96, 128]
-num-requests = 256
+steady-concurrency = true
 request-rate = "saturated"
+num-requests = 512
 repeats = 1
 seed = 1
 
@@ -17,9 +29,13 @@ target-model = "Qwen/Qwen3-8B"
 dflash-model = "z-lab/Qwen3-8B-DFlash-b16"
 dflash-draft-tokens = 16
 psd-dflash-backend = "dflash"
-output-root = "results/qwen3-8b_all_4090_a10_online_dc"
-dflash-sps-table = "results/qwen3-8b_111723/cost/dflash.json"
-psd-cost-profile = "results/qwen3-8b_all_4090_a10_online_dc/cost/{method}_c{concurrency}.json"
+# The plain TBO and VC controls use Torch128. The final method uses Fused256.
+psd-draft-head = "torch"
+psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
+# Fresh measurements keep their own resume manifest below the existing report.
+output-root = "results/qwen3-8b_all_4090_a10_261127/steady_concurrency"
+dflash-sps-table = "results/qwen3-8b_all_4090_a10_261127/cost/dflash.json"
+psd-cost-profile = "results/qwen3-8b_all_4090_a10_261127/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
 gpus = "0,1" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP2.
 psd-gpus = "0,1" # TBO target on GPU07, TP2.

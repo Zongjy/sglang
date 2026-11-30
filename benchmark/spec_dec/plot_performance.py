@@ -3,14 +3,15 @@
 
 TPS = 1 / mean_tpot_s (decode speed, excluding TTFT and client queueing).
 Throughput/GPU counts every participating GPU, including a remote PSD drafter.
-Total throughput (throughput.pdf) is output token/s for the whole run, unnormalized.
+Total throughput (throughput.pdf) is output token/s for the recorded measurement window.
 Each method's curve connects measured batch/concurrency points without fitting.
 Colors and markers identify methods; all batch sizes use the same method marker.
-Cut variants share their drafter color and use dashed/dotted lines with hollow markers.
+TBO methods use dashed lines. All other methods use solid lines.
+Verify-cut variants reuse their drafter color. Draft-cut variants use separate colors.
 --include draws only the listed methods, --exclude drops the listed ones; both accept
 repeats and comma-separated lists, and both filter throughput_points.csv.
-In fixed-batch results, B is the total decode cohort across both TBO lanes.
-Otherwise, B is max_concurrency.
+In fixed-batch results, B is the total decode cohort size across both TBO lanes.
+In serving results, B is the request concurrency cap.
 --goodput also draws SLO-compliant output token/s from goodput_tok_s.
 --x-axis auto uses request rate for trace workloads or a rate sweep at fixed
 concurrency; ordinary throughput sweeps retain their concurrency axis.
@@ -34,54 +35,69 @@ import matplotlib.pyplot as plt
 
 NATIVE_COLOR = "#2a78d6"
 TBO_COLOR = "#eb6834"
+DRAFT_CUT_COLOR = "#7046a1"
+TBO_DRAFT_CUT_COLOR = "#00828a"
+TBO_ASYNC_DRAFT_CUT_COLOR = "#c23a61"
 AR_LABELS = ("AR", "AR-1gpu", "AR-2gpu", "ar-1gpu")
+LEGEND_NAMES = {
+    "AR": "AR",
+    "dflash": "DFlash",
+    "dflash+verify-cut": "DFlash+VC",
+    "dflash+tbo": "DFlash+TBO",
+    "dflash+verify-cut+draft-cut": "DFlash+DC+VC",
+    "dflash+tbo+verify-cut": "DFlash+VC+TBO",
+    "dflash+tbo+verify-cut+async_overlap": "DFlash+VC+TBO+Async",
+    "dflash+tbo+verify-cut+draft-cut+async_overlap": "DFlash+DC+VC+TBO+Async",
+    "dflash+tbo+verify-cut+draft-cut": "DFlash+DC+VC+TBO",
+}
 
 STYLES = {
     # AR baselines stay neutral so the method hues carry the comparison.
-    "AR-2gpu": dict(color="#0b0b0b", linestyle="-", marker="o"),
+    "AR-2gpu": dict(color="#0b0b0b", marker="o"),
     "AR-1gpu": dict(
-        color="#898781", linestyle="--", marker="s", markerfacecolor="none"
+        color="#898781", marker="s", markerfacecolor="none"
     ),
     # Legacy labels, kept for older result directories.
-    "AR": dict(color="gray", linestyle="-", marker="x"),
-    "ar-1gpu": dict(color="dimgray", linestyle="--", marker="+"),
-    "Standalone": dict(color="tab:blue", linestyle="-", marker="o"),
+    "AR": dict(color="gray", marker="x"),
+    "ar-1gpu": dict(color="dimgray", marker="+"),
+    "Standalone": dict(color="tab:blue", marker="o"),
     "Standalone+SBO-spectre": dict(
-        color="tab:blue", linestyle="--", marker="o", markerfacecolor="none"
+        color="tab:blue", marker="o", markerfacecolor="none"
     ),
-    "EAGLE3": dict(color="tab:orange", linestyle="-", marker="s"),
+    "EAGLE3": dict(color="tab:orange", marker="s"),
     "EAGLE3+SBO-spectre": dict(
-        color="tab:orange", linestyle="--", marker="s", markerfacecolor="none"
+        color="tab:orange", marker="s", markerfacecolor="none"
     ),
-    "dflash": dict(color=NATIVE_COLOR, linestyle="-", marker="^"),
+    "dflash": dict(color=NATIVE_COLOR, marker="^"),
     "dflash+verify-cut": dict(
-        color=NATIVE_COLOR, linestyle="--", marker="^", markerfacecolor="none"
+        color=NATIVE_COLOR, marker="^", markerfacecolor="none"
     ),
-    "dflash+tbo": dict(color="tab:green", linestyle="-.", marker="^"),
-    "dspark": dict(color="tab:brown", linestyle="-", marker="h"),
+    "dflash+tbo": dict(color="tab:green", marker="^"),
+    "dspark": dict(color="tab:brown", marker="h"),
     "dspark+verify-cut": dict(
-        color="tab:brown", linestyle="--", marker="h", markerfacecolor="none"
+        color="tab:brown", marker="h", markerfacecolor="none"
     ),
     "dflash+tbo+verify-cut": dict(
-        color=TBO_COLOR, linestyle="--", marker="^", markerfacecolor="none"
+        color=TBO_COLOR, marker="^", markerfacecolor="none"
     ),
     "dflash+tbo+verify-cut+async_overlap": dict(
-        color=TBO_COLOR, linestyle="-", marker="s"
+        color=TBO_COLOR, marker="s"
     ),
     "dspark+tbo+verify-cut": dict(
-        color="tab:brown", linestyle=":", marker="v", markerfacecolor="none"
+        color="tab:brown", marker="v", markerfacecolor="none"
     ),
 }
 DATASET_NAMES = {
     "sharegpt": "ShareGPT", "math500": "MATH-500",
     "swebench": "SWEbench-Lite", "livecodebench": "LiveCodeBench", "arena": "Arena-Hard",
-    "humaneval": "HumanEval", "alpaca": "Alpaca", "cnn": "CNN/DailyMail",
+    "humaneval": "HumanEval", "mbpp": "MBPP", "gsm8k": "GSM8K",
+    "alpaca": "Alpaca", "cnn": "CNN/DailyMail",
     "adaserve": "AdaServe mixed workload",
 }
 
 
 def display_name(label):
-    return legend_label(label)
+    return LEGEND_NAMES.get(canonical_label(label)) or legend_label(label)
 
 
 def cut_variant(label):
@@ -105,10 +121,13 @@ def style_for(label):
     parts = label.split("+")
     if "draft-cut" in parts:
         base = "+".join(p for p in parts if p not in ("draft-cut", "eager", "graph"))
-        return dict(style_for(base), marker="D" if "eager" not in parts else "v",
-                    linestyle=":" if "async_overlap" not in parts else "-.")
+        async_on = "async_overlap" in parts
+        color = DRAFT_CUT_COLOR
+        if "tbo" in parts:
+            color = TBO_ASYNC_DRAFT_CUT_COLOR if async_on else TBO_DRAFT_CUT_COLOR
+        return dict(style_for(base), color=color, marker="D" if "eager" not in parts else "v")
     if parts[-1] == "async_overlap":
-        return dict(style_for("+".join(parts[:-1])), linestyle="-", marker="s")
+        return dict(style_for("+".join(parts[:-1])), marker="s")
     if label in ("pre_draft", "pre_draft+verify-cut"):
         return dict(STYLES["dflash+verify-cut" if label.endswith("+verify-cut") else "dflash"], marker="*")
     if label.endswith("-online"):
@@ -131,9 +150,6 @@ def style_for(label):
         cut, parallel = "verify-cut" in parts, "tbo" in parts
         if parts[0] == "dflash" and parallel:
             style["color"] = TBO_COLOR
-        style["linestyle"] = (
-            ":" if cut and parallel else "--" if cut else "-." if parallel else "-"
-        )
         style["marker"] = {8: "o", 16: "s", 32: "D"}.get(budget, "v")
         if cut:
             style["markerfacecolor"] = "none"
@@ -144,7 +160,8 @@ def style_for(label):
 def curve_style(label):
     """Plot kwargs for one method curve."""
     style = style_for(label)
-    return dict(style, linewidth=1.8, markersize=6, markeredgewidth=1, zorder=2)
+    linestyle = "--" if "tbo" in canonical_label(label).split("+") else "-"
+    return dict(style, linestyle=linestyle, linewidth=1.8, markersize=6, markeredgewidth=1, zorder=2)
 
 
 def positive_number(value):
@@ -251,7 +268,8 @@ def load_groups(args):
                     continue
                 parsed = dict(row)
                 parsed["label"] = label
-                parsed["fixed_batch"] = str(row.get("fixed_batch", "")).lower() in ("true", "1")
+                for mode in ("fixed_batch", "steady_concurrency"):
+                    parsed[mode] = (row.get(mode) or "").lower() == "true"
                 parsed["max_concurrency"] = positive_int(row["max_concurrency"])
                 parsed["batch_size"] = positive_int(
                     row.get("batch_size") or row["max_concurrency"]
@@ -264,7 +282,8 @@ def load_groups(args):
                 else:
                     parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
                 parsed["tps_tok_s_per_request"] = (
-                    None if parsed["fixed_batch"] else 1 / parsed["mean_tpot_s"]
+                    None if parsed["fixed_batch"] or parsed["steady_concurrency"]
+                    else 1 / parsed["mean_tpot_s"]
                 )
                 parsed["num_gpus"] = gpu_count(args, dataset, row["label"], parsed)
                 parsed["throughput_tok_s"] = positive_number(
@@ -306,20 +325,68 @@ def dataset_title(dataset, csv_path):
     )
 
 
-def add_shared_legend(fig, axes):
+def add_shared_legend(fig, axes, *, footer_inches=0.0):
     entries = {}
     for ax in axes:
         handles, names = ax.get_legend_handles_labels()
         entries.update(zip(names, handles))
-    if entries:
-        fig.legend(
-            entries.values(),
-            entries.keys(),
-            loc="center left",
-            bbox_to_anchor=(1.005, 0.5),
-            fontsize=9,
-            handlelength=2.8,
-        )
+
+    order = {name: index for index, name in enumerate(LEGEND_NAMES.values())}
+    names = sorted(entries, key=lambda name: order.get(name.partition(" (")[0], len(order)))
+    options = dict(fontsize=15, handlelength=2.8, labelspacing=0.65)
+    legend_inches = 0.0
+    if names and len(axes) == 4:
+        renderer = fig.canvas.get_renderer()
+        bottom_options = dict(options, handlelength=2.25, columnspacing=1.05, borderaxespad=0)
+        max_columns = min(4, len(names))
+        if len(names) == max_columns + 1:
+            max_columns -= 1
+        for columns in range(max_columns, 0, -1):
+            # Matplotlib fills downward, so pass each column consecutively
+            # to make the displayed legend read left to right.
+            ordered = [name for column in range(columns) for name in names[column::columns]]
+            legend = fig.legend(
+                [entries[name] for name in ordered], ordered,
+                loc="lower center", bbox_to_anchor=(0.5, 0), ncols=columns,
+                **bottom_options,
+            )
+            extent = legend.get_window_extent(renderer)
+            if extent.width <= fig.bbox.width or columns == 1:
+                break
+            legend.remove()
+        padding_inches = options["fontsize"] / 144
+        legend_inches = extent.height / fig.dpi + 2 * padding_inches
+        height = fig.get_figheight() + legend_inches
+        fig.set_size_inches(fig.get_figwidth(), height)
+        legend.set_bbox_to_anchor((0.5, (footer_inches + padding_inches) / height))
+
+    fig.tight_layout(rect=(0, (footer_inches + legend_inches) / fig.get_figheight(), 1, 1))
+    if not names or len(axes) == 4:
+        return
+
+    handles = [entries[name] for name in names]
+    renderer = fig.canvas.get_renderer()
+    for ax in axes:
+        if ax.get_visible():
+            continue
+        legend = ax.legend(handles, names, loc="center", **options)
+        panel = ax.get_window_extent(renderer)
+        extent = legend.get_window_extent(renderer)
+        if extent.width <= panel.width and extent.height <= panel.height:
+            ax.set_visible(True)
+            ax.set_axis_off()
+            return
+        legend.remove()
+
+    # A sidebar leaves every dataset panel readable when there is no room
+    # inside the grid, and save_figure includes the sidebar in the output.
+    sidebar = dict(loc="center left", bbox_to_anchor=(1.005, 0.5))
+    legend = fig.legend(handles, names, **sidebar, **options)
+    height = legend.get_window_extent(renderer).height
+    columns = min(len(names), math.ceil(height / fig.bbox.height))
+    if columns > 1:
+        legend.remove()
+        fig.legend(handles, names, ncols=columns, **sidebar, **options)
 
 
 def save_figure(fig, output_dir, name):
@@ -396,8 +463,8 @@ GRID_COLUMNS = 3
 
 
 def dataset_axes(datasets, *, panel_width, panel_height, footer_inches=0.0):
-    """Lay dataset panels out in GRID_COLUMNS-wide rows; hide unused cells."""
-    ncols = min(GRID_COLUMNS, len(datasets))
+    """Use a square grid for four datasets and rows of up to three otherwise."""
+    ncols = 2 if len(datasets) == 4 else min(GRID_COLUMNS, len(datasets))
     nrows = math.ceil(len(datasets) / ncols)
     fig, axes = plt.subplots(
         nrows,
@@ -421,6 +488,7 @@ def plot_throughput_per_gpu(args, datasets, labels):
         }
     )
     footer_inches = 0.65
+    x_column = "batch_size" if args.windowed else "tps_tok_s_per_request"
     fig, axes = dataset_axes(
         datasets, panel_width=5.6, panel_height=4.2, footer_inches=footer_inches
     )
@@ -431,12 +499,12 @@ def plot_throughput_per_gpu(args, datasets, labels):
                 continue
             style = curve_style(label)
             ax.plot(
-                [r["batch_size" if args.fixed_batch else "tps_tok_s_per_request"] for r in rows],
+                [r[x_column] for r in rows],
                 [r["throughput_tok_s_per_gpu"] for r in rows],
                 label=display_name(label),
                 **style,
             )
-            if args.annotate_batches and not args.fixed_batch:
+            if args.annotate_batches and not args.windowed:
                 for row in rows:
                     x, y = row["tps_tok_s_per_request"], row["throughput_tok_s_per_gpu"]
                     ax.annotate(
@@ -448,17 +516,19 @@ def plot_throughput_per_gpu(args, datasets, labels):
                         color=style["color"],
                     )
         ax.set_title(dataset_title(dataset, args.csv_path))
-        if args.fixed_batch:
-            style_concurrency_axis(ax, groups, fixed_batch=True)
+        if args.windowed:
+            style_concurrency_axis(ax, groups, fixed_batch=args.fixed_batch)
+            ax.set_ylabel(f"{args.throughput_name} (token/s/GPU)")
         else:
             ax.set_xlabel("TPS (token/s/request)")
+            ax.set_ylabel("Throughput (token/s/GPU)")
             ax.set_xlim(left=0)
-        ax.set_ylabel(f"{args.throughput_name} (token/s/GPU)")
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.2)
         ax.spines[["top", "right"]].set_visible(False)
-    height = fig.get_figheight()
-    fig.tight_layout(rect=(0, footer_inches / height, 1, 1))
+    base_height = fig.get_figheight()
+    add_shared_legend(fig, axes, footer_inches=footer_inches)
+    footer_scale = base_height / fig.get_figheight()
     sources = {
         r["batch_size_source"]
         for groups in datasets.values()
@@ -475,16 +545,15 @@ def plot_throughput_per_gpu(args, datasets, labels):
         batch_note = f"B = {batch_values} (total requests per batch)"
     if any("tbo" in label.split("+") for label in labels):
         batch_note += "; TBO: two microbatches, each up to B/2"
-    fig.text(0.5, 0.04, batch_note, ha="center", fontsize=8)
+    fig.text(0.5, 0.04 * footer_scale, batch_note, ha="center", fontsize=8)
     fig.text(
         0.5,
-        0.012,
-        ("Throughput normalized by all target + draft GPUs" if args.fixed_batch else
+        0.012 * footer_scale,
+        ("Throughput normalized by all target + draft GPUs" if args.windowed else
          "TPS = 1 / mean TPOT; throughput normalized by all target + draft GPUs"),
         ha="center",
         fontsize=8,
     )
-    add_shared_legend(fig, axes)
     save_figure(fig, args.output_dir, "throughput_per_gpu")
     fields = [
         "dataset",
@@ -500,6 +569,8 @@ def plot_throughput_per_gpu(args, datasets, labels):
         "throughput_tok_s_per_gpu",
         "goodput_tok_s",
     ]
+    if args.mode is not None:
+        fields.append(args.mode)
     with (args.output_dir / "throughput_points.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -531,7 +602,6 @@ def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
         if zero_origin:
             ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
-    fig.tight_layout()
     add_shared_legend(fig, axes)
     save_figure(fig, args.output_dir, name)
 
@@ -556,7 +626,7 @@ def plot_goodput(args, datasets, labels):
 
 
 def plot_latency(args, datasets, labels):
-    scope = "Whole-run " if args.fixed_batch else ""
+    scope = "Whole-run " if args.windowed else ""
     for column, ylabel, name in (
         ("tpot_p99_s", "TPOT p99 (ms)", "tpot"),
         ("tpot_p90_s", "TPOT p90 (ms)", "tpot_p90"),
@@ -595,11 +665,11 @@ def plot_accept_length(args, datasets, labels):
                     **curve_style(label),
                 )
         style_load_axis(ax, args, groups)
-        ax.set_ylabel("Mean accept length (tokens / verify)")
+        ylabel = "Mean accept length (tokens / verify)"
+        ax.set_ylabel("Whole-run " + ylabel.lower() if args.windowed else ylabel)
         ax.set_title(dataset_title(dataset, args.csv_path))
         ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
-    fig.tight_layout()
     add_shared_legend(fig, axes)
     save_figure(fig, args.output_dir, "accept_length")
 
@@ -688,12 +758,20 @@ def main(argv=None):
                 f"invalid --gpu-count {override!r}; expected LABEL=positive_integer"
             )
     datasets = load_groups(args)
-    fixed_batch_modes = {row["fixed_batch"] for groups in datasets.values()
-                         for rows in groups.values() for row in rows}
-    if len(fixed_batch_modes) != 1:
-        parser.error("Plot fixed-batch and ordinary serving results separately")
-    args.fixed_batch = fixed_batch_modes.pop()
-    args.throughput_name = "Decode throughput" if args.fixed_batch else "Throughput"
+    measurement_modes = {
+        tuple(mode for mode in ("fixed_batch", "steady_concurrency") if row[mode])
+        for groups in datasets.values() for rows in groups.values() for row in rows
+    }
+    if len(measurement_modes) != 1 or len(next(iter(measurement_modes))) > 1:
+        parser.error("Plot results with one measurement mode at a time")
+    args.mode = next(iter(measurement_modes.pop()), None)
+    args.windowed = args.mode is not None
+    args.fixed_batch = args.mode == "fixed_batch"
+    args.throughput_name = {
+        None: "Throughput",
+        "fixed_batch": "Decode throughput",
+        "steady_concurrency": "Steady serving throughput",
+    }[args.mode]
     for groups in datasets.values():
         load_axis(args, groups)
     if args.goodput and not any(

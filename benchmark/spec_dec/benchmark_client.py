@@ -125,6 +125,10 @@ class PointSummary:
     fixed_batch_end_s: float | None = None
     fixed_batch_output_tokens: int | None = None
     fixed_batch_min_request_progress: int | None = None
+    steady_concurrency: bool = False
+    steady_concurrency_start_s: float | None = None
+    steady_concurrency_end_s: float | None = None
+    steady_concurrency_output_tokens: int | None = None
     e2e_measurement_duration_s: float | None = None
     e2e_output_throughput_tok_s: float | None = None
 
@@ -227,6 +231,40 @@ def score_fixed_batch(
             return FixedBatchWindow(start_s, timestamp_s, total - start_tokens)
     raise ValueError("the fixed cohort did not reach the final window boundary")
 
+
+def score_steady_concurrency(rows: list[dict], concurrency: int) -> FixedBatchWindow:
+    """Score tokens from the initial set's last first token to the final dispatch."""
+    if concurrency < 1 or len(rows) <= concurrency:
+        raise ValueError(f"steady concurrency C={concurrency} requires more than C requests")
+    if {row.get("request_index") for row in rows} != set(range(len(rows))):
+        raise ValueError(f"expected {len(rows)} distinct request indices")
+
+    streams = []
+    for row in rows:
+        events = _validated_token_events(row)
+        streams.append((row["dispatch_offset_s"], row["request_index"], events))
+    streams.sort(key=lambda stream: (stream[0], stream[1]))
+
+    start_s = max(events[0][0] for _, _, events in streams[:concurrency])
+    end_s = streams[-1][0]
+    if end_s <= start_s:
+        raise ValueError(
+            "the final dispatch precedes or coincides with the initial set's last first token "
+            f"(window start {start_s:.3f}s, final dispatch {end_s:.3f}s)"
+        )
+
+    output_tokens = 0
+    for _, _, events in streams:
+        previous_count = 0
+        for timestamp_s, count in events:
+            if timestamp_s > end_s:
+                break
+            if timestamp_s > start_s:
+                output_tokens += count - previous_count
+            previous_count = count
+    if output_tokens == 0:
+        raise ValueError("no output token events occurred in the steady-concurrency window")
+    return FixedBatchWindow(start_s, end_s, output_tokens)
 
 
 class MetricState:
@@ -497,6 +535,8 @@ async def run_point(config, point, prompts, metadata=None):
     if arrival_process != "saturated":
         if getattr(config, "fixed_batch", False):
             raise ValueError("--fixed-batch requires saturated arrivals without a timed trace")
+        if getattr(config, "steady_concurrency", False):
+            raise ValueError("--steady-concurrency requires saturated arrivals without a timed trace")
     count = min(point.max_concurrency, point.num_requests)
     queue, results = asyncio.Queue(), []
     active = peak_active = max_queue = arrivals_at_cap = 0
@@ -687,6 +727,7 @@ async def main_async(config):
     output = Path(config.output_dir); output.mkdir(parents=True, exist_ok=True)
     summaries = []
     fixed_batch = getattr(config, "fixed_batch", False)
+    steady_concurrency = getattr(config, "steady_concurrency", False)
     for point in config.points:
         await warmup(config, point, prompts[measured_count:], output)
         results, summary = await run_point(config, point, prompts, metadata)
@@ -694,19 +735,29 @@ async def main_async(config):
             for result in results:
                 handle.write(json.dumps(asdict(result)) + "\n")
         e2e_duration_s = summary.measurement_duration_s
-        if fixed_batch:
+        if fixed_batch or steady_concurrency:
             rows = [asdict(result) for result in results]
             try:
-                window = score_fixed_batch(rows, point.max_concurrency, config.max_tokens)
+                if fixed_batch:
+                    window = score_fixed_batch(rows, point.max_concurrency, config.max_tokens)
+                else:
+                    window = score_steady_concurrency(rows, point.max_concurrency)
             except ValueError as exc:
+                mode = "fixed-batch" if fixed_batch else "steady-concurrency"
                 raise ValueError(
-                    f"C={point.max_concurrency}: invalid fixed-batch decode window: {exc}"
+                    f"C={point.max_concurrency}: invalid {mode} decode window: {exc}"
                 ) from exc
-            summary.fixed_batch = True
-            summary.fixed_batch_start_s = window.start_s
-            summary.fixed_batch_end_s = window.end_s
-            summary.fixed_batch_output_tokens = window.output_tokens
-            summary.fixed_batch_min_request_progress = FIXED_BATCH_MIN_REQUEST_PROGRESS
+            if fixed_batch:
+                summary.fixed_batch = True
+                summary.fixed_batch_start_s = window.start_s
+                summary.fixed_batch_end_s = window.end_s
+                summary.fixed_batch_output_tokens = window.output_tokens
+                summary.fixed_batch_min_request_progress = FIXED_BATCH_MIN_REQUEST_PROGRESS
+            else:
+                summary.steady_concurrency = True
+                summary.steady_concurrency_start_s = window.start_s
+                summary.steady_concurrency_end_s = window.end_s
+                summary.steady_concurrency_output_tokens = window.output_tokens
             summary.e2e_measurement_duration_s = e2e_duration_s
             summary.e2e_output_throughput_tok_s = summary.output_throughput_tok_s
             summary.measurement_duration_s = window.end_s - window.start_s
@@ -735,10 +786,16 @@ def main():
     parser.add_argument("--tokenizer-revision", default="main")
     parser.add_argument("--load-points", default=DEFAULT_LOAD_POINTS)
     parser.add_argument("--max-tokens", type=int, default=1024)
-    parser.add_argument(
+    window_mode = parser.add_mutually_exclusive_group()
+    window_mode.add_argument(
         "--fixed-batch",
         action="store_true",
         help="measure steady decode throughput in one fixed cohort at each concurrency",
+    )
+    window_mode.add_argument(
+        "--steady-concurrency",
+        action="store_true",
+        help="measure steady decode throughput while refilling a fixed-concurrency queue",
     )
     parser.add_argument(
         "--ignore-eos",
@@ -779,6 +836,11 @@ def main():
             for p in config.points
         ):
             parser.error("--fixed-batch requires each load point to be C:inf:C")
+    if config.steady_concurrency and any(
+        p.num_requests <= p.max_concurrency or not math.isinf(p.request_rate_rps)
+        for p in config.points
+    ):
+        parser.error("--steady-concurrency requires each load point to be C:inf:N with N > C")
     summaries = asyncio.run(main_async(config))
     incomplete = [item for item in summaries if item.completed != item.num_requests]
     if incomplete:

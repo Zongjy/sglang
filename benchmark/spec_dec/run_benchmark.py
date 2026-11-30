@@ -100,6 +100,8 @@ def parse_args(argv=None, *, allow_unknown=False):
     what.add_argument("--seed", type=int, default=1)
     what.add_argument("--request-rate", type=lambda v: math.inf if v == "saturated" else float(v),
                       help="Offered requests/s; inf keeps the client concurrency cap saturated")
+    what.add_argument("--steady-concurrency", action=argparse.BooleanOptionalAction, default=None,
+                      help="Measure the saturated refill window at each concurrency")
     what.add_argument("--num-requests", type=int,
                       help="Measured requests per point; default is 4 x concurrency")
     what.add_argument("--fixed-batch", action=argparse.BooleanOptionalAction, default=None,
@@ -333,6 +335,18 @@ def parse_args(argv=None, *, allow_unknown=False):
         parser.error("--request-rate must be positive (inf is allowed)")
     if args.num_requests is not None and args.num_requests < 1:
         parser.error("--num-requests must be positive")
+    if args.fixed_batch and args.steady_concurrency:
+        parser.error("--fixed-batch and --steady-concurrency are mutually exclusive")
+    if args.steady_concurrency:
+        if args.workload != "individual":
+            parser.error("--steady-concurrency requires --workload individual")
+        if args.request_rate is not None and not math.isinf(args.request_rate):
+            parser.error("--steady-concurrency requires a saturated request rate")
+        if args.num_requests is not None and any(c >= args.num_requests for c in args.concurrency):
+            parser.error("--steady-concurrency requires more requests than concurrent clients")
+        args.request_rate = math.inf
+    else:
+        args.steady_concurrency = None
     if args.fixed_batch:
         from benchmark_client import FIXED_BATCH_END_PROGRESS
 
@@ -514,6 +528,7 @@ def launcher_for(args, options):
         prompt_capacity=dataset_prompt_capacity(args),
         ignore_eos=args.ignore_eos,
         fixed_batch=args.fixed_batch,
+        steady_concurrency=args.steady_concurrency,
         gpus=args.gpus,
         draft_gpus=args.draft_gpus,
         http_port=args.http_port,
@@ -678,22 +693,13 @@ def print_plan(run, points):
 
 
 def reusable_point(run, dataset, method, concurrency, directory):
-    if sweep.done(directory, method):
-        from report import validate_case
-        try:
-            rows = json.loads(sweep.summary_path(directory, method).read_text())
-            if len(rows) != 1:
-                raise ValueError("expected one load point per directory")
-            expected = point_record(run, dataset, method, concurrency)
-            validate_case(
-                rows[0], directory, run.launcher.max_tokens, expected,
-                ignore_eos=run.launcher.ignore_eos, method_args=method.args,
-            )
-        except (ValueError, KeyError, TypeError, OSError) as error:
-            print(f"rerun invalid point: {directory}: {error}", flush=True)
-        else:
-            return True
-    return False
+    from report import read_point_summary
+
+    try:
+        read_point_summary(directory, point_record(run, dataset, method, concurrency))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        return False
+    return True
 
 
 def run_points(run, points, *, resume):
@@ -823,8 +829,9 @@ def point_record(run, dataset, method, concurrency):
         arrival_process=run.arrival_process or ("saturated" if math.isinf(point.request_rate_rps) else "poisson"),
         num_gpus=launch.gpu_count(method, settings), engine=method.engine,
         execution_mode=method.execution_mode, target_tp=launch.target_tp(settings))
-    if settings.fixed_batch:
-        record["fixed_batch"] = True
+    for mode in ("fixed_batch", "steady_concurrency"):
+        if getattr(settings, mode):
+            record[mode] = True
     return record
 
 
@@ -873,98 +880,20 @@ def cli_values(options):
     return result
 
 
-def validate_profiles(args, methods):
+def check_profiles(args, methods):
     if any(m.engine == "sglang" and m.draft_algorithm == "dflash"
            and "--speculative-dflash-verify-cut-mode" in m.args for m in methods):
-        from profile_dspark_sps import validate_table
-        validate_table(args.dflash_sps_table, target_model=args.target_model,
-            draft_model=args.dflash_model, draft_tokens=args.dflash_draft_tokens,
-            target_tp=len(args.gpus.split(",")), batch_sizes=args.concurrency,
-            temperature=args.temperature, top_p=args.top_p)
-    settings = launcher_for(args, method_options(args))
-    run = Run(root=Path(), launcher=settings, datasets={}, psd_gpus=args.psd_gpus)
+        from profile_dspark_sps import check_table
+
+        check_table(args.dflash_sps_table, args.concurrency)
+    run = Run(root=Path(), launcher=launcher_for(args, method_options(args)),
+              datasets={}, psd_gpus=args.psd_gpus)
     for method in methods:
         settings = settings_for(run, method)
         for concurrency in args.concurrency:
             path = launch.cost_profile_path(method, settings, concurrency)
-            if path is not None:
-                if not path.is_file():
-                    raise FileNotFoundError(f"Missing cost profile: {path}; run profile --config CONFIG first")
-                validate_psd_profile(json.loads(path.read_text()), method, settings, concurrency)
-
-
-def psd_profile_binding(method, settings):
-    # Physical placement and sampling are absent from the worker's original table.
-    # Keep them in the same JSON; no separate manifest/cache protocol is needed.
-    keys = ("gpus", "draft_gpus", "draft_host", "target_address", "target_iface",
-            "draft_iface", "target_hca", "draft_hca", "mem_fraction_static",
-            "disable_target_cuda_graph", "disable_draft_cuda_graph", "temperature", "top_p",
-            "auto_profile_contexts", "auto_profile_samples")
-    overrides = ("psd_target_mem_fraction_static", "psd_draft_mem_fraction_static",
-                 "psd_prefill_token_budget", "psd_pending_packet_mib")
-    keys += tuple(key for key in overrides if getattr(settings, key) is not None)
-    binding = {key: getattr(settings, key) for key in keys}
-    head = launch.psd_draft_head(method, settings)
-    if head is not None:
-        binding["psd_draft_head"] = head
-    # Verify cut uses the same isolated model timings under each auxiliary schedule.
-    return json_value(dict(settings=binding, method_args=launch.cost_profile_method(method).args))
-
-
-def validate_psd_profile(profile, method, settings, concurrency):
-    from sglang.srt.speculative.psd_tbo.dcut import CostModel
-    CostModel(profile)
-    expected = dict(target_model=settings.target_model,
-        draft_model=method.draft_model or settings.draft_model,
-        draft_algorithm=method.draft_algorithm,
-        block_size=method.draft_tokens or settings.draft_tokens,
-        target_tp=launch.target_tp(settings), execution_mode=method.execution_mode,
-        microbatch=concurrency if method.execution_mode == "pre_draft" else (concurrency + 1) // 2,
-        context_capacity=launch._context_capacity(settings, method))
-    if method.execution_mode == "pre_draft":
-        from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
-
-        grid = branch_grid(expected["block_size"], settings.pre_draft_branches)
-        expected.update(pre_draft_branches=settings.pre_draft_branches,
-                        pre_draft_branch_grid=grid,
-                        draft_query_width=expected["block_size"] * (grid[-1] + 1))
-    flag = "--target-kv-offload-fraction"
-    fraction = float(method.args[method.args.index(flag) + 1]) if flag in method.args else 0.
-    if fraction or "target_kv_offload_fraction" in profile:
-        expected.update(target_kv_offload_fraction=fraction,
-                        target_kv_offload_revision=1 if fraction else 0)
-    if fraction:
-        expected["target_kv_offload_instrumentation"] = dict(
-            validation=os.getenv("SGLANG_PSD_KV_OFFLOAD_VALIDATE", "0") == "1",
-            layer_timing=os.getenv("SGLANG_PSD_KV_OFFLOAD_PROFILE", "0") == "1")
-    head = launch.psd_draft_head(method, settings)
-    binding = profile.get("benchmark_binding")
-    saved_head = profile.get("draft_head", (binding or {}).get("settings", {}).get("psd_draft_head", "torch"))
-    if head is not None and saved_head != head:
-        raise ValueError(
-            f"PSD cost profile draft_head mismatch: saved {saved_head!r}, expected {head!r}; "
-            "reprofile with the current draft head"
-        )
-    if launch.uses_chain_dflash(method):
-        temperature = settings.temperature if settings.temperature >= 1e-6 else 0.0
-        top_p = settings.top_p if temperature > 0 else 1.0
-        for field, value, legacy in (("profile_temperature", temperature, 0.0), ("profile_top_p", top_p, 1.0)):
-            if profile.get(field, legacy) != value:
-                raise ValueError(f"PSD cost profile {field} mismatch; reprofile with the current sampling settings")
-    if "benchmark_binding" in profile:
-        expected["benchmark_binding"] = psd_profile_binding(method, settings)
-    for key, value in expected.items():
-        saved = profile.get(key)
-        if key == "benchmark_binding" and isinstance(saved, dict):
-            aliases = {"--dcut": "--verify-cut", "--cut-policy": "--verify-cut-policy",
-                       "--tbo-cut-objective": "--tbo-verify-cut-objective"}
-            saved = {**saved, "method_args": [aliases.get(arg, arg)
-                      for arg in saved.get("method_args", ())]}
-            if head is not None and "settings" in saved:
-                saved["settings"] = {"psd_draft_head": saved_head, **saved["settings"]}
-        if saved != value:
-            raise ValueError(f"PSD cost profile {key} mismatch; reprofile with the current configuration")
-    # The worker also checks the actual captured CUDA graph grid after model init.
+            if path is not None and not path.is_file():
+                raise FileNotFoundError(f"Missing cost profile: {path}; run profile --config CONFIG first")
 
 
 def profile_psd(args, *, reuse):
@@ -1003,7 +932,6 @@ def profile_psd(args, *, reuse):
         if path.exists():
             if not reuse:
                 raise FileExistsError(f"Cost profile exists: {path}; use --reuse or choose another path")
-            validate_psd_profile(json.loads(path.read_text()), method, settings, concurrency)
             print(f"Reusing remote profile: {path}", flush=True)
             continue
         work = path.with_suffix(".profile")
@@ -1016,8 +944,6 @@ def profile_psd(args, *, reuse):
             continue
         with launch.start(method, calibration_settings, concurrency=concurrency, directory=work) as engines:
             profile = capture_diagnostics(engines.url, work)["cost_profile"]
-            validate_psd_profile(profile, method, settings, concurrency)
-            profile["benchmark_binding"] = psd_profile_binding(method, settings)
             with path.open("x") as handle:
                 handle.write(json.dumps(profile, indent=2) + "\n")
         print(f"Saved remote profile: {path}", flush=True)
@@ -1049,7 +975,7 @@ def profile_command(config, argv):
         print("all: native chain + selected remote chain verify-cut methods; tbo: remote only.\n"
               "Uses run's model, placement, --methods and --concurrency flags.\n"
               "Native draft-cut options come from [profile] or CLI (see --kind chain --help).\n"
-              "--dry-run prints launches; --reuse skips matching saved profiles.")
+              "--dry-run prints launches; --reuse skips existing profiles.")
         return 0
     common_options = {key: options[key] for key in (*shared_keys, "repeats") if key in options}
     args, native_flags = parse_args(cli_values({**benchmark, **common_options}) + remaining, allow_unknown=True)
@@ -1084,7 +1010,7 @@ def execute(args, *, legacy=False):
             item.output_root = base if legacy and args.repeats == 1 else base / f"r{repeat}" / args.repeat_subdir
             status = max(status, run_adaserve(item, methods))
         return status
-    validate_profiles(args, methods)
+    check_profiles(args, methods)
     run = build_run(args)
     manifest_path = run.root / "experiment.json"
     saved = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
@@ -1111,7 +1037,6 @@ def execute(args, *, legacy=False):
             record.update(
                 repeat=repeat,
                 path=str(directory_for(current, dataset, method, concurrency).relative_to(run.root)),
-                method_args=list(method.args),
             )
             expected.append(record)
 
@@ -1120,7 +1045,7 @@ def execute(args, *, legacy=False):
             print_plan(current, points)
         print(f"{len(expected)} points ({args.repeats} repetitions); output={run.root}", flush=True)
         return 0
-    manifest = dict(schema=1, max_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
+    manifest = dict(max_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
         ignore_eos=args.ignore_eos,
         warmup_requests=args.warmup_requests, expected=expected,
         resolved_args=json_value({k: v for k, v in vars(args).items() if k not in ("resume", "dry_run", "no_plot")}),

@@ -53,6 +53,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     draft_gpus: str | None = None
     ignore_eos: bool = False
     fixed_batch: bool | None = None
+    steady_concurrency: bool | None = None
     prompt_capacity: int = 0
     python_bin: str = sys.executable
     sglang_bin: str = str(REPO / ".venv/bin/sglang")
@@ -545,6 +546,7 @@ def client_command(method, settings, *, dataset, concurrency, directory, ignore_
         str(dataset),
         "--ignore-eos" if ignore_eos else "--no-ignore-eos",
         *(("--fixed-batch",) if settings.fixed_batch else ()),
+        *(("--steady-concurrency",) if settings.steady_concurrency else ()),
         "--tokenizer",
         settings.target_model,
         "--load-points",

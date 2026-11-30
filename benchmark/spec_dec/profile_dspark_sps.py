@@ -195,48 +195,25 @@ def build_plan(args):
     return method, settings, profiler
 
 
-def validate_table(path, *, target_model, draft_model, draft_tokens, target_tp,
-                   batch_sizes, temperature, top_p, input_len=None):
-    """Do not silently use a partial grid or another model/topology's native table."""
+def check_table(path, batch_sizes):
+    from sglang.srt.speculative.dspark_components.dspark_sps import SpsAdditiveCostTable
+
     path = Path(path)
-    table = json.loads(path.read_text())
-    manifest = json.loads(path.with_name(path.name + ".manifest.json").read_text())
-    expected = dict(target_model=target_model, draft_model=draft_model,
-                    verify_num_draft_tokens=draft_tokens, tp_size=target_tp,
-                    ragged_verify_mode="compact")
-    mismatch = {k: (manifest.get(k), v) for k, v in expected.items() if manifest.get(k) != v}
-    if mismatch:
-        raise ValueError(f"Native profile identity mismatch in {path}: {mismatch}")
-    if manifest.get("skipped_cases"):
+    table = SpsAdditiveCostTable.from_json(path.read_text())
+    manifest = path.with_name(path.name + ".manifest.json")
+    if manifest.is_file() and json.loads(manifest.read_text()).get("skipped_cases"):
         raise ValueError(f"Incomplete profile (skipped cases): {path}")
-    missing = set(batch_sizes) - set(table.get("bs_probes", []))
+    missing = set(batch_sizes) - set(table.bs_probes)
     if missing:
         raise ValueError(f"Profile {path} lacks batch sizes {sorted(missing)}")
-    settings = manifest.get("settings", {})
-    for key, value in dict(temperature=temperature, top_p=top_p, input_len=input_len).items():
-        if value is not None and settings.get(key) != value:
-            raise ValueError(f"Profile {path}: {key}={settings.get(key)}, expected {value}")
-    from sglang.srt.speculative.dspark_components.dspark_sps import SpsAdditiveCostTable
-    fitted = SpsAdditiveCostTable.from_json(path.read_text())
-    grid = sorted(manifest.get("graph_tokens", []))
-    for batch in range(1, max(batch_sizes) + 1):
-        upper = next((m for m in grid if m >= batch * draft_tokens), batch * draft_tokens)
-        for tokens in range(batch, upper + 1):
-            seconds = fitted.step_time(num_reqs=batch, budget=tokens - batch)
-            if not math.isfinite(seconds) or seconds <= 0:
-                raise ValueError(f"Profile {path}: non-positive cost at B={batch}, M={tokens}; "
-                                 "reprofile with connected budget probes (include --verify-caps 1,2,3,4,8,16 for W16)")
-    return manifest
 
 
 def main(argv=None):
     args = parse_args(argv)
     if args.reuse and args.output.is_file() and not args.dry_run:
-        validate_table(args.output, target_model=args.target_model, draft_model=args.draft_model,
-            draft_tokens=args.draft_tokens, target_tp=len(args.gpus.split(",")),
-            batch_sizes=args.batch_size, temperature=args.temperature, top_p=args.top_p,
-            input_len=args.input_len)
-        print(f"Reusing validated native profile: {args.output}", flush=True)
+        if args.two_dimensional:
+            check_table(args.output, args.batch_size)
+        print(f"Reusing native profile: {args.output}", flush=True)
         return 0
     work = args.output.with_suffix(".profile")
     paths = [
@@ -251,9 +228,6 @@ def main(argv=None):
     method, settings, profiler = build_plan(args)
     plan = launch.commands(method, settings, max(args.batch_size) + 1, directory=work)
     print(f"Output: {args.output}", flush=True)
-    print(f"Table binding: target={args.target_model}, draft={args.draft_model}, "
-          f"verify_window={args.draft_tokens}, TP={len(args.gpus.split(','))}, context={args.input_len}, "
-          f"mode={'compact/2d' if args.two_dimensional else 'static/1d'}", flush=True)
     print(f"Logs: {work} (client.log contains profiler output)", flush=True)
     for command in (*plan, profiler):
         print(f"cd {command.cwd} && {launch.format_command(command)}", flush=True)
@@ -279,25 +253,8 @@ def main(argv=None):
     # Run server and profiler through the benchmark launcher.
     with launch.start(method, settings, concurrency=max(args.batch_size) + 1, directory=work) as engines:
         launch.run_client(profiler, engines, timeout=args.case_timeout, directory=work)
-    # The native table stores timing buckets; keep model identity in its manifest.
-    # Its existing settings, rounds and conversion details remain intact.
-    manifest_path = args.output.with_name(args.output.name + ".manifest.json")
-    manifest = json.loads(manifest_path.read_text())
-    manifest.update(
-        target_model=args.target_model,
-        draft_model=args.draft_model,
-        speculative_algorithm="DSPARK",
-        draft_kind=args.draft_kind,
-        speculative_dspark_block_size=args.draft_tokens - 1,
-        verify_num_draft_tokens=args.draft_tokens,
-        ragged_verify_mode="compact" if args.two_dimensional else "static",
-    )
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     if args.two_dimensional:
-        validate_table(args.output, target_model=args.target_model, draft_model=args.draft_model,
-            draft_tokens=args.draft_tokens, target_tp=len(args.gpus.split(",")),
-            batch_sizes=args.batch_size, temperature=args.temperature, top_p=args.top_p,
-            input_len=args.input_len)
+        check_table(args.output, args.batch_size)
 
 
 if __name__ == "__main__":

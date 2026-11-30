@@ -674,21 +674,6 @@ def summary_path(directory, method):
     return directory / f"{method.name}_summary.json"
 
 
-def done(directory, method):
-    """Resume only successful measurements, never a failed or partial point."""
-    path = summary_path(directory, method)
-    if not path.is_file() or (directory / "FAILED").exists():
-        return False
-    try:
-        rows = json.loads(path.read_text())
-        return bool(rows) and all(
-            row.get("num_requests", 0) > 0
-            and row.get("completed") == row["num_requests"] for row in rows
-        )
-    except (ValueError, TypeError, AttributeError):
-        return False
-
-
 def default_root(target_model, now=None):
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d_%H%M%S")
     return BENCH / "results" / f"{target_model.replace('/', '_')}_{stamp}"

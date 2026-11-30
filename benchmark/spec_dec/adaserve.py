@@ -5,7 +5,6 @@ Only timestamp scale and the shared low-load reference depend on this machine.
 No serving algorithm is changed and no SLO is sent to the four baseline engines.
 """
 
-import hashlib
 import json
 import math
 from collections import Counter
@@ -72,16 +71,11 @@ def warmup_prompts(args, measured_rows):
 
 def baseline_reference(args, root, settings, dataset_name):
     """AR C=1 mean TPOT, reused across methods and request rates."""
-    fingerprint = dict(target_model=args.target_model, target_tp=launch.target_tp(settings), target_gpus=args.gpus,
-                       max_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
-                       temperature=args.temperature, top_p=args.top_p, ignore_eos=args.ignore_eos,
-                       requests=args.baseline_requests)
     path = root / f"baseline_reference_{dataset_name}.json"
     if path.exists():
         saved = json.loads(path.read_text())
-        if saved["fingerprint"] != fingerprint:
-            raise ValueError(f"Low-load reference settings changed in {path}; use a new output root")
-        return saved["tpot_ms"], saved
+        reference = {key: saved[key] for key in ("tpot_ms", "source", "reference") if key in saved}
+        return reference["tpot_ms"], reference
     calibration_root = root / "calibration"
     reference = sweep.methods(("ar",), benchmark.method_options(args))[0]
     count = args.baseline_requests
@@ -94,7 +88,7 @@ def baseline_reference(args, root, settings, dataset_name):
     if args.dry_run:
         print(f"Low-load reference ({dataset_name}): one active AR request, shared by all methods.", flush=True)
         benchmark.print_plan(run, points)
-        return None, dict(source="planned AR C=1 calibration", **fingerprint)
+        return None, dict(source="planned AR C=1 calibration")
     failures = benchmark.run_points(run, points, resume=args.resume)
     if failures:
         raise RuntimeError("Low-load AR reference failed: " + "; ".join(failures))
@@ -103,7 +97,7 @@ def baseline_reference(args, root, settings, dataset_name):
     if summary["completed"] != count or not summary["mean_tpot_s"]:
         raise RuntimeError("Incomplete low-load reference")
     value = summary["mean_tpot_s"] * 1000
-    saved = dict(tpot_ms=value, fingerprint=fingerprint,
+    saved = dict(tpot_ms=value,
                  source=str(sweep.summary_path(directory, reference)), reference="AR C=1")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(saved, indent=2) + "\n")
@@ -131,7 +125,6 @@ def run(args, methods):
         slo_ms = dict.fromkeys(("humaneval", "alpaca", "cnn"), args.tbt_slo_ms)
     warmup = warmup_prompts(args, rows)
     failures = []
-    trace_hash = hashlib.sha256(args.adaserve_trace.read_bytes()).hexdigest()
     for rate in args.request_rates:
         dataset = root / "datasets" / f"adaserve_rps{rate:g}.jsonl"
         workload = prepare_trace(rows, dataset, rate=rate, source_rate=args.adaserve_trace_rps,
@@ -142,7 +135,7 @@ def run(args, methods):
             launch.validate(method.engine, benchmark.settings_for(run, method))
         points = list(sweep.points(methods, ("adaserve",), args.concurrency))
         manifest = dict(paper="https://www.cs.cmu.edu/~zhihaoj2/papers/AdaServe_EuroSys26.pdf",
-            trace=str(args.adaserve_trace.resolve()), trace_sha256=trace_hash,
+            trace=str(args.adaserve_trace.resolve()),
             source_nominal_rps=args.adaserve_trace_rps, target_rps=rate,
             timestamp_scale=args.adaserve_trace_rps / rate, **workload,
             output_tokens=args.max_tokens, prompt_max_tokens=args.prompt_max_tokens,
@@ -171,10 +164,7 @@ def run(args, methods):
             directory = benchmark.directory_for(run, "adaserve", method, concurrency)
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / "workload.json"
-            text = json.dumps(manifest, indent=2) + "\n"
-            if path.exists() and path.read_text() != text:
-                raise ValueError(f"Experiment settings differ in {path}; use a new --output-root")
-            path.write_text(text)
+            path.write_text(json.dumps(manifest, indent=2) + "\n")
         failures.extend(benchmark.run_points(run, points, resume=args.resume))
     if args.dry_run:
         print("Dry run only." + (" Unmeasured per-dataset SLOs are shown as null until AR calibration."

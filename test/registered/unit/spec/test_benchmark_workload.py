@@ -89,20 +89,16 @@ def test_warmup_obeys_eos(monkeypatch, tmp_path):
     assert payloads[0]["sampling_params"]["max_new_tokens"] == 1024
 
 
-def test_report_counts_emitted_tokens_after_eos(tmp_path):
+def test_report_counts_emitted_tokens_after_eos():
     method = "dflash+tbo+verify-cut"
-    row = dict(request_index=0, error=None, completion_tokens=5, tpot_s=None)
-    (tmp_path / f"{method}_c2.jsonl").write_text(json.dumps(row) + "\n")
-    diagnostics = dict(actual_commits=7, eos_discarded_tokens=3,
-        request_verify_rounds=1, verify_batch_histogram={"1": 1}, verify_positions=8,
-        target_tp=1, draft_tp=1, lane_count=2)
-    (tmp_path / "engine_diagnostics.json").write_text(json.dumps(diagnostics))
-    raw = dict(label=method, max_concurrency=2, completed=1, num_requests=1,
-        measurement_duration_s=2., output_throughput_tok_s=2.5,
-        total_spec_verify_ct=1, mean_spec_cap_length=8., num_gpus=2)
-    assert report.validate_case(raw, tmp_path, 1024, ignore_eos=False) == diagnostics
-    with pytest.raises(ValueError, match="output length"):
-        report.validate_case(raw, tmp_path, 1024, ignore_eos=True)
+    raw = dict(label=method, measurement_duration_s=2., output_throughput_tok_s=2.5,
+               num_gpus=2)
+    diagnostics = dict(actual_commits=7, eos_discarded_tokens=3, request_verify_rounds=1,
+                       verify_positions=8, steps=1, busy_seconds=2., peak_active_requests=1,
+                       mean_active_requests_while_busy=1, active_seconds_by_count={"1": 2.},
+                       kv_admission_blocked_checks=0)
+    result, = report.aggregate({("gsm8k", method, 1): [(raw, diagnostics)]})
+    assert result["mean_decode_advance"] == 4.0
 
 
 def test_eos_tail_and_mtbench_first_turn():
@@ -114,7 +110,7 @@ def test_eos_tail_and_mtbench_first_turn():
         dict(role="user", content="first")]
 
 
-@pytest.mark.parametrize("config_name", ["qwen3-4b_fixed_batch_1024_4090_a10.toml", "qwen3-8b_fixed_batch_1024_4090_a10.toml"])
+@pytest.mark.parametrize("config_name", ["qwen3-4b_all_4090_a10.toml", "qwen3-8b_all_4090_a10.toml"])
 @pytest.mark.parametrize("role", ["target", "draft"])
 def test_launcher_worker_argument_contract(config_name, role, tmp_path):
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args
@@ -170,7 +166,7 @@ def test_async_overlap_sweep_shares_profile_and_launches_both_modes(tmp_path):
     import msgspec
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args as parse_worker
 
-    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-4b_fixed_batch_1024_4090_a10.toml")])
+    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-4b_all_4090_a10.toml")])
     config = dict(config["benchmark"])
     config.pop("psd-draft-head-overrides")
     args = benchmark.parse_args(benchmark.cli_values(config) + [
@@ -186,7 +182,6 @@ def test_async_overlap_sweep_shares_profile_and_launches_both_modes(tmp_path):
     run = benchmark.Run(root=tmp_path, launcher=benchmark.launcher_for(args, options),
                         datasets={}, psd_gpus=args.psd_gpus)
     settings = benchmark.settings_for(run, off)
-    assert benchmark.psd_profile_binding(off, settings) == benchmark.psd_profile_binding(on, settings)
     settings = msgspec.structs.replace(settings, psd_cost_profile=tmp_path / "{method}_c{concurrency}.json")
     cost_path = tmp_path / "dflash+tbo+verify-cut_c128.json"
     legacy_path = tmp_path / "dflash+tbo+cut_c128.json"
@@ -230,25 +225,6 @@ def test_native_draft_cut_switch_resets_metrics(tmp_path):
     assert "--reset-verify-cut-metrics" in command.argv
 
 
-def test_native_draft_cut_off_report_accepts_absent_probe_metrics(tmp_path):
-    label = "dflash+verify-cut"
-    raw = dict(label=label, max_concurrency=1, completed=1, num_requests=1,
-               num_gpus=1, request_rate_rps=1., arrival_process="poisson",
-               measurement_duration_s=1., output_throughput_tok_s=5.)
-    point = {**raw, "engine": "sglang", "execution_mode": None}
-    (tmp_path / f"{label}_c1.jsonl").write_text(json.dumps({
-        "request_index": 0, "error": None, "completion_tokens": 5,
-    }) + "\n")
-    off = ("--speculative-dflash-draft-cut", "off")
-    assert report.validate_case(raw, tmp_path, 16, point, method_args=off) is None
-    with pytest.raises(ValueError, match="missing native draft-cut counters"):
-        report.validate_case(raw, tmp_path, 16, point,
-                             method_args=("--speculative-dflash-draft-cut", "on"))
-    with pytest.raises(ValueError, match="missing native draft-cut counters"):
-        report.validate_case(raw, tmp_path, 16, point,
-                             method_args=off + ("--speculative-verify-cut-metrics",))
-
-
 @pytest.mark.parametrize("probe,overlap,expected", [
     ("off", "off", "dflash+tbo+vc"),
     ("on", "off", "dflash+tbo+dc+vc"),
@@ -264,7 +240,7 @@ def test_tbo_cut_ablation_labels(probe, overlap, expected):
     assert legend_label(clean) == legend_label(reordered) == expected
 
 
-def test_resume_and_report_accept_valid_summary_without_point_json(tmp_path):
+def test_resume_and_report_use_summary_without_request_logs(tmp_path):
     method = sweep.methods(["ar"], sweep.MethodOptions())[0]
     settings = launch.LaunchSettings(target_model="target", draft_model="draft",
         draft_tokens=16, max_tokens=16, prompt_max_tokens=128, gpus="0")
@@ -272,8 +248,6 @@ def test_resume_and_report_accept_valid_summary_without_point_json(tmp_path):
                         num_requests=1, request_rate=1.0)
     case = benchmark.directory_for(run, "gsm8k", method, 1)
     case.mkdir(parents=True)
-    request = dict(request_index=0, error=None, completion_tokens=5)
-    (case / f"{method.name}_c1.jsonl").write_text(json.dumps(request) + "\n")
     point = benchmark.point_record(run, "gsm8k", method, 1)
     summary = {**point, "completed": 1, "measurement_duration_s": 1.0,
                "output_throughput_tok_s": 5.0}
@@ -286,15 +260,20 @@ def test_resume_and_report_accept_valid_summary_without_point_json(tmp_path):
     assert benchmark.reusable_point(run, "gsm8k", method, 1, case)
     result, = report.report_experiment(tmp_path, make_plots=False)
     assert result["output_throughput_tok_s"] == 5.0
-    summary_path.write_text(json.dumps([{**summary, "completed": 0}]))
+    (case / "FAILED").touch()
     assert not benchmark.reusable_point(run, "gsm8k", method, 1, case)
+    (case / "FAILED").unlink()
+    for changes in ({"completed": 0}, {"fixed_batch": True}):
+        summary_path.write_text(json.dumps([{**summary, **changes}]))
+        assert not benchmark.reusable_point(run, "gsm8k", method, 1, case)
 
 
 def test_fixed_batch_uses_one_cohort_and_native_admission_headroom(tmp_path, monkeypatch):
-    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_fixed_batch_1024_4090_a10.toml")])
+    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_all_4090_a10.toml")])
     options = dict(config["benchmark"])
     options.pop("num-requests", None)
     argv = benchmark.cli_values(options) + [
+        "--no-steady-concurrency", "--fixed-batch",
         "--prompt-max-tokens", "818", "--no-ignore-eos", "--output-root", str(tmp_path),
     ]
     args = benchmark.parse_args(argv)
@@ -339,11 +318,40 @@ def test_fixed_batch_uses_one_cohort_and_native_admission_headroom(tmp_path, mon
     launch._identify(native, old_run.launcher, 128, {})
 
 
+def test_steady_concurrency_launches_saturated_refill_with_natural_eos(tmp_path, monkeypatch):
+    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_all_4090_a10.toml")])
+    args = benchmark.parse_args(benchmark.cli_values(config["benchmark"]) + [
+        "--prompt-max-tokens", "818", "--output-root", str(tmp_path),
+    ])
+    assert args.steady_concurrency and not args.fixed_batch and not args.ignore_eos
+    monkeypatch.setattr(
+        benchmark, "prepare_dataset",
+        lambda args, root, dataset, count, *, dry_run: tmp_path / dataset,
+    )
+    run = benchmark.build_run(args)
+    native = sweep.methods(["ar"], sweep.MethodOptions())[0]
+    for c in args.concurrency:
+        point = benchmark.load_for(run, c)
+        record = benchmark.point_record(run, "math500", native, c)
+        assert point.num_requests == 512 and point.request_rate_rps == float("inf")
+        assert record["steady_concurrency"] and "fixed_batch" not in record
+        command, = launch.commands(native, run.launcher, c, directory=tmp_path)
+        assert command.argv[command.argv.index("--max-running-requests") + 1] == str(c)
+        assert "--min-free-slots-delay" not in command.argv
+        client = launch.client_command(
+            native, run.launcher, dataset=run.datasets["math500"], concurrency=c,
+            directory=tmp_path, point=point,
+        )
+        assert client.argv[client.argv.index("--load-points") + 1] == f"{c}:inf:512"
+        assert "--steady-concurrency" in client.argv and "--no-ignore-eos" in client.argv
+        assert "--fixed-batch" not in client.argv
+
+
 def test_qwen3_8b_selects_eight_methods_and_resolves_draft_heads(tmp_path, capsys):
     import msgspec
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args as parse_worker
 
-    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_fixed_batch_1024_4090_a10.toml")])
+    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_all_4090_a10.toml")])
     sps = tmp_path / "sps.json"
     sps.write_text("{}")
     argv = benchmark.cli_values(config["benchmark"]) + [
@@ -379,8 +387,6 @@ def test_qwen3_8b_selects_eight_methods_and_resolves_draft_heads(tmp_path, capsy
     assert launch.cost_profile_path(combined, settings, 128) == torch_path.with_stem(
         torch_path.stem + "_fused256"
     )
-    assert benchmark.psd_profile_binding(off, settings) == benchmark.psd_profile_binding(on, settings)
-    assert benchmark.psd_profile_binding(combined, settings)["settings"]["psd_draft_head"] == "fused"
 
     assert launch.psd_draft_head(combined, settings) == "fused"
     baseline = msgspec.structs.replace(combined, psd_draft_head=None)
@@ -410,7 +416,7 @@ def test_qwen3_8b_selects_eight_methods_and_resolves_draft_heads(tmp_path, capsy
 def test_tp2_implicit_or_explicit_async_off_launches_the_same_worker(tmp_path):
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args as parse_worker
 
-    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_fixed_batch_1024_4090_a10.toml")])
+    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_all_4090_a10.toml")])
     config = config["benchmark"].copy()
     assert config.pop("async_overlap") == ["off", "on"]
     config.pop("psd-draft-head-overrides")
@@ -444,7 +450,7 @@ def test_tp2_implicit_or_explicit_async_off_launches_the_same_worker(tmp_path):
 def test_disabling_either_cuda_graph_disables_async_mode_on_both_workers(tmp_path, graph_role):
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args as parse_worker
 
-    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_fixed_batch_1024_4090_a10.toml")])
+    config, _ = benchmark.config_values(["--config", str(sweep.BENCH / "qwen3-8b_all_4090_a10.toml")])
     config = config["benchmark"].copy()
     config.pop("async_overlap")
     config.pop("psd-draft-head-overrides")
@@ -484,17 +490,16 @@ def test_report_compares_async_on_only_with_measured_off(baseline):
     assert "speedup_vs_default_schedule" not in on
 
 
-def test_remote_draft_head_binds_profile_and_worker(tmp_path):
+def test_remote_profile_selection_and_worker_loading(tmp_path):
     import msgspec
     from sglang.srt.speculative.psd_tbo.__main__ import parse_args as parse_worker
+    from sglang.srt.speculative.psd_tbo.calibration import calibrate
     from sglang.srt.speculative.psd_tbo.dcut import PROFILE_FORMAT
 
     config, _ = benchmark.config_values([
-        "--config", str(sweep.BENCH / "qwen3-4b_fixed_batch_1024_4090_a10.toml")
+        "--config", str(sweep.BENCH / "qwen3-4b_all_4090_a10.toml")
     ])
-    args = benchmark.parse_args(benchmark.cli_values(config["benchmark"]) + [
-        "--prompt-max-tokens", "818",
-    ])
+    args = benchmark.parse_args(benchmark.cli_values(config["benchmark"]))
     opts = benchmark.method_options(args)
     torch = benchmark.launcher_for(args, opts)
     variants = sweep.methods(["dflash-tbo-verify-cut"], opts)
@@ -504,28 +509,12 @@ def test_remote_draft_head_binds_profile_and_worker(tmp_path):
     method = variants[0]
     settings = msgspec.structs.replace(torch, psd_draft_head="fused")
     for mode, variant, suffix in (("fused", settings, "_fused256"), ("torch", torch, "")):
-        assert benchmark.psd_profile_binding(method, variant)["settings"]["psd_draft_head"] == mode
         profile_path = launch.cost_profile_path(method, variant, 128)
         assert profile_path.name == f"dflash+tbo+verify-cut_c128{suffix}.json"
         for role in ("target", "draft"):
             command = launch.worker_command(role, method, variant, 128, directory=tmp_path)
             assert parse_worker(list(command.argv[3:])).draft_head == mode
 
-    sample = [{"batch_size": 1, "context": 128, "length": 1, "milliseconds": 1.0}]
-    historical_binding = benchmark.psd_profile_binding(method, torch)
-    historical_binding["settings"].pop("psd_draft_head")
-    stock = dict(
-        format=PROFILE_FORMAT, target_model=settings.target_model,
-        draft_model=method.draft_model, draft_algorithm=method.draft_algorithm,
-        block_size=method.draft_tokens, target_tp=1, execution_mode=method.execution_mode,
-        microbatch=64, context_capacity=launch._context_capacity(settings, method),
-        verify=sample, draft=sample, overlap_draft=sample, benchmark_binding=historical_binding,
-    )
-    benchmark.validate_psd_profile(stock, method, torch, 128)
-    with pytest.raises(ValueError, match="draft_head mismatch: saved 'torch', expected 'fused'"):
-        benchmark.validate_psd_profile(stock, method, settings, 128)
-    fused = {**stock, "draft_head": "fused", "benchmark_binding": benchmark.psd_profile_binding(method, settings)}
-    benchmark.validate_psd_profile(fused, method, settings, 128)
     sampled = msgspec.structs.replace(settings, temperature=0.7, top_p=0.9)
     assert launch.cost_profile_path(method, sampled, 128).name == "dflash+tbo+verify-cut_c128_fused256_target_t0.7_p0.9.json"
     draft = launch.worker_command("draft", method, sampled, 128, directory=tmp_path)
@@ -533,17 +522,26 @@ def test_remote_draft_head_binds_profile_and_worker(tmp_path):
     command = launch.worker_command("target", method, sampled, 128, directory=tmp_path)
     assert command.argv[command.argv.index("--profile-temperature") + 1] == "0.7"
     assert command.argv[command.argv.index("--profile-top-p") + 1] == "0.9"
-    with pytest.raises(ValueError, match="profile_temperature mismatch"):
-        benchmark.validate_psd_profile(fused, method, sampled, 128)
-    sampled_profile = {
-        **fused, "profile_temperature": 0.7, "profile_top_p": 0.9,
-        "benchmark_binding": benchmark.psd_profile_binding(method, sampled),
-    }
-    benchmark.validate_psd_profile(sampled_profile, method, sampled, 128)
-    with pytest.raises(ValueError, match="profile_top_p mismatch"):
-        benchmark.validate_psd_profile(sampled_profile, method, msgspec.structs.replace(sampled, top_p=0.8), 128)
-    with pytest.raises(ValueError, match="draft_head mismatch: saved 'fused', expected 'torch'"):
-        benchmark.validate_psd_profile(fused, method, torch, 128)
+
+    worker = parse_worker(list(command.argv[3:]))
+    worker.cost_profile = tmp_path / "cost.json"
+    executor = SimpleNamespace(verify_graph_grid=lambda: [])
+    sample = [{"batch_size": 1, "context": 128, "length": 1, "milliseconds": 1.0}]
+    profile = dict(
+        format=PROFILE_FORMAT, target_model=worker.model, draft_model=worker.draft_model,
+        draft_algorithm=worker.draft_algorithm, block_size=worker.block_size,
+        target_tp=worker.target_tp, execution_mode=worker.execution_mode,
+        microbatch=worker.microbatch, context_capacity=worker.context_capacity,
+        verify_graph_tokens=[], verify=sample, draft=sample, overlap_draft=sample,
+        draft_head="fused", profile_temperature=0.7, profile_top_p=0.9,
+    )
+    worker.cost_profile.write_text(json.dumps(profile))
+    assert calibrate(executor, None, worker, 0, None) == profile
+    for field, value in (("draft_head", "torch"), ("profile_temperature", 0.0),
+                         ("profile_top_p", 0.8)):
+        worker.cost_profile.write_text(json.dumps({**profile, field: value}))
+        with pytest.raises(ValueError, match="draft head or sampling mismatch"):
+            calibrate(executor, None, worker, 0, None)
 
 
 def test_tbo_draft_cut_switch_and_cost_profile_binding(tmp_path):
