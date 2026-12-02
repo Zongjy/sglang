@@ -6,9 +6,8 @@ import torch
 import torch.nn.functional as F
 
 from ..dflash_draft_probe import (
-    BOUNDED_REPAIR_BATCH_MULTIPLIER,
+    active_frontier_swap_stats,
     boundary_probe_mask,
-    bounded_boundary_mask,
 )
 
 
@@ -230,8 +229,10 @@ class DraftHead:
 DRAFT_CUT_ROW_QUANTUM = 32
 
 
-def project_bounded_draft_cut(hidden, project, limits, history, budget, pilot, repair):
-    """Run both projection graphs with GPU-selected rows and fixed capacities."""
+def project_bounded_draft_cut(
+    hidden, project, limits, history, budget, pilot, repair=0, *, return_swap_stats=False,
+):
+    """Run Stage-1 pilot and Stage-2 active-frontier repair with fixed capacities."""
     batch, depth, width = hidden.shape
     count = batch * depth
     # Pad the captured shapes with a separate row so extra work cannot become
@@ -253,13 +254,28 @@ def project_bounded_draft_cut(hidden, project, limits, history, budget, pilot, r
 
     seed = boundary_probe_mask(history, budget, legal)
     evaluate(seed, pilot)
-    if repair:
-        extra = bounded_boundary_mask(
-            observed, budget, min(repair, BOUNDED_REPAIR_BATCH_MULTIPLIER * batch), legal
+    swap_stats = None
+    if repair > 0 or return_swap_stats:
+        order, swap_gains, positive, base_gain = active_frontier_swap_stats(
+            observed, budget, legal
         )
-        evaluate(extra, repair)
+        if return_swap_stats:
+            cum = swap_gains.cumsum(0)
+            q = DRAFT_CUT_ROW_QUANTUM
+            sample_idx = torch.arange(q - 1, count, q, device=hidden.device)
+            sampled = cum.index_select(0, sample_idx) if sample_idx.numel() else cum[:0]
+            swap_stats = (base_gain, positive.sum(), sampled)
+        if repair > 0:
+            rank = torch.arange(count, device=hidden.device)
+            take = positive & (rank < repair)
+            extra = torch.zeros_like(take).scatter_(0, order, take).view(depth, batch).T
+            evaluate(extra, repair)
     lengths = (observed >= 0).sum(dim=1)
-    return ids[:count].view(batch, depth), observed.clamp_min(0), lengths, lengths - seed.sum(dim=1)
+    repairs = lengths - seed.sum(dim=1)
+    result = (ids[:count].view(batch, depth), observed.clamp_min(0), lengths, repairs)
+    if return_swap_stats:
+        return (*result, swap_stats)
+    return result
 
 
 class BoundedDraftHead:
@@ -292,6 +308,21 @@ class BoundedDraftHead:
             weight.device, grid,
             lambda rows: self.Bucket(hidden[:rows], weight, min(rows, max_chunk), fused),
         )
+        self.head_ms = {}
+        stream = torch.cuda.current_stream(weight.device)
+        for rows, state in self.buckets.items():
+            run_bucket(state)
+            samples = []
+            for _ in range(3):
+                e0 = torch.cuda.Event(enable_timing=True)
+                e1 = torch.cuda.Event(enable_timing=True)
+                e0.record(stream)
+                run_bucket(state)
+                e1.record(stream)
+                e1.synchronize()
+                samples.append(e0.elapsed_time(e1))
+            samples.sort()
+            self.head_ms[int(rows)] = max(0.001, samples[1])
 
     def supports(self, pilot, repair):
         return pilot in self.buckets and (repair == 0 or repair in self.buckets)
@@ -310,12 +341,15 @@ class ContextKVGraphs:
     including when a measured cost table is reused.
     """
 
-    def __init__(self, executor):
+    def __init__(self, executor, *, feature_width=None):
         self.executor = executor
         maximum = executor.args.microbatch * executor.window
         self.grid = batch_buckets(maximum)
+        self.width = int(
+            executor.model.fc.in_features if feature_width is None else feature_width
+        )
         self.features = torch.zeros(
-            (maximum, executor.model.fc.in_features),
+            (maximum, self.width),
             device=executor.device,
             dtype=torch.bfloat16,
         )

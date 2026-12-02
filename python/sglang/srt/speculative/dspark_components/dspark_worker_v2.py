@@ -856,13 +856,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                     previous_index, previous_lengths = self._probe_previous
                     positions = [previous_index.get(rid, 0) for rid in rids]
                     history = previous_lengths[torch.tensor(positions, device=device)]
+                step_time_ms = (
+                    self._verify_planner._dcut_planner.last_predicted_step_ms
+                )
                 if graphs is None:
                     tokens, measured, counts = project_bounded_boundaries(
                         hidden, project, staged_dcut_budget, history
                     )
                 else:
                     tokens, measured, counts = graphs.project(
-                        hidden, staged_dcut_budget, history
+                        hidden, staged_dcut_budget, history, step_time_ms=step_time_ms
                     )
                 if counts["active_steps"]:
                     known = measured >= 0

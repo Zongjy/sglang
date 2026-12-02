@@ -2,6 +2,7 @@ import unittest
 
 import torch
 
+
 class NativeBoundaryProbeTest(unittest.TestCase):
     def test_boundary_rows_follow_current_k_and_membership(self):
         from sglang.srt.speculative.dflash_draft_probe import boundary_probe_rows
@@ -17,8 +18,8 @@ class NativeBoundaryProbeTest(unittest.TestCase):
         self.assertEqual(counts([5, 1, 0], 0), [1, 1, 1])
 
 
-class BoundedBoundaryProbeTest(unittest.TestCase):
-    def test_repair_caps_and_stays_prefix_closed(self):
+class CertifiedActiveFrontierProbeTest(unittest.TestCase):
+    def test_active_frontier_stays_prefix_closed_and_positive_swap_only(self):
         from sglang.srt.speculative.dflash_draft_probe import (
             boundary_probe_rows,
             impute_tail_confidence,
@@ -50,7 +51,6 @@ class BoundedBoundaryProbeTest(unittest.TestCase):
                 self.assertGreaterEqual(known.sum().item(), minimum)
                 self.assertFalse((known[:, 1:] & ~known[:, :-1]).any())
                 self.assertTrue(torch.equal(ids[known], (hidden[:, :, 0] + 1)[known]))
-                self.assertLessEqual(counts["repair_rows"], 2 * batch)
                 self.assertLessEqual(len(calls), 2)
                 self.assertEqual(sum(calls), counts["evaluated_rows"])
                 forecast = impute_tail_confidence(measured, known)
@@ -58,6 +58,33 @@ class BoundedBoundaryProbeTest(unittest.TestCase):
                 if counts["active_steps"]:
                     seed = boundary_probe_rows(history, budget, depth).numel()
                     self.assertEqual(counts["evaluated_rows"], seed + counts["repair_rows"])
+
+    def test_cost_aware_repair_skips_when_head_cost_exceeds_gain(self):
+        from sglang.srt.speculative.dflash_draft_probe import project_bounded_boundaries
+
+        batch, depth = 4, 8
+        hidden = torch.arange(batch * depth).reshape(batch, depth, 1)
+        history = torch.tensor([0, 3, 3, 3], dtype=torch.long)
+        # Req 0 is bursty (0.98), reqs 1..3 are weak (0.2) -> positive swap gain exists!
+        conf = torch.tensor([0.98] * depth + [0.2] * (3 * depth))
+
+        def project(rows):
+            ids = rows[:, 0]
+            return ids + 1, conf[ids]
+
+        # Expensive head (100ms vs 10ms step) -> cost model skips Stage 2 (R* = 0)!
+        _, _, counts_skip = project_bounded_boundaries(
+            hidden, project, 6, history,
+            head_cost_fn=lambda r: 100.0, step_time_ms=10.0, capacities=(4, 8, 16),
+        )
+        self.assertEqual(counts_skip["repair_rows"], 0)
+
+        # Cheap head (0.1ms vs 10ms step) -> cost model runs Stage 2 (R* > 0)!
+        _, _, counts_run = project_bounded_boundaries(
+            hidden, project, 6, history,
+            head_cost_fn=lambda r: 0.1, step_time_ms=10.0, capacities=(4, 8, 16),
+        )
+        self.assertGreater(counts_run["repair_rows"], 0)
 
     def test_unprojected_zero_confidence_cannot_win_ties(self):
         from types import SimpleNamespace
@@ -118,6 +145,7 @@ class NativeBoundaryGraphTest(unittest.TestCase):
             IdentityHead(), 9, depth, (8, 16, 32, 48, 63), width,
             torch.float32, "cuda",
         )
+        self.assertTrue(all(ms > 0 for ms in graphs.head_ms.values()))
         for batch in (9, 3, 1, 7, 9):
             hidden = torch.randn(batch, depth + 1, width, device="cuda")[:, 1:]
             hidden[::3].fill_(0)
@@ -130,7 +158,6 @@ class NativeBoundaryGraphTest(unittest.TestCase):
                 torch.testing.assert_close(graph_q, eager_q, rtol=0, atol=0)
                 known = eager_q >= 0
                 self.assertTrue(torch.equal(graph_ids[known], eager_ids[known]))
-                self.assertLessEqual(counts["repair_rows"], 2 * batch)
                 self.assertGreaterEqual(counts["projected_rows"], counts["evaluated_rows"])
                 self.assertEqual(counts["evaluated_rows"], known.sum().item())
                 saved = graph_q.clone()

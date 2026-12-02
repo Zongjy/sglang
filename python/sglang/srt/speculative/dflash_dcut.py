@@ -196,6 +196,7 @@ class DFlashDcutPlanner:
         self._staged_event = None
         self.calibrator = None
         self.forced_budget_frac = None
+        self.last_predicted_step_ms = None
         self.metrics = None
         self._metric_pending = None
         if record_metrics:
@@ -268,12 +269,18 @@ class DFlashDcutPlanner:
         survival = compute_sort_survival(confidence)
         if survival.device.type != "cpu":
             survival = survival.cpu()
-        return compute_verify_token_budget(
+        decision = compute_verify_token_budget(
             history_survival_probs=survival,
             sps_table=self._cost_table_for_graph(bs, grid, draft_bs),
             cfg=self.cfg,
             num_anchor_requests=bs,
-        ).budget
+        )
+        self.last_predicted_step_ms = (
+            decision.predicted_step_seconds * 1000.0
+            if decision.predicted_step_seconds is not None
+            else None
+        )
+        return decision.budget
 
     def _budget_from_staged(self, grid):
         if self._staged_event is not None:

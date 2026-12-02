@@ -1,5 +1,3 @@
-# Fixed-batch decode throughput with 1024 output tokens per request.
-# GPU07-R fixed-concurrency serving benchmark with 32 held-out warmup prompts per point.
 [benchmark]
 methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
 method-labels = [
@@ -30,10 +28,10 @@ psd-dflash-backend = "dflash"
 # The plain TBO and VC controls use Torch128. The final method uses Fused256.
 psd-draft-head = "torch"
 psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
-output-root = "results/qwen3-4b_all_4090_a10_261127/fixed_batch_1024"
-dflash-sps-table = "results/qwen3-4b_all_4090_a10_261127/steady_concurrency/cost/native_b16_tp1_ctx512_compact.json"
+output-root = "results/qwen3-4b_all_ignore-eos_261130"
+dflash-sps-table = "results/qwen3-4b_all_ignore-eos_261130/cost/native_b16_tp1_ctx512_compact.json"
 # Keep separate cost profiles when changing the draft head or sampling settings.
-psd-cost-profile = "results/qwen3-4b_all_4090_a10_261127/steady_concurrency/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+psd-cost-profile = "results/qwen3-4b_all_ignore-eos_261130/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
 gpus = "0" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP1.
 psd-gpus = "0" # TBO target on GPU07, TP1.

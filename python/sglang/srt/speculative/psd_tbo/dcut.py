@@ -106,6 +106,9 @@ class CostModel:
             )
         self.profile = profile
         self.scales = {}
+        self.head_fractions = {}
+        self.aux_post_ms = 0.0
+        self.draft_head_ms = {}
         grid = profile.get("verify_graph_tokens", [])
         if grid != sorted(set(grid)) or any(type(n) is not int or n <= 0 for n in grid):
             raise ValueError("invalid verify graph grid")
@@ -206,6 +209,104 @@ class CostModel:
         observed = min(previous * 2, max(previous / 2, observed))
         self.scales[key] = 0.9 * previous + 0.1 * observed
 
+    def head_fraction(self, batch_size, context):
+        return self.head_fractions.get(self.bucket("draft", batch_size, context), 0.5)
+
+    def predict_draft(self, batch_size, context, length, *, row_ratio=1.0, include_aux=False):
+        dense = self.predict("draft", batch_size, context, length)
+        r = min(1.0, max(0.0, float(row_ratio)))
+        if r < 1.0:
+            h = self.head_fraction(batch_size, context)
+            ms = max(0.001, dense * ((1.0 - h) + h * r))
+        else:
+            ms = dense
+        return ms + (self.aux_post_ms if include_aux else 0.0)
+
+    def observe_draft_cut(self, batch_size, context, length, row_ratio, milliseconds):
+        if not math.isfinite(milliseconds) or milliseconds <= 0:
+            raise ValueError("invalid measured cut-draft time")
+        r = float(row_ratio)
+        if not (0.0 < r < 0.98):
+            return
+        dense = self.predict("draft", batch_size, context, length)
+        if dense <= 0:
+            return
+        implied_h = min(0.85, max(0.0, (1.0 - milliseconds / dense) / (1.0 - r)))
+        key = self.bucket("draft", batch_size, context)
+        previous = self.head_fractions.get(key, 0.5)
+        self.head_fractions[key] = 0.85 * previous + 0.15 * implied_h
+
+    def observe_aux_post(self, milliseconds):
+        if not math.isfinite(milliseconds) or milliseconds < 0:
+            return
+        if self.aux_post_ms == 0.0:
+            self.aux_post_ms = float(milliseconds)
+        else:
+            self.aux_post_ms = 0.8 * self.aux_post_ms + 0.2 * float(milliseconds)
+
+    def set_draft_head_ms(self, head_ms):
+        self.draft_head_ms = {int(k): float(v) for k, v in head_ms.items() if float(v) > 0}
+
+    def predict_head_ms(self, batch_size, context, length, rows, dense_rows):
+        if rows <= 0:
+            return 0.0
+        if self.draft_head_ms:
+            keys = sorted(self.draft_head_ms)
+            idx = bisect_left(keys, rows)
+            if idx < len(keys):
+                return self.draft_head_ms[keys[idx]]
+            return self.draft_head_ms[keys[-1]]
+        dense = self.predict("draft", batch_size, context, length)
+        h = self.head_fraction(batch_size, context)
+        return max(0.001, dense * h * (rows / max(1, dense_rows)))
+
+    def select_repair_budget(
+        self,
+        swap_stats,
+        *,
+        batch_size,
+        context,
+        committed,
+        pilot_rows,
+        dense_rows,
+        peer_verify_ms=0.0,
+        quantum=32,
+        include_aux=True,
+    ):
+        """Choose R* in {0, q, 2q, ...} maximizing (G_1 + Delta_G(R)) / T(R)."""
+        demand = int(swap_stats.get("repair_demand", 0))
+        cum_gains = swap_stats.get("cum_gains") or []
+        base_gain = float(swap_stats.get("base_gain", batch_size))
+        if demand <= 0 or not cum_gains or dense_rows <= pilot_rows:
+            return 0
+        aux = self.aux_post_ms if include_aux else 0.0
+        stage1_ms = self.predict_draft(
+            batch_size, context, committed, row_ratio=pilot_rows / dense_rows
+        )
+        max_room = max(0, dense_rows - quantum - pilot_rows)
+
+        def cycle_ms(repair_rows):
+            d_ms = stage1_ms + (
+                self.predict_head_ms(batch_size, context, committed, repair_rows, dense_rows)
+                if repair_rows > 0
+                else 0.0
+            ) + aux
+            return max(peer_verify_ms, d_ms) if peer_verify_ms > 0 else d_ms
+
+        best_r = 0
+        best_score = base_gain / max(1e-6, cycle_ms(0))
+        for idx, delta_g in enumerate(cum_gains):
+            cap = (idx + 1) * quantum
+            if cap > max_room:
+                break
+            score = (base_gain + float(delta_g)) / max(1e-6, cycle_ms(cap))
+            if score > best_score:
+                best_score = score
+                best_r = cap
+            if cap >= demand:
+                break
+        return best_r
+
     def outside_profile(self, kind, batch_size, context, length):
         return any(
             value < low or value > high
@@ -254,6 +355,8 @@ class CostModel:
         slo_rescue_max=8,
         slo_rescue_extra=2,
         cut_policy="cut-greedy",
+        peer_draft_row_ratio=1.0,
+        peer_aux_ms=0.0,
     ):
         """Maximize expected MAT/max(V,D) using TBO contention costs by default.
 
@@ -288,7 +391,11 @@ class CostModel:
             raise ValueError("SLO allocation requires a SLO CUT policy")
         window = len(confidence[0]) + 1
         ranked = _rank_chain(confidence, limits, survival)
-        base_draft = self.predict("draft", *peer) if peer is not None else 0.0
+        base_draft = (
+            self.predict_draft(*peer, row_ratio=peer_draft_row_ratio) + peer_aux_ms
+            if peer is not None
+            else 0.0
+        )
         graph_costs = self._graph_costs(
             bs, context, len(ranked), peer, window, objective, base_draft
         )

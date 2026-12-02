@@ -78,6 +78,93 @@ def load_checkpoint_tensor(path, key, *, device="cuda:0"):
     raise ValueError(f"checkpoint does not contain {key}")
 
 
+def _fc_dims(fc):
+    in_dim = fc.in_features if hasattr(fc, "in_features") else fc.input_size
+    out_dim = fc.out_features if hasattr(fc, "out_features") else fc.output_size
+    return int(in_dim), int(out_dim)
+
+
+class TargetFeatureProjector:
+    """Project K-layer concatenated DFlash target features (K*H -> H) on target GPU.
+
+    Mathematically identical to DFlashDraftModel.project_target_hidden:
+        hidden_norm(fc(features))
+    Shrinking features from K*H to H before NCCL transfer cuts wire traffic by Kx
+    (5x on Qwen3, 8x on Qwen3.5) and removes the fc + hidden_norm GEMM from the
+    drafter GPU. Follower TP ranks (rank > 0) never transmit features, so they
+    only track the projected width without loading weights or running GEMMs.
+    """
+
+    def __init__(self, draft_model_path, *, device, rank=0):
+        from safetensors import safe_open
+        from sglang.srt.layers.layernorm import RMSNorm
+
+        checkpoint = resolve_checkpoint(draft_model_path)
+        config = json.loads((checkpoint / "config.json").read_text())
+        eps = float(config.get("rms_norm_eps", 1e-6))
+        self.rank = rank
+        self.device = device
+        self.fc_weight = None
+        self.hidden_norm = None
+        if rank == 0:
+            self.fc_weight = load_checkpoint_tensor(
+                draft_model_path, "fc.weight", device=device
+            )
+            norm_weight = load_checkpoint_tensor(
+                draft_model_path, "hidden_norm.weight", device=device
+            )
+            self.out_features, self.in_features = (
+                int(self.fc_weight.shape[0]),
+                int(self.fc_weight.shape[1]),
+            )
+            self.hidden_norm = RMSNorm(self.out_features, eps=eps).to(
+                device=device, dtype=torch.bfloat16
+            )
+            self.hidden_norm.weight.data.copy_(norm_weight)
+        else:
+            index = checkpoint / "model.safetensors.index.json"
+            if index.is_file():
+                weight_map = json.loads(index.read_text())["weight_map"]
+                shards = (
+                    [checkpoint / weight_map["fc.weight"]]
+                    if "fc.weight" in weight_map
+                    else []
+                )
+            else:
+                shards = sorted(checkpoint.glob("*.safetensors"))
+            shape = None
+            has_norm = False
+            for shard in shards:
+                with safe_open(shard, framework="pt", device="cpu") as reader:
+                    keys = reader.keys()
+                    if "fc.weight" in keys:
+                        shape = reader.get_slice("fc.weight").get_shape()
+                    if "hidden_norm.weight" in keys:
+                        has_norm = True
+            if shape is None or not has_norm:
+                raise ValueError("checkpoint does not contain fc.weight and hidden_norm.weight")
+            self.out_features, self.in_features = int(shape[0]), int(shape[1])
+
+    def __call__(self, features):
+        if features is None or features.numel() == 0:
+            return features
+        if features.shape[-1] == self.out_features:
+            return features
+        if features.shape[-1] != self.in_features:
+            raise ValueError(
+                f"target feature width {features.shape[-1]} does not match "
+                f"draft fc.in_features {self.in_features}"
+            )
+        if self.rank != 0:
+            return torch.empty(
+                (features.shape[0], self.out_features),
+                dtype=torch.bfloat16,
+                device=features.device,
+            )
+        projected = torch.nn.functional.linear(features, self.fc_weight)
+        return self.hidden_norm(projected).contiguous()
+
+
 def remote_spec_kwargs(args, *, draft):
     """Keep target feature capture and draft query sizing on one native family."""
     algorithm = getattr(args, "draft_algorithm", "dflash")
@@ -572,7 +659,12 @@ class RemoteDraftExecutor(NativeExecutor):
             # The ordinary draft graphs have a single bidirectional anchor.
             # SBO-spectre captures its causal multi-anchor attention separately.
             self.worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+            _, proj_width = _fc_dims(self.model.fc)
+            self.context_graphs = (
+                ContextKVGraphs(self, feature_width=proj_width)
+                if self.graph_enabled
+                else None
+            )
             self.sbo_spectre_draft = SboSpectreDraftRunner(self)
             return
         default_head = "fused" if args.execution_mode == "psd_tbo" else "torch"
@@ -584,7 +676,12 @@ class RemoteDraftExecutor(NativeExecutor):
             self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
         self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
         self.dense_graph = self.runner.decode_cuda_graph_runner
-        self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
+        _, proj_width = _fc_dims(self.model.fc)
+        self.context_graphs = (
+            ContextKVGraphs(self, feature_width=proj_width)
+            if self.graph_enabled
+            else None
+        )
         if self.graph_enabled and getattr(args, "draft_cut", "off") == "on":
             # Keep the normal dense draft graph for the online baseline. The
             # bounded path needs the same backbone with its head left outside.
@@ -608,7 +705,12 @@ class RemoteDraftExecutor(NativeExecutor):
             self.pre_draft = PreDraftRunner(self, args.pre_draft_branch_grid)
 
     def materialize_context(self, features, positions, locations):
-        hidden = self.model.project_target_hidden(features)
+        _, proj_width = _fc_dims(self.model.fc)
+        hidden = (
+            features
+            if features.shape[-1] == proj_width
+            else self.model.project_target_hidden(features)
+        )
         for layer in self.model.layers:
             attn = layer.self_attn
             context = self.model.prepare_context_hidden_for_kv(layer, hidden)
@@ -641,9 +743,11 @@ class RemoteDraftExecutor(NativeExecutor):
         self.release(set(message.get("release_slots", [])))
         prefix = [s + n for s, n in zip(starts, counts)]
         features, bonus = values["features"], values["bonus"]
-        expected_width = self.model.fc.in_features
+        raw_width, proj_width = _fc_dims(self.model.fc)
         if (
-            tuple(features.shape) != (sum(counts), expected_width)
+            features.ndim != 2
+            or features.shape[0] != sum(counts)
+            or features.shape[1] not in (raw_width, proj_width)
             or features.dtype != torch.bfloat16
         ):
             raise ValueError("target features have incorrect shape or dtype")
@@ -652,7 +756,7 @@ class RemoteDraftExecutor(NativeExecutor):
         if any(p + self.window > self.capacity for p in prefix):
             raise ValueError("draft would exceed context capacity")
         _, positions, locations = self.geometry(ids, starts, counts)
-        if self.context_graphs is None:
+        if self.context_graphs is None or features.shape[1] != self.context_graphs.width:
             self.materialize_context(features, positions, locations)
         else:
             self.context_graphs.run(features, positions, locations)
@@ -736,17 +840,29 @@ class RemoteDraftExecutor(NativeExecutor):
         if sparse:
             hidden = out.hidden_states[:batch * self.window].reshape(batch, self.window, -1)[:, 1:]
             limits, history = cut_geometry.unbind()
-            proposed, scores, lengths, repairs = project_bounded_draft_cut(
+            proposed, scores, lengths, repairs, swap_stats = project_bounded_draft_cut(
                 hidden, self.bounded_head.project, limits, history, draft_cut_k, pilot, repair,
+                return_swap_stats=True,
             )
+            base_gain_t, demand_t, sampled_t = swap_stats
             layout = torch.stack((lengths, repairs), dim=1)
             if model_gate is not None:
                 model_gate.finish_vocab_output()
-            # Transfer the lengths and confidence together after both heads
-            # have run. The second projection never waits for a host read.
+            # Transfer lengths, confidence, and compact Stage-1 swap stats together.
+            swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t))
             rows = torch.cat((layout.to(scores.dtype), scores), dim=1).cpu().tolist()
+            swap_host = swap_vec.cpu().tolist()
             response["draft_candidate_limits"] = [int(row[0]) for row in rows]
             response["confidence"] = [row[2:] for row in rows]
+            response["draft_cut_swap_stats"] = dict(
+                base_gain=swap_host[0],
+                repair_demand=int(round(swap_host[1])),
+                cum_gains=swap_host[2:],
+            )
+            head_ms = getattr(self.bounded_head, "head_ms", None)
+            if head_ms and not getattr(self, "_sent_head_ms", False):
+                response["draft_head_ms"] = head_ms
+                self._sent_head_ms = True
             evaluated_rows = sum(response["draft_candidate_limits"])
             repair_rows = sum(int(row[1]) for row in rows)
         else:
@@ -1010,6 +1126,14 @@ class TargetExecutor(NativeExecutor):
             self.lane_workspaces = [
                 VerifyWorkspace(self.device, split, self.window) for _ in range(2)
             ]
+        self.feature_projector = None
+        if draft_algorithm(self) == "dflash" and self.capture_target_features:
+            try:
+                self.feature_projector = TargetFeatureProjector(
+                    args.draft_model, device=self.device, rank=rank
+                )
+            except ValueError:
+                self.feature_projector = None
 
     def stage_verify(self, lane_index, candidates, keep):
         from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
@@ -1031,7 +1155,10 @@ class TargetExecutor(NativeExecutor):
 
     @property
     def context_bytes_per_token(self):
-        """Raw context row sent to the draft, before allocating prefill features."""
+        """Context row bytes sent to the draft (projected H when target fc is active)."""
+        projector = getattr(self, "feature_projector", None)
+        if projector is not None:
+            return 2 * projector.out_features
         width = 0
         if self.capture_target_features:
             aux = self.runner.spec_aux_config
@@ -1186,6 +1313,9 @@ class TargetExecutor(NativeExecutor):
             if out.hidden_states is not None
             else tokens.new_empty((sum(counts), 0), dtype=torch.bfloat16)
         )
+        projector = getattr(self, "feature_projector", None)
+        if projector is not None and features.numel() > 0:
+            features = projector(features)
         return dict(
             ids=ids,
             prefix=counts,
@@ -1215,6 +1345,9 @@ class TargetExecutor(NativeExecutor):
         return keep
 
     def _store_verify(self, lane, commits, bonus, features, input_tokens=None):
+        projector = getattr(self, "feature_projector", None)
+        if projector is not None and features is not None and features.numel() > 0:
+            features = projector(features)
         old_prefix = lane["prefix"]
         lane["prefix"] = [p + n for p, n in zip(old_prefix, commits)]
         lane["bonus"] = bonus

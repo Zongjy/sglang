@@ -1,4 +1,3 @@
-# GPU07-R fixed-concurrency serving benchmark with 32 held-out warmup prompts per point.
 [benchmark]
 # Four native methods and four TBO methods.
 methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
@@ -19,9 +18,8 @@ async_overlap = ["off", "on"]
 dataset-dir = "dataset/dcut_sharegpt_288"
 datasets = ["humaneval", "mbpp", "math500", "gsm8k"]
 concurrency = [32, 64, 96, 128]
-steady-concurrency = true
+fixed-batch = true
 request-rate = "saturated"
-num-requests = 512
 repeats = 1
 seed = 1
 
@@ -33,9 +31,9 @@ psd-dflash-backend = "dflash"
 psd-draft-head = "torch"
 psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
 # Fresh measurements keep their own resume manifest below the existing report.
-output-root = "results/qwen3-8b_all_4090_a10_261127/steady_concurrency"
-dflash-sps-table = "results/qwen3-8b_all_4090_a10_261127/cost/dflash.json"
-psd-cost-profile = "results/qwen3-8b_all_4090_a10_261127/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+output-root = "results/qwen3-8b_all_ignore-eos_261130/"
+dflash-sps-table = "results/qwen3-8b_all_ignore-eos_261130/cost/dflash.json"
+psd-cost-profile = "results/qwen3-8b_all_ignore-eos_261130/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
 gpus = "0,1" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP2.
 psd-gpus = "0,1" # TBO target on GPU07, TP2.
@@ -55,14 +53,13 @@ draft-local-port = 33800
 
 mem-fraction-static = 0.70
 psd-target-mem-fraction-static = 0.85
-# Leave space on the 24 GB A10 for capture, communication buffers and runtime allocations at C128.
 psd-draft-mem-fraction-static = 0.65
 psd-prefill-token-budget = 2048
 psd-pending-packet-mib = 64
 target-kv-offload-fraction = 0.0
 prompt-max-tokens = 0
 max-tokens = 1024
-ignore-eos = false
+ignore-eos = true
 temperature = 0.0
 top-p = 1.0
 warmup-requests = 32

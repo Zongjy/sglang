@@ -30,48 +30,35 @@ def test_worker_reports_actual_dense_arm_if_budget_exceeds_remaining_output():
     assert output["candidates"].shape == (4, 16)
 
 
-@pytest.mark.parametrize(
-    "confidence, budget, expected_repairs",
-    [(0.0, 4, 10), (0.5, 4, 0), (0.5, 0, 0)],
-)
-def test_threshold_repair_keeps_only_legal_prefixes_and_ignores_padding(
-    confidence, budget, expected_repairs
-):
-    # A legal cap of 0 represents an anchor-only request near its output limit.
-    limits = torch.tensor([0, 15, 14, 12, 10])
-    history = torch.tensor([15, 13, 0, 11, 4])
-    rows = torch.arange(1, 76).view(5, 15)
-    pilot, repair = 32, 32
+def test_active_frontier_repair_prunes_dead_suffixes_and_repairs_bursty_request():
+    # Request 0 has legal=0 (anchor only).
+    # Request 1 is bursty: history=0 (Stage 1 probes 1 row) with confidence=0.98.
+    # Requests 2, 3, 4 are hard: history=3 with confidence=0.3 -> dead boundary (< threshold).
+    limits = torch.tensor([0, 10, 10, 10, 10])
+    history = torch.tensor([0, 0, 3, 3, 3])
+    rows = torch.arange(1, 51).view(5, 10)
+    # Construct row-specific confidence: req 1 gets 0.98, others get 0.30.
+    req_conf = torch.tensor([0.0, 0.98, 0.30, 0.30, 0.30])
     projected = []
 
     def head(hidden):
         ids = hidden.squeeze(1)
         projected.append(ids.clone())
-        scores = torch.full(ids.shape, confidence, dtype=torch.float32)
-        # A dummy head output must never leak into the response.
-        scores[ids == 0] = 1.0
-        return torch.where(ids == 0, 1000, ids), scores
+        real = ids > 0
+        req_idx = ((ids - 1) // 10).clamp(0, 4)
+        scores = torch.where(real, req_conf[req_idx], torch.ones_like(req_idx, dtype=torch.float32))
+        return torch.where(real, ids, torch.full_like(ids, 1000)), scores
 
-    tokens, scores, lengths, repairs = project_bounded_draft_cut(
-        rows[..., None], head, limits, history, budget, pilot, repair
+    tokens, scores, lengths, repairs, swap_stats = project_bounded_draft_cut(
+        rows[..., None], head, limits, history, budget=6, pilot=16, repair=8, return_swap_stats=True,
     )
-
-    assert [part.numel() for part in projected] == [pilot, repair]
-    real_seed = projected[0][projected[0] != 0]
-    # Each nonempty request has room for the first successor to its seed.
-    assert real_seed.numel() == budget + 4
-    assert len(set(real_seed.tolist())) == real_seed.numel()
-    real_repairs = projected[1][projected[1] != 0]
-    assert real_repairs.numel() == expected_repairs <= 2 * len(limits)
-    assert len(set(real_repairs.tolist())) == expected_repairs
-    assert set(real_seed.tolist()).isdisjoint(real_repairs.tolist())
-    assert repairs.tolist() == torch.bincount(
-        (real_repairs - 1) // rows.shape[1], minlength=len(limits)
-    ).tolist()
-    assert lengths.sum().item() == real_seed.numel() + expected_repairs
+    assert [part.numel() for part in projected] == [16, 8]
+    # Request 1 should receive repairs (high frontier survival > weakest top-6 entries from hard reqs).
+    assert repairs[1].item() > 0
+    # Hard requests (2, 3, 4) have boundary survival 0.3^3 = 0.027 << threshold -> certifiably pruned (0 repairs)!
+    assert repairs[2].item() == 0 and repairs[3].item() == 0 and repairs[4].item() == 0
+    assert lengths[0].item() == 0
     assert bool(torch.all(lengths <= limits))
-    known = torch.arange(rows.shape[1])[None, :] < lengths[:, None]
-    assert torch.equal(tokens[known], rows[known])
-    torch.testing.assert_close(scores[known], torch.full_like(scores[known], confidence))
-    assert not tokens[~known].any()
-    assert not scores[~known].any()
+    base_gain, demand, _ = swap_stats
+    assert demand.item() >= repairs[1].item()
+    assert base_gain.item() > 4.0

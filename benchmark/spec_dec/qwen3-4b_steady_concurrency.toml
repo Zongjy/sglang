@@ -1,7 +1,4 @@
-# Fixed-batch decode throughput with 1024 output tokens per request.
-# GPU07-R fixed-concurrency serving benchmark with 32 held-out warmup prompts per point.
 [benchmark]
-# Four native methods and four TBO methods.
 methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
 method-labels = [
     "AR",
@@ -14,31 +11,31 @@ method-labels = [
     "dflash+tbo+verify-cut+draft-cut+async_overlap",
 ]
 draft-cut = ["off", "on"]
-# Compare both auxiliary schedules for the TP2 target.
-async_overlap = ["off", "on"]
+async_overlap = ["off", "on"] # Applies to TBO + verify cut.
 # Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
 dataset-dir = "dataset/dcut_sharegpt_288"
 datasets = ["humaneval", "mbpp", "math500", "gsm8k"]
 concurrency = [32, 64, 96, 128]
-fixed-batch = true
+steady-concurrency = true
+num-requests = 512
 request-rate = "saturated"
 repeats = 1
 seed = 1
 
-target-model = "Qwen/Qwen3-8B"
-dflash-model = "z-lab/Qwen3-8B-DFlash-b16"
+target-model = "Qwen/Qwen3-4B"
+dflash-model = "z-lab/Qwen3-4B-DFlash-b16"
 dflash-draft-tokens = 16
 psd-dflash-backend = "dflash"
 # The plain TBO and VC controls use Torch128. The final method uses Fused256.
 psd-draft-head = "torch"
 psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
-# Fresh measurements keep their own resume manifest below the existing report.
-output-root = "results/qwen3-8b_all_4090_a10_261127/fixed_batch_1024"
-dflash-sps-table = "results/qwen3-8b_all_4090_a10_261127/cost/dflash.json"
-psd-cost-profile = "results/qwen3-8b_all_4090_a10_261127/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+output-root = "results/qwen3-4b_steady_concurrency_261202"
+dflash-sps-table = "results/qwen3-4b_all_4090_a10_261127/steady_concurrency/cost/native_b16_tp1_ctx512_compact.json"
+# Reuse calibrated 4090+A10 cost profiles from 261127 (context_capacity=2114).
+psd-cost-profile = "results/qwen3-4b_all_4090_a10_261127/steady_concurrency/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
-gpus = "0,1" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP2.
-psd-gpus = "0,1" # TBO target on GPU07, TP2.
+gpus = "0" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP1.
+psd-gpus = "0" # TBO target on GPU07, TP1.
 draft-gpus = "0" # TBO drafter on GPU02, TP1.
 draft-host = "liyi@12.12.12.12"
 draft-repo = "/home/liyi/sglang"
@@ -48,12 +45,12 @@ target-iface = "ibp65s0f0"
 draft-iface = "ibs18"
 target-hca = "mlx5_0"
 draft-hca = "mlx5_2"
-http-port = 31690
-transport-port = 33690
-local-port = 33790
-draft-local-port = 33800
+http-port = 31670
+transport-port = 33670
+local-port = 33770
+draft-local-port = 33780
 
-mem-fraction-static = 0.70
+mem-fraction-static = 0.80
 psd-target-mem-fraction-static = 0.85
 # Leave space on the 24 GB A10 for capture, communication buffers and runtime allocations at C128.
 psd-draft-mem-fraction-static = 0.65
@@ -62,7 +59,7 @@ psd-pending-packet-mib = 64
 target-kv-offload-fraction = 0.0
 prompt-max-tokens = 0
 max-tokens = 1024
-ignore-eos = true
+ignore-eos = false
 temperature = 0.0
 top-p = 1.0
 warmup-requests = 32
@@ -82,9 +79,8 @@ draft-kind = "dflash"
 2d = true
 batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128]
 verify-caps = [1, 2, 3, 4, 8, 16]
-# Match the existing TP2 compact profile for Qwen3-8B.
-input-len = 1024
-min-steady-steps = 32
-min-steady-seconds = 1.0
+input-len = 512
+min-steady-steps = 16
+min-steady-seconds = 0.3
 repeats = 1
 reuse = true

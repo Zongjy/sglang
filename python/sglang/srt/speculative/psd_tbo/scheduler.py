@@ -18,7 +18,12 @@ from .dcut import CostModel
 from .draft_cut import BoundedDraftCut
 from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
 from .model import TargetExecutor
-from .tail_merge import TailLane, choose_tail_merge
+from .tail_merge import (
+    TailLane,
+    choose_serial_vs_tbo,
+    choose_tail_merge,
+    plan_lane_rebalance,
+)
 from .transport import MAX_PACKET_BYTES, tensor_bytes
 
 
@@ -209,6 +214,9 @@ class TwoMicroBatchScheduler:
             if rank == 0 and getattr(args, "draft_cut", "off") == "on"
             else None
         )
+        self._last_draft_row_ratio = [1.0] * lane_count
+        self._lagged_repair_budget = [None] * lane_count
+        self._last_peer_verify_ms = [0.0] * lane_count
         split = (executor.request_count + lane_count - 1) // lane_count
         self.free = [list(range(i * split, min((i + 1) * split, executor.request_count)))
                      for i in range(lane_count)]
@@ -243,6 +251,7 @@ class TwoMicroBatchScheduler:
         # engine's would; only requests that did not ask for ignore_eos use it.
         self.eos_token_ids = frozenset(executor.runner.model_config.hf_eos_token_id)
         self.pending_had_prefill = False
+        self._prefill_defer_steps = [0, 0]
         self.pending_choices = []
         self.pending_verifies = []
         self.release_slots = []
@@ -347,7 +356,11 @@ class TwoMicroBatchScheduler:
             self._tail_pending_rpc = None
             self._tail_paired_rpc = [None, None]
             self._tail_merge_choice = None
-            self.stats["tail_merge"] = dict(merges=0, restores=0, last_merge=None)
+            self._rebalance_cooldown = 0
+            self._rebalance_plan = None
+            self.stats["tail_merge"] = dict(
+                merges=0, restores=0, rebalances=0, last_merge=None
+            )
         self.activity_time = time.monotonic()
         self.peak_active_requests = 0
         self.peak_kv_reserved_tokens = 0
@@ -480,6 +493,8 @@ class TwoMicroBatchScheduler:
                 max(0, min(end, stop) - max(start, begin)) / 1e6
                 for begin, stop in self.pending_verifies
             )
+            if self.cost is not None and self.rank == 0 and hasattr(self.cost, "observe_aux_post"):
+                self.cost.observe_aux_post(duration + response.get("stage_verify_ms", 0.0))
         if getattr(self, "_tail_pending_rpc", None) is not None:
             if not self.pending_had_prefill:
                 self._tail_paired_rpc[lane] = (
@@ -488,7 +503,7 @@ class TwoMicroBatchScheduler:
             self._tail_pending_rpc = None
         self.pending_verifies = []
         choices, self.pending_choices = self.pending_choices, []
-        # Update the VC cost model using full proposals.
+        # Update the VC cost model using both dense and cut proposals.
         dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
         if self.cost is not None and self.rank == 0 and dense:
             if not choices and not self.pending_had_prefill:
@@ -505,6 +520,57 @@ class TwoMicroBatchScheduler:
                     context,
                     choice["verify_graph_tokens"] / bs,
                     max(0.001, draft_service_ms - base_peer + reference),
+                )
+        elif (
+            self.cost is not None
+            and self.rank == 0
+            and not dense
+            and hasattr(self.cost, "observe_draft_cut")
+        ):
+            counts = response.get("draft_cut_counts") or {}
+            dense_rows = counts.get("dense_reference_rows", 0)
+            proj_rows = counts.get("projected_rows", 0)
+            if "draft_head_ms" in response and hasattr(self.cost, "set_draft_head_ms"):
+                self.cost.set_draft_head_ms(response["draft_head_ms"])
+            pure_decode = all(self.batches[lane]["packet"]["starts"])
+            if (
+                pure_decode
+                and not self.pending_had_prefill
+                and dense_rows > 0
+                and 0 < proj_rows < dense_rows
+            ):
+                row_ratio = proj_rows / dense_rows
+                if hasattr(self, "_last_draft_row_ratio"):
+                    prev = self._last_draft_row_ratio[lane]
+                    self._last_draft_row_ratio[lane] = (
+                        row_ratio if prev >= 0.99 else 0.7 * prev + 0.3 * row_ratio
+                    )
+                self.cost.observe_draft_cut(
+                    *self.draft_geometry(lane), row_ratio, draft_service_ms
+                )
+            swap_stats = response.get("draft_cut_swap_stats")
+            if (
+                swap_stats is not None
+                and hasattr(self, "_lagged_repair_budget")
+                and hasattr(self.cost, "select_repair_budget")
+            ):
+                pilot_used = int(response.get("draft_cut_budget", (0, 0))[0])
+                bs, ctx, comm = self.draft_geometry(lane)
+                peer_v = (
+                    self._last_peer_verify_ms[1 - lane]
+                    if hasattr(self, "_last_peer_verify_ms")
+                    else 0.0
+                )
+                self._lagged_repair_budget[lane] = self.cost.select_repair_budget(
+                    swap_stats,
+                    batch_size=bs,
+                    context=ctx,
+                    committed=comm,
+                    pilot_rows=pilot_used,
+                    dense_rows=dense_rows,
+                    peer_verify_ms=peer_v,
+                    quantum=self.draft_cut.quantum if self.draft_cut is not None else 32,
+                    include_aux=(getattr(self, "async_overlap", None) == "on"),
                 )
         if isinstance(tokens, torch.Tensor):
             candidates = tokens.to(device=self.executor.device, dtype=torch.int64)
@@ -541,6 +607,18 @@ class TwoMicroBatchScheduler:
             _, rpc_ms, cut_ms = sample
         else:
             rpc_ms, cut_ms = None, 0.0
+        row_ratio = (
+            self._last_draft_row_ratio[lane]
+            if getattr(self, "draft_cut", None) is not None
+            and hasattr(self, "_last_draft_row_ratio")
+            else 1.0
+        )
+        aux_ms = (
+            getattr(self.cost, "aux_post_ms", 0.0)
+            if getattr(self, "async_overlap", None) == "on"
+            and getattr(self, "cost", None) is not None
+            else 0.0
+        )
         return TailLane(
             batch_size=size,
             context=context,
@@ -550,6 +628,8 @@ class TwoMicroBatchScheduler:
             remaining_tokens=remaining,
             paired_rpc_ms=rpc_ms,
             cut_ms=cut_ms,
+            draft_row_ratio=row_ratio,
+            aux_ms=aux_ms,
         )
 
     def _tail_merge_sizes(self):
@@ -574,6 +654,59 @@ class TwoMicroBatchScheduler:
             and self.aux_gate is None
         )
 
+    def _lane_remaining_work(self, lane):
+        batch = self.batches[lane]
+        if batch is None:
+            return []
+        work = []
+        for idx, (slot, output) in enumerate(zip(batch["ids"], batch["output"])):
+            request = self.members[slot]
+            left = max(0, request["limit"] - len(output))
+            rounds = max(1, request.get("verify_ct", 0))
+            adv = max(1.0, 1.0 + request.get("correct", 0) / rounds)
+            work.append((idx, left / adv))
+        return work
+
+    def _should_stay_serial_with_waiting(self, waiting_count):
+        if self.cost is None or not hasattr(self.cost, "max_profiled_batch"):
+            return False
+        max_lane = min(self.args.microbatch, self._tail_slot_width)
+        total = len(self.members) + waiting_count
+        if total <= 0 or total > max_lane:
+            return False
+        batch = self.batches[0]
+        if batch is not None and batch["ids"]:
+            _, context, committed = self.draft_geometry(0)
+            verify_tokens = sum(
+                max(1.0, self.members[slot].get("kept", 4) / max(1, self.members[slot].get("verify_ct", 0)))
+                for slot in batch["ids"]
+            ) / len(batch["ids"])
+        else:
+            context, committed, verify_tokens = 256.0, 4.0, 4.0
+        row_ratio = (
+            self._last_draft_row_ratio[0]
+            if getattr(self, "draft_cut", None) is not None
+            and hasattr(self, "_last_draft_row_ratio")
+            else 1.0
+        )
+        aux_ms = (
+            getattr(self.cost, "aux_post_ms", 0.0)
+            if getattr(self, "async_overlap", None) == "on"
+            else 0.0
+        )
+        return (
+            choose_serial_vs_tbo(
+                self.cost,
+                total,
+                context,
+                committed,
+                verify_tokens,
+                draft_row_ratio=row_ratio,
+                aux_ms=aux_ms,
+            )
+            is not None
+        )
+
     def _restore_tail_lanes(self):
         batch = self.batches[0]
         if batch is not None:
@@ -586,13 +719,38 @@ class TwoMicroBatchScheduler:
         self._tail_merge_last_sizes = None
         self.stats["tail_merge"]["restores"] += 1
 
+    def _execute_rebalance(self, plan):
+        src, dst, move_indices = plan
+        src_batch = self.batches[src]
+        if src_batch is None or not move_indices:
+            return False
+        move_set = set(move_indices)
+        if any(idx >= len(src_batch["ids"]) for idx in move_set):
+            return False
+        stay_indices = [i for i in range(len(src_batch["ids"])) if i not in move_set]
+        moved = select_batch(src_batch, move_indices)
+        dst_batch = self.batches[dst]
+        max_lane = min(self.args.microbatch, self._tail_slot_width)
+        dst_size = len(dst_batch["ids"]) if dst_batch is not None else 0
+        if dst_size + len(move_indices) > max_lane:
+            return False
+        if packet_bytes(dst_batch) + packet_bytes(moved) > MAX_PACKET_BYTES:
+            return False
+        self.batches[src] = select_batch(src_batch, stay_indices)
+        self.batches[dst] = merge_batches(dst_batch, moved)
+        stats = self.stats["tail_merge"]
+        stats["rebalances"] = stats.get("rebalances", 0) + 1
+        self._rebalance_cooldown = 16
+        return True
+
     def maybe_merge_tail(self):
         if not getattr(self, "tail_merge_enabled", False):
             return False
         state = self._tail_merge_state
         if state == "paired" and (not self._tail_merge_armed or self.cost is None):
             return False
-        waiting = any(request["rid"] not in self.cancelled for request in self.waiting)
+        waiting_reqs = [request for request in self.waiting if request["rid"] not in self.cancelled]
+        waiting = bool(waiting_reqs)
 
         if state == "merged":
             if not self.members:
@@ -601,12 +759,19 @@ class TwoMicroBatchScheduler:
                 return True
             if not waiting:
                 return False
+            stay_serial = False
+            if self.rank == 0:
+                stay_serial = self._should_stay_serial_with_waiting(len(waiting_reqs))
+            stay_serial = shared(stay_serial, self.rank)
+            if stay_serial:
+                return False
             self._tail_merge_state = "split_pending"
             state = "split_pending"
 
-        if state == "merge_pending" and (waiting or self.cancelled):
+        if state in ("merge_pending", "rebalance_pending") and (waiting or self.cancelled):
             self._tail_merge_state = "paired"
             self._tail_merge_choice = None
+            self._rebalance_plan = None
             self._tail_merge_last_sizes = None
             return True
 
@@ -614,20 +779,59 @@ class TwoMicroBatchScheduler:
             if waiting or self.cancelled or self.deferred_handoff is not None:
                 return False
             sizes = self._tail_merge_sizes()
-            if sizes is None or sizes == self._tail_merge_last_sizes:
+            if sizes is not None and sizes != self._tail_merge_last_sizes:
+                self._tail_merge_last_sizes = sizes
+                choice = None
+                if self.rank == 0:
+                    choice = choose_tail_merge(
+                        self.cost, self._tail_lane(0, sizes[1]), self._tail_lane(1, sizes[0])
+                    )
+                choice = shared(choice, self.rank)
+                if choice is not None:
+                    self._tail_merge_choice = choice
+                    self._tail_merge_state = "merge_pending"
+                    state = "merge_pending"
+
+            # Zero-cost collapse when one lane is already empty and the remaining lane fits.
+            if (
+                state == "paired"
+                and hasattr(self.cost, "max_profiled_batch")
+                and ((self.batches[0] is None) != (self.batches[1] is None))
+            ):
+                active_lane = 0 if self.batches[0] is not None else 1
+                active_batch = self.batches[active_lane]
+                max_lane = min(self.args.microbatch, self._tail_slot_width)
+                if (
+                    len(active_batch["ids"]) <= max_lane
+                    and len(active_batch["ids"]) <= self.cost.max_profiled_batch("serial_verify")
+                    and all(active_batch["packet"]["starts"])
+                ):
+                    self._tail_merge_choice = dict(reason="single_lane_collapse", switch_ms=0.0)
+                    self._tail_merge_state = "merge_pending"
+                    state = "merge_pending"
+
+            # Cross-lane rebalancing when staying paired with a significant imbalance.
+            if state == "paired" and getattr(self, "_rebalance_cooldown", 0) == 0:
+                rebalance = None
+                if self.rank == 0:
+                    left_b, right_b = self.batches
+                    left_ok = left_b is None or all(left_b["packet"]["starts"])
+                    right_ok = right_b is None or all(right_b["packet"]["starts"])
+                    if left_ok and right_ok:
+                        rebalance = plan_lane_rebalance(
+                            self._lane_remaining_work(0),
+                            self._lane_remaining_work(1),
+                            max_lane_size=min(self.args.microbatch, self._tail_slot_width),
+                        )
+                rebalance = shared(rebalance, self.rank)
+                if rebalance is not None:
+                    self._rebalance_plan = rebalance
+                    self._tail_merge_state = "rebalance_pending"
+                    state = "rebalance_pending"
+                else:
+                    return False
+            elif state == "paired":
                 return False
-            self._tail_merge_last_sizes = sizes
-            choice = None
-            if self.rank == 0:
-                choice = choose_tail_merge(
-                    self.cost, self._tail_lane(0, sizes[1]), self._tail_lane(1, sizes[0])
-                )
-            choice = shared(choice, self.rank)
-            if choice is None:
-                return False
-            self._tail_merge_choice = choice
-            self._tail_merge_state = "merge_pending"
-            state = "merge_pending"
 
         # Keep accepting RPCs and verifying ready packets, but pause dispatch
         # and admission until there is no prepared layout tied to either lane.
@@ -641,10 +845,27 @@ class TwoMicroBatchScheduler:
             self._restore_tail_lanes()
             return True
 
+        if state == "rebalance_pending":
+            plan, self._rebalance_plan = self._rebalance_plan, None
+            self._tail_merge_state = "paired"
+            if plan is not None:
+                self._execute_rebalance(plan)
+            return True
+
         choice, self._tail_merge_choice = self._tail_merge_choice, None
         sizes = self._tail_merge_sizes()
         self._tail_merge_state = "paired"
         if sizes is None:
+            # Handle single-lane collapse to lane 0.
+            if (self.batches[0] is None) != (self.batches[1] is None):
+                active_lane = 0 if self.batches[0] is not None else 1
+                self.batches = [self.batches[active_lane], None]
+                self.turn = 0
+                self._tail_merge_state = "merged"
+                self._tail_merge_armed = False
+                stats = self.stats["tail_merge"]
+                stats["merges"] += 1
+                stats["last_merge"] = dict(choice=choice, batch_sizes=(len(self.batches[0]["ids"]), 0))
             return True
         self.batches = [merge_batches(*self.batches), None]
         self.turn = 0
@@ -713,8 +934,58 @@ class TwoMicroBatchScheduler:
         size = packet_bytes(self.batches[lane]) + self.prefill_request_bytes(self.waiting[0])
         return size <= self.pending_packet_bytes
 
+    def _prefill_coalesce_ready(self, lane):
+        """Coalesce steady-state single-request prefills into small batches."""
+        if not self.waiting:
+            return False
+        state = getattr(self, "_tail_merge_state", "paired")
+        if state != "paired":
+            return True
+        batch = self.batches[lane]
+        peer = self.batches[1 - lane]
+        if batch is None or peer is None:
+            return True
+        max_lane = min(self.args.microbatch, getattr(self, "_tail_slot_width", self.args.microbatch))
+        lane_active = len(batch["ids"])
+        if max_lane < 16 or lane_active < max_lane // 2:
+            return True
+        total_free = sum(len(pool) for pool in self.free)
+        room = min(max_lane - lane_active, total_free, len(self.waiting))
+        if room <= 0:
+            return False
+        target_batch = max(2, min(8, max_lane // 8))
+        if room >= target_batch:
+            return True
+        defer_steps = getattr(self, "_prefill_defer_steps", None)
+        if defer_steps is not None and defer_steps[lane] >= 4:
+            return True
+        token_budget = getattr(self, "prefill_token_budget", 2048)
+        waiting_tokens = 0
+        for idx, req in enumerate(self.waiting):
+            if idx >= room:
+                break
+            waiting_tokens += len(req["tokens"])
+            if waiting_tokens >= token_budget // 2:
+                return True
+        return False
+
+    def _wants_prefill_before_dispatch(self, lane):
+        state = getattr(self, "_tail_merge_state", "paired")
+        if state != "paired" or not self.waiting:
+            return False
+        total_free = sum(len(pool) for pool in self.free)
+        if total_free <= 0:
+            return False
+        batch = self.batches[lane]
+        max_lane = min(self.args.microbatch, getattr(self, "_tail_slot_width", self.args.microbatch))
+        if batch is not None and len(batch["ids"]) >= max_lane:
+            return False
+        return self.can_admit_next(lane) and self._prefill_coalesce_ready(lane)
+
     def can_defer_handoff(self, lane):
-        if self.pending_lane != 1 - lane or any(self.free) or self.cancelled:
+        if self.pending_lane != 1 - lane or self.cancelled:
+            return False
+        if self._wants_prefill_before_dispatch(lane) and self.prefill_fits(lane):
             return False
         batch = self.batches[lane]
         if any(self.members[slot]["stopped"] or len(output) >= self.members[slot]["limit"]
@@ -758,11 +1029,23 @@ class TwoMicroBatchScheduler:
         default = round(sum(known) / len(known)) if known else depth
         estimated_k = sum(min(limit, default if old is None else old)
                           for limit, old in zip(limits, reference))
-        paired = paired and not self.cancelled and all(packet["starts"])
-        peer_size = len(self.batches[1 - lane]["ids"]) if paired else None
-        plan = controller.choose(
-            bs, limits, estimated_k, context=context, paired=paired, peer_batch_size=peer_size,
-        )
+        has_decode = any(packet["starts"]) and bool(known)
+        paired = paired and not self.cancelled and has_decode
+        peer_lane = 1 - lane
+        peer_size = len(self.batches[peer_lane]["ids"]) if paired else None
+        choose_kwargs = dict(context=context, paired=paired, peer_batch_size=peer_size)
+        lagged = getattr(self, "_lagged_repair_budget", None)
+        if lagged is not None and lagged[lane] is not None:
+            choose_kwargs["repair_budget"] = lagged[lane]
+        plan = controller.choose(bs, limits, estimated_k, **choose_kwargs)
+        # Only update the peer-facing sparse ratio on sparse steps so periodic
+        # dense control steps never inflate the peer lane's VC verify budget.
+        if hasattr(self, "_last_draft_row_ratio") and bs > 0 and plan != (0, 0):
+            ratio = min(1.0, (plan[0] + plan[1]) / (bs * depth))
+            prev = self._last_draft_row_ratio[lane]
+            self._last_draft_row_ratio[lane] = (
+                ratio if prev >= 0.99 else 0.7 * prev + 0.3 * ratio
+            )
         packet["draft_cut_budget"] = list(plan)
         packet["draft_cut_k"] = estimated_k
         packet["probe_limits"] = list(limits)
@@ -781,17 +1064,24 @@ class TwoMicroBatchScheduler:
     def dispatch(self):
         state = getattr(self, "_tail_merge_state", "paired")
         if (self.pending_lane is not None or getattr(self, "deferred_handoff", None)
-                or state in ("merge_pending", "split_pending")):
+                or state in ("merge_pending", "split_pending", "rebalance_pending")):
             return False
         for lane in self.lane_order():
             batch = self.batches[lane]
             if batch is None or self.ready[lane] is not None:
                 continue
-            # Fill this lane while its accumulated context still fits the budget.
-            if state == "paired" and self.free[lane] and self.can_admit_next(lane):
-                if self.prefill_fits(lane):
-                    continue
-                self.stats["packet_budget_dispatches"] += 1
+            # Fill this lane once coalesced prefill is ready and still fits the packet budget.
+            if state == "paired" and self.waiting and sum(len(p) for p in self.free) > 0:
+                max_lane = min(self.args.microbatch, getattr(self, "_tail_slot_width", self.args.microbatch))
+                if len(batch["ids"]) < max_lane and self.can_admit_next(lane):
+                    if self._prefill_coalesce_ready(lane):
+                        if self.prefill_fits(lane):
+                            continue
+                        self.stats["packet_budget_dispatches"] += 1
+                    else:
+                        defer_steps = getattr(self, "_prefill_defer_steps", None)
+                        if defer_steps is not None:
+                            defer_steps[lane] += 1
             size = packet_bytes(batch)
             if size > MAX_PACKET_BYTES:
                 raise ValueError(
@@ -867,7 +1157,7 @@ class TwoMicroBatchScheduler:
                 self.release_slots.append(slot)
                 self.kv_reserved_tokens -= self.kv_reservations.pop(slot, 0)
                 del self.members[slot]
-                home = slot // self._tail_slot_width if state_is_merged else lane
+                home = slot // self._tail_slot_width
                 self.free[home].append(slot)
             else:
                 keep.append(i)
@@ -926,30 +1216,53 @@ class TwoMicroBatchScheduler:
                 )
             )
 
+    def _pop_free_slot(self, lane):
+        if self.free[lane]:
+            return self.free[lane].pop(0)
+        for other in range(len(self.free)):
+            if other != lane and self.free[other]:
+                return self.free[other].pop(0)
+        return None
+
     def prefill(self):
-        if getattr(self, "_tail_merge_state", "paired") != "paired":
+        state = getattr(self, "_tail_merge_state", "paired")
+        if state not in ("paired", "merged"):
             return False
         self.waiting = deque(r for r in self.waiting if r["rid"] not in self.cancelled)
         self.cancelled.intersection_update(r["rid"] for r in self.members.values())
         if not self.can_admit_next():
             return False
+        max_lane = min(self.args.microbatch, self._tail_slot_width)
+        total_free = sum(len(pool) for pool in self.free)
+        if total_free == 0:
+            return False
+        candidate_lanes = (0,) if state == "merged" else range(len(self.batches))
         choices = [
             lane
-            for lane in range(len(self.batches))
-            if self.free[lane]
+            for lane in candidate_lanes
+            if (len(self.batches[lane]["ids"]) if self.batches[lane] is not None else 0) < max_lane
             and lane != self.pending_lane
             and self.ready[lane] is None
             and self.prefill_fits(lane)
             and self.can_admit_next(lane)
+            and self._prefill_coalesce_ready(lane)
         ]
         if not choices:
             return False
-        lane = max(choices, key=lambda x: len(self.free[x]))
+        lane = min(
+            choices,
+            key=lambda x: (
+                len(self.batches[x]["ids"]) if self.batches[x] is not None else 0,
+                sum(w for _, w in self._lane_remaining_work(x)),
+                -len(self.free[x]),
+            ),
+        )
+        lane_active = len(self.batches[lane]["ids"]) if self.batches[lane] is not None else 0
         requests, slots = [], []
         prefill_tokens = 0
         queued_bytes = packet_bytes(self.batches[lane])
         self.record_activity()
-        while self.free[lane] and self.waiting:
+        while lane_active + len(slots) < max_lane and self.waiting:
             if requests and prefill_tokens + len(self.waiting[0]["tokens"]) > self.prefill_token_budget:
                 break
             if not self.can_admit_next(lane):
@@ -957,7 +1270,9 @@ class TwoMicroBatchScheduler:
             request_bytes = self.prefill_request_bytes(self.waiting[0])
             if queued_bytes + request_bytes > self.pending_packet_bytes:
                 break
-            slot = self.free[lane].pop(0)
+            slot = self._pop_free_slot(lane)
+            if slot is None:
+                break
             request = self.waiting.popleft()
             reservation = self.kv_reservation(request)
             self.kv_reservations[slot] = reservation
@@ -972,10 +1287,7 @@ class TwoMicroBatchScheduler:
             self.peak_kv_reserved_tokens, self.kv_reserved_tokens
         )
         self.peak_active_requests = max(self.peak_active_requests, len(self.members))
-        if (
-            getattr(self, "tail_merge_enabled", False)
-            and len(self.members) == self.executor.request_count
-        ):
+        if getattr(self, "tail_merge_enabled", False) and self.members:
             self._tail_merge_armed = True
             self._tail_merge_last_sizes = None
         if self.pending_lane is not None:
@@ -996,6 +1308,9 @@ class TwoMicroBatchScheduler:
         if self.kv_offload is not None and self.batches[lane] is not None:
             batch = self.batches[lane]
             self.kv_offload.checkpoint(batch["ids"], batch["prefix"])
+        defer_steps = getattr(self, "_prefill_defer_steps", None)
+        if defer_steps is not None:
+            defer_steps[lane] = 0
         return True
 
     def _make_cut_planner(self, lane, peer):
@@ -1008,6 +1323,10 @@ class TwoMicroBatchScheduler:
         # verifier must not change the costs halfway through ranking this batch.
         cost = copy(self.cost)
         cost.scales = self.cost.scales.copy()
+        if hasattr(self.cost, "head_fractions"):
+            cost.head_fractions = self.cost.head_fractions.copy()
+        if hasattr(self.cost, "draft_head_ms"):
+            cost.draft_head_ms = self.cost.draft_head_ms.copy()
         if getattr(self.args, "tree_budget", 0):
             return lambda response: cost.select_tree(
                 response["tree"], remaining, context, peer, self.args.auto_overlap_margin,
@@ -1047,12 +1366,26 @@ class TwoMicroBatchScheduler:
                 )
                 for request, n in zip(requests, output_lens)
             ]
+        peer_ratio = 1.0
+        if (
+            getattr(self, "draft_cut", None) is not None
+            and hasattr(self, "_last_draft_row_ratio")
+            and len(self._last_draft_row_ratio) > 1
+        ):
+            peer_ratio = self._last_draft_row_ratio[1 - lane]
+        peer_aux_ms = (
+            getattr(cost, "aux_post_ms", 0.0)
+            if getattr(self, "async_overlap", None) == "on"
+            else 0.0
+        )
         return cost.select(
             confidence, limits, context, peer, self.args.auto_overlap_margin,
             objective="tbo_period", slo=slo, slo_max_tokens=self.slo_max_tokens,
             slo_reserve_ratio=self.slo_reserve_ratio,
             slo_rescue_max=self.slo_rescue_max, slo_rescue_extra=self.slo_rescue_extra,
             cut_policy=self.cut_policy,
+            peer_draft_row_ratio=peer_ratio,
+            peer_aux_ms=peer_aux_ms,
         )
 
     def verify(self):
@@ -1226,6 +1559,13 @@ class TwoMicroBatchScheduler:
             )
             self.stats["verify_wall_ms"] += result.get("verify_wall_ms", 0.0)
             self.stats["verify_positions"] += sum(result["per_request_keep"])
+            if hasattr(self, "_last_peer_verify_ms"):
+                v_ms = result.get("verify_wall_ms", 0.0)
+                if v_ms > 0:
+                    prev_v = self._last_peer_verify_ms[lane]
+                    self._last_peer_verify_ms[lane] = (
+                        v_ms if prev_v == 0.0 else 0.7 * prev_v + 0.3 * v_ms
+                    )
             self.stats["actual_commits"] += sum(result["per_request_commits"])
             lane_stats = self.stats["lane_stats"][str(lane)]
             lane_stats["verify_steps"] += 1
@@ -1288,6 +1628,8 @@ class TwoMicroBatchScheduler:
             if self.kv_offload is not None and self.batches[lane] is not None:
                 batch = self.batches[lane]
                 self.kv_offload.checkpoint(batch["ids"], batch["prefix"])
+            if getattr(self, "_rebalance_cooldown", 0) > 0:
+                self._rebalance_cooldown -= 1
             self.turn = (lane + 1) % len(self.batches)
             return True
         return False

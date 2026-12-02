@@ -195,10 +195,12 @@ class RemoteDraftClient:
             response["cut_decision"] = plan_response(response)
             response["cut_plan_end_ns"] = time.monotonic_ns()
             if stage_verify is not None:
+                stage_start = time.monotonic_ns()
                 with torch.inference_mode(), torch.cuda.stream(self.channel.stream):
                     response["prepared_verify"] = stage_verify(
                         values["candidates"], response["cut_decision"]["keep"]
                     )
+                response["stage_verify_ms"] = (time.monotonic_ns() - stage_start) / 1e6
         return response, values
 
     def close(self):
