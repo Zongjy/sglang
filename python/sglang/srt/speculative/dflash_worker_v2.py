@@ -57,6 +57,16 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.block_cut.frontier import (
+    DRAFT_CUT_ROW_QUANTUM,
+    empty_counts as empty_draft_cut_counts,
+)
+from sglang.srt.speculative.block_proposer.selector import (
+    BoundedTopKHead,
+    SelectorBlockProposer,
+    compute_topk_and_lse,
+    ragged_prefix_selector_walk,
+)
 from sglang.srt.speculative.dflash_dcut import (
     DFlashDcutPlanner,
     DSparkHeadConfidence,
@@ -470,12 +480,14 @@ class _SelectorDraftSampler:
     """
 
     def __init__(
-        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool
+        self, *, draft_model, block_size, max_bs, device, sampling_enabled: bool,
+        record_confidence: bool = False,
     ):
         self.draft_model = draft_model
         self.selector = draft_model.candidate_selector
         self.block_size = int(block_size)
         self.sampling_enabled = sampling_enabled
+        self.record_confidence = bool(record_confidence)
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
         self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
         # Written by the host before replay, or read after it; the addresses are
@@ -488,6 +500,11 @@ class _SelectorDraftSampler:
         )
         self.q_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.float32, device=device
+        )
+        self.confidence_out = (
+            torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
+            if self.record_confidence
+            else None
         )
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
@@ -510,17 +527,41 @@ class _SelectorDraftSampler:
 
     def __call__(self, hidden_states, input_ids):
         bs = hidden_states.shape[0] // self.block_size
+        gamma = self.block_size - 1
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
-        candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
-        # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
-            candidate_ids=candidate_ids,
-            scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
-            temperatures=self.temperatures[:bs],
-            greedy_mask=self.greedy_mask[:bs],
-        )
+        if self.record_confidence:
+            cfg = self.draft_model.draft_config
+            cand_flat, unary_flat, lse_flat = compute_topk_and_lse(
+                hs.reshape(bs * gamma, -1),
+                self.draft_model.lm_head,
+                self.selector.top_k,
+                output_multiplier=cfg.output_multiplier,
+                final_logit_softcapping=cfg.final_logit_softcapping,
+            )
+            candidate_ids = cand_flat.view(bs, gamma, self.selector.top_k)
+            tokens, conf, q_rows = ragged_prefix_selector_walk(
+                self.selector,
+                hidden_states=hs,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_flat.view(bs, gamma, self.selector.top_k),
+                lse_all=lse_flat.view(bs, gamma),
+                anchor_token_ids=block_ids[:, 0],
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+                uniforms=self.uniforms[:bs].uniform_(),
+            )
+            self.confidence_out[:bs].copy_(conf.clamp_min(0.0))
+        else:
+            candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
+            # In-graph philox draw: each replay advances the generator and redraws.
+            tokens, q_rows = self.selector.sample_path(
+                candidate_ids=candidate_ids,
+                scores=scores,
+                uniforms=self.uniforms[:bs].uniform_(),
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
+            )
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
@@ -711,10 +752,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._dcut_eager_sampler = None
         self._dcut_last_confidence = None
         self._draft_request_ratio = get_spec().speculative_dflash_draft_request_ratio
+        self._selector_draft_cut_enabled = False
+        self._selector_proposer = None
+        self._selector_probe_counts = empty_draft_cut_counts()
+        self._selector_probe_history = {}
+        self._selector_last_projected_lens = None
+        self._selector_last_staged_budget = None
         if get_spec().speculative_dflash_verify_cut_mode != "off":
-            if self.block_size < 2 or self._is_domino or self.selector is not None:
+            if self.block_size < 2 or self._is_domino:
                 raise ValueError(
-                    "Verify cut requires vanilla DFlash with block_size >= 2 (Domino and DFlash2 are unsupported)"
+                    "Verify cut requires DFlash or DFlash2 with block_size >= 2 (Domino is unsupported)"
                 )
             if SIMULATE_ACC_LEN > 0:
                 raise ValueError("Verify cut cannot be combined with simulated acceptance")
@@ -740,6 +787,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 else MaxProbConfidence(
                     log_prob=get_spec().speculative_dflash_verify_cut_online_calibration
                 )
+            )
+            self._selector_draft_cut_enabled = (
+                self.selector is not None
+                and get_spec().speculative_dflash_draft_cut == "on"
             )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
@@ -1101,6 +1152,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             return _eager("no target lm_head")
 
         if self.selector is not None:
+            if getattr(self, "_selector_draft_cut_enabled", False):
+                self.draft_model.lm_head = lm_head
+                return _eager("DFlash2 draft-cut runs bounded Top-K head outside backbone graph")
             # compute_candidates needs the target lm_head attached before capture.
             # A gate-admitted quantized head is capture-safe: the target's own
             # logits path already runs the same kernel under CUDA graphs.
@@ -1114,8 +1168,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self.ps.tp_rank == 0:
                 logger.info(
                     "DFLASH selector decode folded into the draft cuda graph "
-                    "(sampling_enabled=%s).",
+                    "(sampling_enabled=%s, verify_cut=%s).",
                     self._selector_sampling_enabled,
+                    getattr(self, "_dcut_planner", None) is not None,
                 )
             return _SelectorDraftSampler(
                 draft_model=self.draft_model,
@@ -1123,6 +1178,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
                 sampling_enabled=self._selector_sampling_enabled,
+                record_confidence=getattr(self, "_dcut_planner", None) is not None,
             )
         if not hasattr(lm_head, "weight"):
             return _eager("quantized lm_head has no dense weight")
@@ -1682,6 +1738,28 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return int(resolved_id)
 
+    def _get_selector_proposer(self, lm_head, max_bs: int) -> SelectorBlockProposer:
+        gamma = int(self.block_size) - 1
+        needed_rows = max(DRAFT_CUT_ROW_QUANTUM, int(max_bs) * gamma)
+        proposer = self._selector_proposer
+        if proposer is None or proposer.topk_head.max_rows < needed_rows:
+            cfg = self.draft_model.draft_config
+            topk_head = BoundedTopKHead(
+                lm_head,
+                needed_rows,
+                self.selector.top_k,
+                output_multiplier=cfg.output_multiplier,
+                final_logit_softcapping=cfg.final_logit_softcapping,
+                capture_graphs=False,
+            )
+            proposer = SelectorBlockProposer(
+                selector=self.selector,
+                topk_head=topk_head,
+                window=int(self.block_size),
+            )
+            self._selector_proposer = proposer
+        return proposer
+
     def _propose_selector_block(
         self,
         *,
@@ -1690,8 +1768,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head,
         anchor_token_ids: torch.Tensor,
         sampling_info,
+        req_pool_indices=None,
     ) -> torch.Tensor:
-        """The eager fallback for batches the draft graph cannot take."""
+        """DFlash2 proposal supporting plain, verify-cut (lse_all), and two-stage draft-cut."""
         draft_model = self.draft_model
         if draft_model.lm_head is None:
             draft_model.lm_head = lm_head
@@ -1700,23 +1779,105 @@ class DFlashWorkerV2(BaseSpecWorker):
         if draft_hidden is None:
             raise RuntimeError("DFLASH selector draft returned no hidden states.")
         draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
-        pred_hidden = draft_hidden[:, 1:, :]  # [bs, block_size-1, H]
+        pred_hidden = draft_hidden[:, 1:, :].contiguous()  # [bs, block_size-1, H]
         num_pred = pred_hidden.shape[1]
-
-        candidate_ids, scores = _selector_lattice(
-            draft_model, pred_hidden, anchor_token_ids
-        )
         device = pred_hidden.device
-        # Clamped like DSpark so greedy rows don't divide by zero.
+
         temperatures = (
             torch.ones(bs, dtype=torch.float32, device=device)
             if sampling_info is None or not self._selector_sampling_enabled
-            else sampling_info.temperatures.view(-1).float().clamp_min(1e-5)
+            else sampling_info.temperatures.view(-1)[:bs].float().clamp_min(1e-5)
         )
         greedy_mask = (
             torch.ones(bs, dtype=torch.bool, device=device)
             if not self._selector_sampling_enabled
             else resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=device)
+        )
+        self._selector_last_projected_lens = None
+        self._selector_last_staged_budget = None
+
+        if getattr(self, "_dcut_planner", None) is not None:
+            proposer = self._get_selector_proposer(lm_head, bs)
+            total_rows = bs * num_pred
+            used_bounded = False
+            if self._selector_draft_cut_enabled:
+                staged_budget = self._dcut_planner.prepare_draft_cut_budget(
+                    bs, self.model_runner
+                )
+                self._selector_last_staged_budget = staged_budget
+                q = DRAFT_CUT_ROW_QUANTUM
+                if staged_budget is not None and 0 < staged_budget < total_rows:
+                    pilot_raw = min(total_rows, staged_budget + bs)
+                    pilot = ((pilot_raw + q - 1) // q) * q
+                    upper = (total_rows - 1) // q * q
+                    if pilot <= upper and pilot > 0:
+                        req_ids = (
+                            req_pool_indices[:bs].detach().cpu().tolist()
+                            if req_pool_indices is not None
+                            else list(range(bs))
+                        )
+                        hist_vals = [
+                            int(self._selector_probe_history.get(int(rid), -1))
+                            for rid in req_ids
+                        ]
+                        limits_t = torch.full(
+                            (bs,), num_pred, dtype=torch.int64, device=device
+                        )
+                        history_t = torch.tensor(
+                            hist_vals, dtype=torch.int64, device=device
+                        )
+                        max_repair = max(0, (upper - pilot) // q * q)
+                        proposal = proposer.propose_bounded(
+                            pred_hidden,
+                            anchor_token_ids=anchor_token_ids,
+                            limits=limits_t,
+                            history=history_t,
+                            budget=int(staged_budget),
+                            pilot=pilot,
+                            repair=min(max_repair, ((bs + q - 1) // q) * q),
+                            temperatures=temperatures,
+                            greedy_mask=greedy_mask,
+                        )
+                        self._dcut_last_confidence = proposal.confidence
+                        self._selector_last_projected_lens = torch.tensor(
+                            proposal.candidate_limits, dtype=torch.int32, device=device
+                        )
+                        self._selector_probe_counts["steps"] += 1
+                        self._selector_probe_counts["active_steps"] += 1
+                        self._selector_probe_counts["available_rows"] += total_rows
+                        self._selector_probe_counts["evaluated_rows"] += sum(proposal.candidate_limits)
+                        self._selector_probe_counts["projected_rows"] += (
+                            proposal.pilot_rows + proposal.repair_rows_budget
+                        )
+                        self._selector_probe_counts["dense_reference_rows"] += total_rows
+                        self._selector_probe_counts["repair_rows"] += proposal.repair_rows_executed
+                        tokens = proposal.tokens
+                        candidate_ids = proposal.candidate_ids
+                        q_rows = proposal.q_rows
+                        used_bounded = True
+            if not used_bounded:
+                proposal = proposer.propose_dense(
+                    pred_hidden,
+                    anchor_token_ids=anchor_token_ids,
+                    temperatures=temperatures,
+                    greedy_mask=greedy_mask,
+                )
+                self._dcut_last_confidence = proposal.confidence
+                if self._selector_draft_cut_enabled:
+                    self._selector_probe_counts["steps"] += 1
+                    self._selector_probe_counts["available_rows"] += total_rows
+                    self._selector_probe_counts["evaluated_rows"] += total_rows
+                    self._selector_probe_counts["projected_rows"] += total_rows
+                    self._selector_probe_counts["dense_reference_rows"] += total_rows
+                tokens = proposal.tokens
+                candidate_ids = proposal.candidate_ids
+                q_rows = proposal.q_rows
+            if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
+                self._selector_sample = (candidate_ids, q_rows)
+            return tokens.view(bs, num_pred)
+
+        candidate_ids, scores = _selector_lattice(
+            draft_model, pred_hidden, anchor_token_ids
         )
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
@@ -1738,6 +1899,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         q_rows: torch.Tensor,
         sampling_info,
         draft_input,
+        cutoff_verify_lens=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
         bs, block = candidates.shape
@@ -1762,7 +1924,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_input=draft_input,
                 gamma=gamma,
                 verify_num_draft_tokens=block,
-                cutoff_verify_lens=None,
+                cutoff_verify_lens=cutoff_verify_lens,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -2427,6 +2589,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 q_rows=selector_q_rows,
                 sampling_info=sampling_info,
                 draft_input=draft_input,
+                cutoff_verify_lens=cutoff_verify_lens,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
@@ -2544,11 +2707,18 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def dump_cut_metrics(self):
         metrics = self._dcut_planner.metrics if self._dcut_planner is not None else None
-        return metrics.export() if metrics is not None else None
+        exported = metrics.export() if metrics is not None else None
+        if exported is not None and self._selector_draft_cut_enabled:
+            exported["draft_cut"] = "on"
+            exported["draft_cut_plan"] = "bounded"
+            exported["draft_cut_counts"] = dict(self._selector_probe_counts)
+        return exported
 
     def reset_cut_metrics(self):
         if self._dcut_planner is not None and self._dcut_planner.metrics is not None:
             self._dcut_planner.metrics.reset()
+        if self._selector_draft_cut_enabled:
+            self._selector_probe_counts = empty_draft_cut_counts()
 
     def dump_online_calibration(self):
         calibrator = (
@@ -2962,13 +3132,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                         self._draft_sampler.candidate_out[:draft_bs],
                         self._draft_sampler.q_out[:draft_bs],
                     )
-            elif self._dcut_planner is not None:
-                with self.draft_tp_context(self.draft_model_runner.tp_group):
-                    draft_next = self._sample_dcut_eager(
-                        hidden_states=draft_logits_output.hidden_states,
-                        lm_head=lm_head,
-                        bs=draft_bs,
-                    )
             elif self.selector is not None:
                 with self.draft_tp_context(self.draft_model_runner.tp_group):
                     draft_next = self._propose_selector_block(
@@ -2977,6 +3140,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                         lm_head=lm_head,
                         anchor_token_ids=selected_block_ids[:, 0],
                         sampling_info=batch.sampling_info,
+                        req_pool_indices=batch.req_pool_indices[:draft_bs],
+                    )
+            elif self._dcut_planner is not None:
+                with self.draft_tp_context(self.draft_model_runner.tp_group):
+                    draft_next = self._sample_dcut_eager(
+                        hidden_states=draft_logits_output.hidden_states,
+                        lm_head=lm_head,
+                        bs=draft_bs,
                     )
             else:
                 draft_hidden = draft_logits_output.hidden_states
@@ -3064,7 +3235,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._dcut_planner is not None:
             confidence = self._dcut_planner.calibrate_confidence(confidence)
             layout = self._dcut_planner.plan(
-                confidence=confidence, model_runner=self.model_runner, batch_size=bs
+                confidence=confidence,
+                model_runner=self.model_runner,
+                batch_size=bs,
+                staged_budget=self._selector_last_staged_budget,
+                projected_lens=self._selector_last_projected_lens,
             )
         elif draft_bs < bs:
             layout = plan_partial_draft_layout(
@@ -3200,6 +3375,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if self._dcut_planner is not None:
             self._dcut_planner.observe_acceptance(accept_len, layout.verify_lens)
+            if self._selector_draft_cut_enabled and draft_bs > 0:
+                rids = batch.req_pool_indices[:draft_bs].detach().cpu().tolist()
+                vlens = layout.verify_lens[:draft_bs].detach().cpu().tolist()
+                plens = (
+                    self._selector_last_projected_lens.detach().cpu().tolist()
+                    if self._selector_last_projected_lens is not None
+                    else None
+                )
+                for idx, (rid, vlen) in enumerate(zip(rids, vlens)):
+                    keep_d = max(0, int(vlen) - 1)
+                    if plens is not None and keep_d == int(plens[idx]):
+                        prev = self._selector_probe_history.get(int(rid), keep_d)
+                        keep_d = max(prev, keep_d)
+                    self._selector_probe_history[int(rid)] = keep_d
 
         if SIMULATE_ACC_LEN > 0:
             if SIMULATE_ACC_TOKEN_MODE not in ("fixed", "real-draft-token"):

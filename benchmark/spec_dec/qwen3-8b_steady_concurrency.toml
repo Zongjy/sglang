@@ -17,9 +17,9 @@ async_overlap = ["off", "on"]
 # Only verify cut methods expand into draft-cut off/on. B16 includes the anchor.
 dataset-dir = "dataset/dcut_sharegpt_288"
 datasets = ["humaneval", "mbpp", "math500", "gsm8k"]
-concurrency = [32, 64, 96, 128]
+concurrency = [64, 128, 192, 256]
 steady-concurrency = true
-num-requests = 512
+num-requests = 768
 request-rate = "saturated"
 repeats = 1
 seed = 1
@@ -31,10 +31,10 @@ psd-dflash-backend = "dflash"
 # The plain TBO and VC controls use Torch128. The final method uses Fused256.
 psd-draft-head = "torch"
 psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
-output-root = "results/qwen3-8b_steady_concurrency_261202"
-dflash-sps-table = "results/qwen3-8b_all_4090_a10_261127/cost/dflash.json"
-# Reuse calibrated 4090+A10 cost profiles from 261127 (context_capacity=2114).
-psd-cost-profile = "results/qwen3-8b_all_4090_a10_261127/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+output-root = "results/qwen3-8b_steady_concurrency_c64_256_261202"
+# Fresh cost profiles covering bs up to 256 and Target-side fc 5x compression.
+dflash-sps-table = "results/qwen3-8b_steady_concurrency_c64_256_261202/cost/dflash.json"
+psd-cost-profile = "results/qwen3-8b_steady_concurrency_c64_256_261202/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
 gpus = "0,1" # Native AR, DFlash, and DFlash + verify cut on GPU07, TP2.
 psd-gpus = "0,1" # TBO target on GPU07, TP2.
@@ -52,9 +52,11 @@ transport-port = 33690
 local-port = 33790
 draft-local-port = 33800
 
-mem-fraction-static = 0.70
-psd-target-mem-fraction-static = 0.85
-psd-draft-mem-fraction-static = 0.65
+mem-fraction-static = 0.60
+cuda-graph-bs-decode = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256]
+psd-target-mem-fraction-static = 0.70
+# Leave extra headroom on the 24 GB A10 for microbatch=128 CUDA graphs at C256.
+psd-draft-mem-fraction-static = 0.60
 psd-prefill-token-budget = 2048
 psd-pending-packet-mib = 64
 target-kv-offload-fraction = 0.0
@@ -78,11 +80,10 @@ auto-profile-samples = 3
 kind = "all"
 draft-kind = "dflash"
 2d = true
-batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128]
+batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256]
 verify-caps = [1, 2, 3, 4, 8, 16]
-# Match the existing TP2 compact profile for Qwen3-8B.
-input-len = 1024
-min-steady-steps = 32
-min-steady-seconds = 1.0
+input-len = 128
+min-steady-steps = 12
+min-steady-seconds = 0.2
 repeats = 1
 reuse = true

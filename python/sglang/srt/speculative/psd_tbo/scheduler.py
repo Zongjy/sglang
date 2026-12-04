@@ -17,7 +17,7 @@ from .cuda_graph import execution_config
 from .dcut import CostModel
 from .draft_cut import BoundedDraftCut
 from .slo_cut import observe_emission, observe_feedback, observe_goodput, request_state
-from .model import TargetExecutor
+from .target_executor import TargetExecutor
 from .tail_merge import (
     TailLane,
     choose_serial_vs_tbo,
@@ -123,8 +123,38 @@ def select_batch(batch, indices):
     if not indices:
         return None
     packet = batch["packet"]
+    n = len(batch["ids"])
+    if len(indices) == n and all(indices[i] == i for i in range(n)):
+        # Fast path: keep all requests in order without pageable H2D list indexing
+        # (which implicitly synchronizes with the default CUDA stream) or split+cat.
+        bonus = batch["bonus"].contiguous().clone()
+        tensors = {
+            "features": batch["tensors"]["features"].contiguous().clone(),
+            "bonus": bonus,
+        }
+        if "tokens" in batch["tensors"]:
+            tensors["tokens"] = batch["tensors"]["tokens"].contiguous().clone()
+        return dict(
+            ids=list(batch["ids"]),
+            prefix=list(batch["prefix"]),
+            bonus=bonus,
+            output=list(batch["output"]),
+            packet=dict(
+                packet,
+                request_ids=list(batch["ids"]),
+                starts=list(packet["starts"]),
+                counts=list(packet["counts"]),
+            ),
+            tensors=tensors,
+        )
     chunks = torch.split(batch["tensors"]["features"], packet["counts"])
-    bonus = batch["bonus"][indices].contiguous()
+    if batch["bonus"].is_cuda:
+        idx_tensor = torch.tensor(indices, dtype=torch.int64, pin_memory=True).to(
+            batch["bonus"].device, non_blocking=True
+        )
+        bonus = batch["bonus"].index_select(0, idx_tensor).contiguous()
+    else:
+        bonus = batch["bonus"][indices].contiguous()
     token_chunks = (
         torch.split(batch["tensors"]["tokens"], packet["counts"])
         if "tokens" in batch["tensors"]
@@ -506,8 +536,14 @@ class TwoMicroBatchScheduler:
         # Update the VC cost model using both dense and cut proposals.
         dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
         if self.cost is not None and self.rank == 0 and dense:
-            if not choices and not self.pending_had_prefill:
-                self.cost.observe("draft", *self.draft_geometry(lane), draft_service_ms)
+            pure_decode = all(self.batches[lane]["packet"]["starts"])
+            geom = self.draft_geometry(lane)
+            if pure_decode and not self.pending_had_prefill and (
+                not choices or draft_service_ms < self.cost.predict("draft", *geom)
+            ):
+                self.cost.observe("draft", *geom, draft_service_ms)
+            if hasattr(self, "_lagged_repair_budget"):
+                self._lagged_repair_budget[lane] = None
             for choice in choices:
                 bs, context = len(choice["keep"]), choice["verify_context"]
                 base_peer = self.cost.predict("draft", *choice["peer_geometry"])
@@ -957,7 +993,7 @@ class TwoMicroBatchScheduler:
         if room >= target_batch:
             return True
         defer_steps = getattr(self, "_prefill_defer_steps", None)
-        if defer_steps is not None and defer_steps[lane] >= 4:
+        if defer_steps is not None and defer_steps[lane] >= 8:
             return True
         token_budget = getattr(self, "prefill_token_budget", 2048)
         waiting_tokens = 0
@@ -983,17 +1019,14 @@ class TwoMicroBatchScheduler:
         return self.can_admit_next(lane) and self._prefill_coalesce_ready(lane)
 
     def can_defer_handoff(self, lane):
-        if self.pending_lane != 1 - lane or self.cancelled:
-            return False
-        if self._wants_prefill_before_dispatch(lane) and self.prefill_fits(lane):
-            return False
-        batch = self.batches[lane]
-        if any(self.members[slot]["stopped"] or len(output) >= self.members[slot]["limit"]
-               for slot, output in zip(batch["ids"], batch["output"])):
-            return False
-        # Only rank zero owns the RPC future. Both ranks must advance the same lane.
-        ready = self.future is not None and self.future.done()
-        return shared(ready, self.rank) if self.args.target_tp > 1 else ready
+        # Never defer dispatch() into after_launch(): queuing channel.send()
+        # (NCCL) after the target verify CUDA Graph has already launched onto
+        # GPU0 starves the feature upload behind the full-GPU verify graph
+        # (43-105ms on 27B TP=2), serializing the remote draft step. Dispatching
+        # before verify lets the feature packet leave GPU0 immediately for ~100%
+        # true target/draft overlap while keeping async CUT planning, verify
+        # staging, and tail merge active.
+        return False
 
     def finish_handoff(self, *, dispatch=True):
         lane, phase, ready = self.deferred_handoff
@@ -1029,35 +1062,91 @@ class TwoMicroBatchScheduler:
         default = round(sum(known) / len(known)) if known else depth
         estimated_k = sum(min(limit, default if old is None else old)
                           for limit, old in zip(limits, reference))
-        has_decode = any(packet["starts"]) and bool(known)
+        # Trigger a dense refresh if most requests lack a dense reference or if
+        # stale/tail references collapsed the demand estimate below 1.5 tok/req.
+        enough_refs = len(known) * 2 >= len(requests) and (
+            len(requests) <= 2 or sum(known) >= 1.5 * len(known)
+        )
+        has_decode = any(packet["starts"]) and bool(known) and enough_refs
         paired = paired and not self.cancelled and has_decode
         peer_lane = 1 - lane
         peer_size = len(self.batches[peer_lane]["ids"]) if paired else None
         choose_kwargs = dict(context=context, paired=paired, peer_batch_size=peer_size)
+        if hasattr(controller, "_lane_picks"):
+            choose_kwargs["lane"] = lane
         lagged = getattr(self, "_lagged_repair_budget", None)
         if lagged is not None and lagged[lane] is not None:
             choose_kwargs["repair_budget"] = lagged[lane]
-        plan = controller.choose(bs, limits, estimated_k, **choose_kwargs)
-        # Only update the peer-facing sparse ratio on sparse steps so periodic
-        # dense control steps never inflate the peer lane's VC verify budget.
-        if hasattr(self, "_last_draft_row_ratio") and bs > 0 and plan != (0, 0):
-            ratio = min(1.0, (plan[0] + plan[1]) / (bs * depth))
-            prev = self._last_draft_row_ratio[lane]
-            self._last_draft_row_ratio[lane] = (
-                ratio if prev >= 0.99 else 0.7 * prev + 0.3 * ratio
+        cost = getattr(self, "cost", None)
+        peer_verify_ms = (
+            float(self._last_peer_verify_ms[peer_lane] or 0.0)
+            if paired and hasattr(self, "_last_peer_verify_ms")
+            else 0.0
+        )
+        include_aux = getattr(self, "async_overlap", None) == "on"
+        dense_draft_ms = None
+        committed = sum(batch["packet"]["counts"]) / bs if bs > 0 else 1.0
+        if paired and cost is not None and bs > 0:
+            dense_draft_ms = float(
+                cost.predict_draft(
+                    bs, context, committed, row_ratio=1.0, include_aux=include_aux
+                )
             )
+            choose_kwargs["dense_draft_ms"] = dense_draft_ms
+            choose_kwargs["peer_verify_ms"] = peer_verify_ms
+        overlap_gated = (
+            dense_draft_ms is not None
+            and peer_verify_ms > 0.0
+            and dense_draft_ms <= 0.95 * peer_verify_ms
+        )
+        plan = controller.choose(bs, limits, estimated_k, **choose_kwargs)
+        # Only update the peer-facing sparse ratio on sparse steps (or reset to 1.0
+        # when overlap-gated dense runs because dense draft already hides under V).
+        if hasattr(self, "_last_draft_row_ratio") and bs > 0:
+            if plan != (0, 0):
+                ratio = min(1.0, (plan[0] + plan[1]) / (bs * depth))
+                prev = self._last_draft_row_ratio[lane]
+                self._last_draft_row_ratio[lane] = (
+                    ratio if prev >= 0.99 else 0.7 * prev + 0.3 * ratio
+                )
+            elif overlap_gated:
+                self._last_draft_row_ratio[lane] = 1.0
         packet["draft_cut_budget"] = list(plan)
         packet["draft_cut_k"] = estimated_k
         packet["probe_limits"] = list(limits)
         packet["probe_history"] = [req.get("draft_cut_keep", default) for req in requests]
+        if plan != (0, 0) and cost is not None and bs > 0:
+            dense_rows = bs * depth
+            stage1_ms = float(
+                cost.predict_draft(
+                    bs, context, committed,
+                    row_ratio=plan[0] / max(1, dense_rows),
+                    include_aux=False,
+                )
+            )
+            aux_ms = float(getattr(cost, "aux_post_ms", 0.0)) if include_aux else 0.0
+            packet["draft_cut_repair_ctx"] = dict(
+                stage1_ms=stage1_ms,
+                peer_verify_ms=peer_verify_ms,
+                aux_ms=aux_ms,
+                dense_rows=dense_rows,
+                quantum=controller.quantum,
+            )
 
     def _update_draft_cut_history(self, batch, response, keep):
         if self.draft_cut is None:
             return
         dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
-        for slot, length in zip(batch["ids"], keep):
+        offered = response.get("draft_candidate_limits")
+        for idx, (slot, length) in enumerate(zip(batch["ids"], keep)):
             request = self.members[slot]
-            request["draft_cut_keep"] = length - 1
+            keep_draft = length - 1
+            if not dense and offered is not None and idx < len(offered) and keep_draft == offered[idx]:
+                # Right-censored hit at the sparse offered ceiling: do not shrink prior downward.
+                prev = request.get("draft_cut_keep")
+                if prev is not None and prev > keep_draft:
+                    keep_draft = prev
+            request["draft_cut_keep"] = keep_draft
             if dense:
                 request["draft_cut_reference_keep"] = length - 1
 
@@ -1092,6 +1181,10 @@ class TwoMicroBatchScheduler:
             )
             packet = dict(batch["packet"], release_slots=self.release_slots)
             if self.rank == 0:
+                if getattr(getattr(self.executor, "capabilities", None), "supports_selector_walk", False):
+                    req_sampling = [self.members[s].get("sampling") for s in batch["ids"]]
+                    if any(req_sampling):
+                        packet["sampling"] = req_sampling
                 peer_lane = 1 - lane
                 paired = self.ready[peer_lane] is not None
                 if getattr(self, "tail_merge_enabled", False) and paired and all(packet["starts"]):
@@ -1484,6 +1577,11 @@ class TwoMicroBatchScheduler:
                                    model_gate=self.aux_gate)
                     if self.deferred_handoff is not None:
                         options["after_launch"] = self.finish_handoff
+                if "sparse_proposal" in response:
+                    options["sparse_proposal"] = response["sparse_proposal"]
+                    options["has_sparse_proposal"] = True
+                elif response.get("has_sparse_proposal"):
+                    options["has_sparse_proposal"] = True
                 result = self.executor.verify(batch, keep, candidates, **options)
             if self.online_calibrator is not None:
                 self.online_calibrator.observe(
@@ -1704,16 +1802,22 @@ def engine_main(rank, args, commands, events):
                         break
                 if scheduler.future is not None and scheduler.future.done():
                     response, tensors = scheduler.future.result()
+                    if "candidate_ids" in tensors and "q_rows" in tensors:
+                        response["sparse_proposal"] = (
+                            tensors["candidate_ids"],
+                            tensors["q_rows"],
+                        )
+                        response["has_sparse_proposal"] = True
                     if args.target_tp == 1 and args.execution_mode == "psd_tbo":
                         payload = response, tensors["candidates"]
                     else:
                         candidates = tensors["candidates"]
-                        if "prepared_verify" in response:
-                            # Packed tokens, layout and completion event belong to GPU0.
-                            # Followers build the same layout in their own verify workspace.
+                        if "prepared_verify" in response or "sparse_proposal" in response:
+                            # GPU0-local tensors/events stay on rank 0; followers get metadata only.
                             local_payload = response, candidates
                             response = dict(response)
-                            del response["prepared_verify"]
+                            response.pop("prepared_verify", None)
+                            response.pop("sparse_proposal", None)
                         payload = response, candidates.cpu().tolist()
             messages, payload = shared((messages, payload), rank)
             if local_payload is not None:

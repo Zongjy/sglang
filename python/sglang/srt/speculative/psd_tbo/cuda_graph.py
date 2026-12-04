@@ -5,7 +5,9 @@ import os
 import torch
 import torch.nn.functional as F
 
-from ..dflash_draft_probe import (
+from ..block_proposer.protocol import draft_capabilities
+from ..block_cut.frontier import (
+    DRAFT_CUT_ROW_QUANTUM,
     active_frontier_swap_stats,
     boundary_probe_mask,
 )
@@ -70,6 +72,15 @@ def chunked_greedy(hidden, weight, chunk=128, *, fused=False):
     return torch.cat(proposed), torch.cat(confidence)
 
 
+def required_prefill_plan_workspace_bytes(batch_size):
+    """Return FlashInfer workspace size needed for full-batch DFlash plans."""
+    if batch_size <= 64:
+        return 0
+    if batch_size <= 128:
+        return 768 * 1024 * 1024
+    return 1024 * 1024 * 1024
+
+
 def enlarge_prefill_plan_workspace(backend, batch_size):
     """Give FlashInfer graph wrappers room for a full-batch DFlash plan.
 
@@ -77,22 +88,19 @@ def enlarge_prefill_plan_workspace(backend, batch_size):
     workspace with the temporary value tensor, leaving too little for the
     softmax tensor. Wrappers created during capture share this backend buffer.
     """
-    if batch_size <= 64:
+    size = required_prefill_plan_workspace_bytes(batch_size)
+    if not size:
         return
-    size = 512 * 1024 * 1024
-    if backend.workspace_buffer.numel() < size:
+    workspace = getattr(backend, "workspace_buffer", None)
+    if workspace is not None and workspace.numel() < size:
         backend.workspace_buffer = torch.empty(
-            size, dtype=torch.uint8, device=backend.workspace_buffer.device
+            size, dtype=torch.uint8, device=workspace.device
         )
 
 
 def execution_config(args):
     return dict(
-        executor=(
-            "legacy"
-            if os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") == "1"
-            else "gpu_commit"
-        ),
+        executor="gpu_commit",
         target_verify=(
             (
                 "tree_custom_mask_eager"
@@ -111,10 +119,10 @@ def execution_config(args):
         ),
         draft_attention=(
             "native_dspark"
-            if getattr(args, "draft_algorithm", "dflash") == "dspark"
+            if draft_capabilities(args).uses_dspark_confidence_head
             else (
                 "causal_ar"
-                if getattr(args, "draft_algorithm", "dflash") != "dflash"
+                if draft_capabilities(args).is_ar_draft
                 else (
                     {
                         "pre_draft": "featureless_anchor_top_boundaries",
@@ -226,56 +234,9 @@ class DraftHead:
         self.confidence[:batch].copy_(confidence)
 
 
-DRAFT_CUT_ROW_QUANTUM = 32
 
 
-def project_bounded_draft_cut(
-    hidden, project, limits, history, budget, pilot, repair=0, *, return_swap_stats=False,
-):
-    """Run Stage-1 pilot and Stage-2 active-frontier repair with fixed capacities."""
-    batch, depth, width = hidden.shape
-    count = batch * depth
-    # Pad the captured shapes with a separate row so extra work cannot become
-    # a candidate or overwrite an actual proposal.
-    flat = F.pad(hidden.reshape(count, width), (0, 0, 0, 1))
-    ids = torch.zeros(count + 1, device=hidden.device, dtype=torch.int64)
-    confidence = torch.full(
-        (count + 1,), -1.0, device=hidden.device, dtype=torch.float32
-    )
-    observed = confidence[:count].view(batch, depth)
-    legal = torch.arange(depth, device=hidden.device)[None, :] < limits[:, None]
-
-    def evaluate(mask, capacity):
-        valid, rows = mask.flatten().int().topk(capacity, sorted=False)
-        rows = torch.where(valid.bool(), rows, count)
-        tokens, scores = project(flat.index_select(0, rows))
-        ids.index_copy_(0, rows, tokens)
-        confidence.index_copy_(0, rows, scores)
-
-    seed = boundary_probe_mask(history, budget, legal)
-    evaluate(seed, pilot)
-    swap_stats = None
-    if repair > 0 or return_swap_stats:
-        order, swap_gains, positive, base_gain = active_frontier_swap_stats(
-            observed, budget, legal
-        )
-        if return_swap_stats:
-            cum = swap_gains.cumsum(0)
-            q = DRAFT_CUT_ROW_QUANTUM
-            sample_idx = torch.arange(q - 1, count, q, device=hidden.device)
-            sampled = cum.index_select(0, sample_idx) if sample_idx.numel() else cum[:0]
-            swap_stats = (base_gain, positive.sum(), sampled)
-        if repair > 0:
-            rank = torch.arange(count, device=hidden.device)
-            take = positive & (rank < repair)
-            extra = torch.zeros_like(take).scatter_(0, order, take).view(depth, batch).T
-            evaluate(extra, repair)
-    lengths = (observed >= 0).sum(dim=1)
-    repairs = lengths - seed.sum(dim=1)
-    result = (ids[:count].view(batch, depth), observed.clamp_min(0), lengths, repairs)
-    if return_swap_stats:
-        return (*result, swap_stats)
-    return result
+from ..block_cut.frontier import project_bounded_draft_cut
 
 
 class BoundedDraftHead:

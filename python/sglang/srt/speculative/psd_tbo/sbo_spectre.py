@@ -55,8 +55,11 @@ class SboSpectreScheduler(SingleBatchScheduler):
         if args.verify_cut not in ("off", "auto"):
             raise ValueError("SBO-spectre supports verify cut off or auto")
         self.verify_cap = args.block_size
-        self.draft_algorithm = getattr(args, "draft_algorithm", "dflash")
-        self.draft_semantics = "featureless_anchor_rollforward" if self.draft_algorithm == "dflash" else "ar_rollforward"
+        from ..block_proposer.protocol import draft_capabilities
+
+        self.capabilities = draft_capabilities(args)
+        self.draft_algorithm = self.capabilities.algorithm
+        self.draft_semantics = "featureless_anchor_rollforward" if self.capabilities.is_block_draft else "ar_rollforward"
         self.retry_ratio = args.sbo_spectre_retry_fail_ratio
         self.retry_min_count = args.sbo_spectre_retry_min_count
         self.cost = CostModel(profile) if profile is not None else None
@@ -115,10 +118,10 @@ class SboSpectreScheduler(SingleBatchScheduler):
             super().metrics(),
             execution_mode="sbo_spectre",
             draft_algorithm=self.draft_algorithm,
-            adaptation="dflash_featureless_anchor_rollforward" if self.draft_algorithm == "dflash" else "ar_predraft_rollforward",
-            draft_query_width=self.verify_cap + self.args.block_size if self.draft_algorithm == "dflash" else self.args.block_size,
+            adaptation="dflash_featureless_anchor_rollforward" if self.capabilities.is_block_draft else "ar_predraft_rollforward",
+            draft_query_width=self.verify_cap + self.args.block_size if self.capabilities.is_block_draft else self.args.block_size,
             draft_weights="unchanged",
-            draft_attention="causal_anchors_bidirectional_masks" if self.draft_algorithm == "dflash" else "causal_ar",
+            draft_attention="causal_anchors_bidirectional_masks" if self.capabilities.is_block_draft else "causal_ar",
             eagle_feature_policy=getattr(self.args, "sbo_spectre_eagle_feature_policy", "rollback") if self.draft_algorithm == "eagle3" else None,
             verify_cap=self.verify_cap,
             verify_cut=self.args.verify_cut,
@@ -145,7 +148,7 @@ class SboSpectreScheduler(SingleBatchScheduler):
             threshold = critical_fallback_ratio(
                 draft_ms, verify_ms, self.accepted_length,
                 self.cost.predict("overlap_draft", bs, context, self.verify_length)
-                if self.draft_algorithm != "dflash" else None,
+                if self.capabilities.is_ar_draft else None,
             )
             decision.update(draft_ms=draft_ms, verify_ms=verify_ms)
         else:
@@ -261,7 +264,7 @@ class SboSpectreScheduler(SingleBatchScheduler):
                 packet, selected["tensors"], anchor_tokens, keep, self.pending["phase"]
             )
             self.future = self.client.submit(packet, tensors)
-        if self.draft_algorithm == "dflash":
+        if self.capabilities.is_block_draft:
             self.stats["featureless_anchor_positions"] += sum(keep)
             self.stats["draft_mask_positions"] += len(keep) * self.args.block_size
         self.release_slots = []
@@ -352,8 +355,8 @@ class SboSpectreScheduler(SingleBatchScheduler):
             raise RuntimeError("draft result arrived without matching SBO-spectre step")
         response, rows = payload
         if response.get("draft_semantics") != self.draft_semantics:
-            raise RuntimeError("SBO-spectre requires the multi-anchor roll-forward drafter" if self.draft_algorithm == "dflash" else "SBO-spectre requires its AR roll-forward drafter")
-        if self.draft_algorithm != "dflash" and response.get("draft_algorithm") != self.draft_algorithm:
+            raise RuntimeError("SBO-spectre requires the multi-anchor roll-forward drafter" if self.capabilities.is_block_draft else "SBO-spectre requires its AR roll-forward drafter")
+        if self.capabilities.is_ar_draft and response.get("draft_algorithm") != self.draft_algorithm:
             raise RuntimeError("SBO-spectre drafter algorithm differs from the requested backend")
         if response.get("anchor_lens") != pending["keep"]:
             raise RuntimeError("SBO-spectre draft used a different verification spine")

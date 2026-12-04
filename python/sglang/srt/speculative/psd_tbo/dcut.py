@@ -8,94 +8,15 @@ from bisect import bisect_left, bisect_right
 PROFILE_FORMAT = "psd_tbo_dcut_cost"
 
 
-def interpolate(points, x):
-    """Linear interpolation; nonnegative slope extrapolation outside probes."""
-    points = sorted(points)
-    if len(points) == 1:
-        return points[0][1]
-    hi = min(max(bisect_right([p[0] for p in points], x), 1), len(points) - 1)
-    (x0, y0), (x1, y1) = points[hi - 1 : hi + 1]
-    slope = (y1 - y0) / (x1 - x0)
-    if x < points[0][0] or x > points[-1][0]:
-        slope = max(0, slope)
-    return max(0.001, y0 + slope * (x - x0))
-
-
-def _axis(keys, x, value):
-    """Evaluate only adjacent knots, preserving interpolate's clamp order."""
-    if len(keys) == 1:
-        return value(keys[0])
-    hi = min(max(bisect_right(keys, x), 1), len(keys) - 1)
-    x0, x1 = keys[hi - 1 : hi + 1]
-    y0, y1 = value(x0), value(x1)
-    slope = (y1 - y0) / (x1 - x0)
-    if x < keys[0] or x > keys[-1]:
-        slope = max(0, slope)
-    return max(0.001, y0 + slope * (x - x0))
-
-
-def _rank_chain(confidence, limits, survival):
-    width = len(confidence[0])
-    ranked = []
-    for i, row in enumerate(confidence):
-        if len(row) != width:
-            raise ValueError("inconsistent confidence shape")
-        cumulative = 1.0
-        if survival is not None and len(survival[i]) != width:
-            raise ValueError("invalid survival shape")
-        for depth, probability in enumerate(row, 1):
-            if not math.isfinite(probability) or not 0 <= probability <= 1:
-                raise ValueError("invalid draft confidence")
-            if survival is None:
-                cumulative *= probability
-            else:
-                value = survival[i][depth - 1]
-                if not math.isfinite(value) or not 0 <= value <= cumulative:
-                    raise ValueError("survival must be nonincreasing probabilities")
-                cumulative = value
-            if depth < limits[i]:
-                ranked.append((-cumulative, depth, i))
-    ranked.sort()  # Depth makes ties prefix-closed.
-    return ranked
-
-
-def _ranked_gains(ranked, batch_size):
-    gains = [float(batch_size)]
-    for negative, _, _ in ranked:
-        gains.append(gains[-1] - negative)
-    return gains
-
-
-def _earliest_tie(gains, batch_size, lo, hi, denominator):
-    # Compare final scores to preserve exact rounding and zero-tail tie behavior.
-    score = gains[hi] / batch_size / denominator
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if gains[mid] / batch_size / denominator < score:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
-
-
-def _best_period_budget(gains, batch_size, verify_periods):
-    best_score = -math.inf
-    lo = 0
-    for bucket, (hi, period) in enumerate(verify_periods):
-        score = gains[hi] / batch_size / period
-        if score > best_score:
-            best_score = score
-            winner = lo, hi, period, bucket
-        lo = hi + 1
-    lo, hi, period, bucket = winner
-    return _earliest_tie(gains, batch_size, lo, hi, period), bucket
-
-
-def _chain_keep(ranked, batch_size, budget):
-    keep = [1] * batch_size
-    for _, _, request in ranked[:budget]:
-        keep[request] += 1
-    return keep
+from ..block_cut.verify_budget import (
+    _axis,
+    _best_period_budget,
+    _chain_keep,
+    _earliest_tie,
+    _rank_chain,
+    _ranked_gains,
+    interpolate,
+)
 
 
 class CostModel:
@@ -216,8 +137,17 @@ class CostModel:
         dense = self.predict("draft", batch_size, context, length)
         r = min(1.0, max(0.0, float(row_ratio)))
         if r < 1.0:
-            h = self.head_fraction(batch_size, context)
-            ms = max(0.001, dense * ((1.0 - h) + h * r))
+            if self.draft_head_ms:
+                depth = max(1, int(self.profile.get("block_size", 16)) - 1)
+                dense_rows = max(1, int(batch_size) * depth)
+                proj_rows = max(0, int(round(dense_rows * r)))
+                dense_head = self.predict_head_ms(batch_size, context, length, dense_rows, dense_rows)
+                proj_head = self.predict_head_ms(batch_size, context, length, proj_rows, dense_rows)
+                saved = max(0.0, dense_head - proj_head)
+                ms = max(0.001, dense - saved)
+            else:
+                h = self.head_fraction(batch_size, context)
+                ms = max(0.001, dense * ((1.0 - h) + h * r))
         else:
             ms = dense
         return ms + (self.aux_post_ms if include_aux else 0.0)
@@ -231,7 +161,7 @@ class CostModel:
         dense = self.predict("draft", batch_size, context, length)
         if dense <= 0:
             return
-        implied_h = min(0.85, max(0.0, (1.0 - milliseconds / dense) / (1.0 - r)))
+        implied_h = min(0.65, max(0.0, (1.0 - milliseconds / dense) / (1.0 - r)))
         key = self.bucket("draft", batch_size, context)
         previous = self.head_fractions.get(key, 0.5)
         self.head_fractions[key] = 0.85 * previous + 0.15 * implied_h
@@ -274,6 +204,8 @@ class CostModel:
         include_aux=True,
     ):
         """Choose R* in {0, q, 2q, ...} maximizing (G_1 + Delta_G(R)) / T(R)."""
+        from ..block_cut.frontier import select_tbo_repair_budget
+
         demand = int(swap_stats.get("repair_demand", 0))
         cum_gains = swap_stats.get("cum_gains") or []
         base_gain = float(swap_stats.get("base_gain", batch_size))
@@ -283,29 +215,18 @@ class CostModel:
         stage1_ms = self.predict_draft(
             batch_size, context, committed, row_ratio=pilot_rows / dense_rows
         )
-        max_room = max(0, dense_rows - quantum - pilot_rows)
-
-        def cycle_ms(repair_rows):
-            d_ms = stage1_ms + (
-                self.predict_head_ms(batch_size, context, committed, repair_rows, dense_rows)
-                if repair_rows > 0
-                else 0.0
-            ) + aux
-            return max(peer_verify_ms, d_ms) if peer_verify_ms > 0 else d_ms
-
-        best_r = 0
-        best_score = base_gain / max(1e-6, cycle_ms(0))
-        for idx, delta_g in enumerate(cum_gains):
-            cap = (idx + 1) * quantum
-            if cap > max_room:
-                break
-            score = (base_gain + float(delta_g)) / max(1e-6, cycle_ms(cap))
-            if score > best_score:
-                best_score = score
-                best_r = cap
-            if cap >= demand:
-                break
-        return best_r
+        return select_tbo_repair_budget(
+            base_gain,
+            demand,
+            cum_gains,
+            pilot_rows=pilot_rows,
+            dense_rows=dense_rows,
+            stage1_ms=stage1_ms,
+            head_ms_fn=lambda r: self.predict_head_ms(batch_size, context, committed, r, dense_rows),
+            peer_verify_ms=peer_verify_ms,
+            aux_ms=aux,
+            quantum=quantum,
+        )
 
     def outside_profile(self, kind, batch_size, context, length):
         return any(

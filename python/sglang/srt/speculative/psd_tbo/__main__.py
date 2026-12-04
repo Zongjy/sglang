@@ -34,7 +34,7 @@ def parse_args(argv=None):
     parser.add_argument("--draft-model")
     parser.add_argument(
         "--draft-algorithm",
-        choices=["dflash", "dspark", "standalone", "eagle3"],
+        choices=["dflash", "dflash2", "dspark", "standalone", "eagle3"],
         default="dflash",
     )
     parser.add_argument("--block-size", type=int)
@@ -148,10 +148,12 @@ def parse_args(argv=None):
 
     if not math.isfinite(args.target_kv_offload_fraction) or not 0 <= args.target_kv_offload_fraction <= 1:
         parser.error("target KV offload fraction must be finite and in [0, 1]")
+    from ..block_proposer.protocol import capabilities_for
+
+    caps = capabilities_for(args.draft_algorithm)
     if args.target_kv_offload_fraction and (
         args.role != "target" or args.execution_mode != "psd_tbo"
-        or args.tree_budget or args.draft_algorithm not in ("dflash", "dspark")
-        or os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") == "1"
+        or args.tree_budget or caps.is_ar_draft
     ):
         parser.error("target KV offload requires target-role optimized chain psd_tbo")
     if args.target_kv_offload_mode == "layer" and args.target_kv_offload_fraction <= 0:
@@ -160,6 +162,7 @@ def parse_args(argv=None):
         args.draft_model
         or {
             "dflash": "z-lab/Qwen3-8B-DFlash-b16",
+            "dflash2": "z-lab/Qwen3-8B-DFlash-b16",
             "standalone": "Qwen/Qwen3-0.6B",
             "dspark": "deepseek-ai/dspark_qwen3_8b_block7",
             "eagle3": "AngelSlim/Qwen3-8B_eagle3",
@@ -170,15 +173,15 @@ def parse_args(argv=None):
         if args.block_size is not None
         else (
             16
-            if args.draft_algorithm == "dflash"
+            if caps.is_dflash_family
             else 8
-            if args.draft_algorithm == "dspark"
+            if caps.uses_dspark_confidence_head
             else 4
         )
     )
-    if args.draft_algorithm == "dspark" and args.execution_mode != "psd_tbo":
+    if caps.uses_dspark_confidence_head and args.execution_mode != "psd_tbo":
         parser.error("DeepSpec remote block drafters support psd_tbo")
-    if args.draft_algorithm not in ("dflash", "dspark") and (
+    if caps.is_ar_draft and (
         args.execution_mode != "sbo_spectre" or args.verify_cut not in (None, "off")
     ):
         parser.error("AR drafters currently support SBO-spectre with --verify-cut off only")
@@ -216,7 +219,7 @@ def parse_args(argv=None):
         parser.error("tree budget must be nonnegative")
     args.verify_cut = args.verify_cut or "off"
     chain_dflash = (
-        args.execution_mode == "psd_tbo" and args.draft_algorithm == "dflash"
+        args.execution_mode == "psd_tbo" and caps.is_dflash_family
         and not args.tree_budget
     )
     if args.draft_head == "fused" and not chain_dflash:
@@ -231,10 +234,9 @@ def parse_args(argv=None):
         parser.error("random sampling calibration requires chain DFlash TBO")
     supports_async_overlap = (
         args.execution_mode == "psd_tbo" and args.verify_cut == "auto" and not args.tree_budget
-        and args.draft_algorithm == "dflash" and args.target_tp in (1, 2)
+        and caps.supports_async_overlap and args.target_tp in (1, 2)
         and not args.target_kv_offload_fraction and not args.disable_draft_cuda_graph
         and not args.disable_target_cuda_graph
-        and os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
     )
     if supports_async_overlap and args.async_overlap is None:
         args.async_overlap = "off"
@@ -324,18 +326,17 @@ def main():
     os.environ["NCCL_LAUNCH_ORDER_IMPLICIT"] = "0"
     import torch
 
-    from .model import (
-        RemoteDraftExecutor,
-        RemoteDSparkDraftExecutor,
-        resolve_checkpoint,
-    )
+    from ..block_proposer.protocol import capabilities_for
+    from .draft_executor import RemoteDraftExecutor, RemoteDSparkDraftExecutor
+    from .executor_base import resolve_checkpoint
     from .transport import serve_drafter
 
+    caps = capabilities_for(args.draft_algorithm)
     torch.set_grad_enabled(False)
     if args.role == "draft":
-        if args.draft_algorithm == "dspark":
+        if caps.uses_dspark_confidence_head:
             handler = RemoteDSparkDraftExecutor(args)
-        elif args.draft_algorithm == "dflash":
+        elif caps.is_block_draft:
             handler = RemoteDraftExecutor(args)
         else:
             from .sbo_spectre_ar import ARDraftExecutor

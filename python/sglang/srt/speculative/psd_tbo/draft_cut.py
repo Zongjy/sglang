@@ -15,13 +15,15 @@ class BoundedDraftCut:
         self.quantum = row_quantum
         self.control_interval = control_interval
         self._picks = OrderedDict()
+        self._lane_picks = {}
 
     def _ceil(self, rows):
         return (rows + self.quantum - 1) // self.quantum * self.quantum
 
     def choose(
         self, batch_size, candidate_limits, estimated_k, *, context, paired,
-        peer_batch_size=None, repair_budget=None,
+        peer_batch_size=None, repair_budget=None, lane=None,
+        dense_draft_ms=None, peer_verify_ms=None, overlap_margin=0.95,
     ):
         """Return (pilot_rows, repair_rows), or (0, 0) for a full dense head.
 
@@ -31,6 +33,13 @@ class BoundedDraftCut:
         (G_1 + Delta_G(R)) / T(R), eliminating hardcoded repair caps.
         """
         if not paired or batch_size < 1 or estimated_k is None or estimated_k < 1:
+            return _DENSE
+        if (
+            dense_draft_ms is not None
+            and peer_verify_ms is not None
+            and peer_verify_ms > 0
+            and dense_draft_ms <= overlap_margin * peer_verify_ms
+        ):
             return _DENSE
         if len(candidate_limits) != batch_size or any(
             not 0 <= n <= self.depth for n in candidate_limits
@@ -44,18 +53,23 @@ class BoundedDraftCut:
         if max(self._ceil(nonempty), self._ceil(budget)) > upper:
             return _DENSE
 
-        # Keep separate control cadences for similar request depths and contexts.
-        key = (
-            batch_size, peer_batch_size,
-            (budget + batch_size // 2) // batch_size,
-            (legal + batch_size // 2) // batch_size,
-            max(0, int(context)).bit_length(),
-        )
-        picks = self._picks.get(key, 0) + 1
-        self._picks[key] = picks
-        self._picks.move_to_end(key)
-        if len(self._picks) > _MAX_CONTEXTS:
-            self._picks.popitem(last=False)
+        if lane is not None:
+            # Steady-state lane cadence immune to batch_size jitter (e.g. 64->63->62).
+            picks = self._lane_picks.get(lane, 0) + 1
+            self._lane_picks[lane] = picks
+        else:
+            # Keep separate control cadences for similar request depths and contexts.
+            key = (
+                batch_size, peer_batch_size,
+                (budget + batch_size // 2) // batch_size,
+                (legal + batch_size // 2) // batch_size,
+                max(0, int(context)).bit_length(),
+            )
+            picks = self._picks.get(key, 0) + 1
+            self._picks[key] = picks
+            self._picks.move_to_end(key)
+            if len(self._picks) > _MAX_CONTEXTS:
+                self._picks.popitem(last=False)
 
         seed = min(legal, budget + nonempty)
         pilot_rows = self._ceil(seed)

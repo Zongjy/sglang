@@ -254,10 +254,16 @@ def test_coalesced_prefill_and_defer_handoff():
 
     # Only 2 free slots (< 8), 256 waiting tokens (< 1024), 0 skips -> defer prefill!
     assert not s._prefill_coalesce_ready(0)
-    assert s.can_defer_handoff(0)
+    # Handoff deferral is disabled so dispatch() always launches channel.send()
+    # before the peer verify CUDA Graph occupies GPU0.
+    assert not s.can_defer_handoff(0)
 
-    # After 4 deferred steps -> ready to prefill, and handoff deferral pauses for prefill.
+    # Still defers at 4 steps so small microbatches can coalesce more prefills.
     s._prefill_defer_steps[0] = 4
+    assert not s._prefill_coalesce_ready(0)
+
+    # After 8 deferred steps -> ready to prefill.
+    s._prefill_defer_steps[0] = 8
     assert s._prefill_coalesce_ready(0)
     assert not s.can_defer_handoff(0)
 
@@ -338,3 +344,206 @@ def test_target_feature_projector_equivalence_and_dual_width_draft(tmp_path):
     assert called == []
     de.materialize_context(raw, None, None)
     assert called == [k * h]
+
+
+def test_bounded_draft_cut_lane_cadence_survives_batch_jitter():
+    policy = BoundedDraftCut(16, control_interval=16)
+    dense_steps = 0
+    for step in range(32):
+        bs = 64 - (step % 4)  # jitter 64, 63, 62, 61
+        plan = policy.choose(
+            bs, [15] * bs, bs * 6, context=512, paired=True, peer_batch_size=63, lane=0
+        )
+        if plan == (0, 0):
+            dense_steps += 1
+    assert dense_steps == 2
+
+
+def test_plan_draft_cut_refreshes_dense_on_stale_or_collapsed_references():
+    from sglang.srt.speculative.psd_tbo.scheduler import TwoMicroBatchScheduler
+
+    s = TwoMicroBatchScheduler.__new__(TwoMicroBatchScheduler)
+    s.args = SimpleNamespace(block_size=16)
+    s.draft_cut = BoundedDraftCut(16)
+    s.cancelled = set()
+    s._lagged_repair_budget = [0, 0]
+    s._last_draft_row_ratio = [1.0, 1.0]
+    # 60 new requests (no ref) + 1 stale request with ref=0 -> MUST refresh dense!
+    s.members = {i: {"limit": 100} for i in range(61)}
+    s.members[0]["draft_cut_reference_keep"] = 0
+    batch = {
+        "ids": list(range(61)),
+        "prefix": [64] * 61,
+        "output": [[1, 2]] * 61,
+        "packet": {"counts": [4] * 61},
+    }
+    s.batches = [batch, batch]
+    pkt = {"starts": [64] * 61}
+    s._plan_draft_cut(0, batch, pkt, paired=True)
+    assert pkt["draft_cut_budget"] == [0, 0]
+
+
+def test_predict_draft_uses_measured_head_ms_without_overdiscounting():
+    profile = {
+        "format": "psd_tbo_dcut_cost",
+        "block_size": 16,
+        "overlap_committed": 6,
+        "verify": [{"batch_size": 64, "context": 512, "length": 6, "milliseconds": 45.0}],
+        "draft": [{"batch_size": 64, "context": 512, "length": 6, "milliseconds": 50.0}],
+        "overlap_draft": [{"batch_size": 64, "context": 512, "length": 6, "milliseconds": 50.0}],
+    }
+    cost = CostModel(profile)
+    # Real LM head for 960 rows is 18 ms; for 480 rows is 10 ms -> saving = 8 ms (not 0.85*50*0.5=21ms!)
+    cost.set_draft_head_ms({96: 3.0, 480: 10.0, 960: 18.0})
+    pred_half = cost.predict_draft(64, 512, 6, row_ratio=0.5)
+    assert abs(pred_half - 42.0) < 1e-6
+    pred_tiny = cost.predict_draft(64, 512, 6, row_ratio=0.1)
+    assert abs(pred_tiny - 35.0) < 1e-6
+
+
+def test_draft_cut_overlap_gate_skips_sparse_when_dense_fits_under_verify():
+    policy = BoundedDraftCut(16)
+    # Dense draft (18ms) <= 0.95 * peer_verify (25ms) -> skip sparse cut (run dense).
+    assert policy.choose(
+        16, [15] * 16, 96, context=512, paired=True, peer_batch_size=16,
+        dense_draft_ms=18.0, peer_verify_ms=25.0,
+    ) == (0, 0)
+    # Dense draft (24ms) > 0.95 * peer_verify (20ms) -> activate sparse cut.
+    plan = policy.choose(
+        16, [15] * 16, 96, context=512, paired=True, peer_batch_size=16,
+        dense_draft_ms=24.0, peer_verify_ms=20.0,
+    )
+    assert plan[0] > 0
+
+
+def test_scheduler_plan_draft_cut_overlap_gate_and_same_step_repair_ctx():
+    s = sched_mod.TwoMicroBatchScheduler.__new__(sched_mod.TwoMicroBatchScheduler)
+    s.args = SimpleNamespace(block_size=16)
+    s.cost = _cost_model()
+    s.async_overlap = "on"
+    s.draft_cut = BoundedDraftCut(16)
+    s._last_draft_row_ratio = [0.5, 0.5]
+    s._lagged_repair_budget = [0, 0]
+    s._last_peer_verify_ms = [25.0, 10.0]  # lane 0 verify=25 (hides lane 1 dense=18), lane 1 verify=10 (draft-bound)
+    s.cancelled = set()
+    s.members = {i: {"limit": 100, "draft_cut_reference_keep": 6} for i in range(16)}
+    batch0 = dict(ids=list(range(16)), prefix=[512] * 16, output=[[1]] * 16, packet=dict(starts=[512] * 16, counts=[4] * 16))
+    batch1 = dict(ids=list(range(16)), prefix=[512] * 16, output=[[1]] * 16, packet=dict(starts=[512] * 16, counts=[4] * 16))
+    s.batches = [batch0, batch1]
+
+    # Lane 1 sees peer lane 0 verify=25ms >> dense draft=18ms -> overlap-gated to dense!
+    pkt1 = dict(starts=[512] * 16, counts=[4] * 16)
+    s._plan_draft_cut(1, batch1, pkt1, paired=True)
+    assert pkt1["draft_cut_budget"] == [0, 0]
+    assert "draft_cut_repair_ctx" not in pkt1
+    assert s._last_draft_row_ratio[1] == 1.0
+
+    # Lane 0 sees peer lane 1 verify=10ms < dense draft=18ms -> sparse + same-step repair ctx piggybacked!
+    pkt0 = dict(starts=[512] * 16, counts=[4] * 16)
+    s._plan_draft_cut(0, batch0, pkt0, paired=True)
+    assert pkt0["draft_cut_budget"][0] > 0
+    assert pkt0["draft_cut_repair_ctx"]["peer_verify_ms"] == pytest.approx(10.0)
+    assert pkt0["draft_cut_repair_ctx"]["dense_rows"] == 240
+
+
+def test_draft_worker_same_step_repair_selector_repairs_burst_with_zero_lag():
+    from sglang.srt.speculative.psd_tbo.model import RemoteDraftExecutor
+
+    device = torch.device("cpu")
+    # 8 requests, window=16 (depth=15), total=120 rows.
+    # Req 0..3 have history=1 but high confidence 0.98 (bursty!), req 4..7 have history=6, conf=0.20 (dead).
+    req_conf = torch.tensor([0.98, 0.98, 0.98, 0.98, 0.20, 0.20, 0.20, 0.20])
+    # Encode (req_idx * 15 + pos + 1) in hidden[:, 0]
+    hidden_full = torch.zeros((8, 16, 2))
+    for b in range(8):
+        for d in range(15):
+            hidden_full[b, d + 1, 0] = b * 15 + d + 1
+    calls = []
+
+    def project(h):
+        calls.append(h.shape[0])
+        ids = h[:, 0].long()
+        real = ids > 0
+        req_idx = ((ids - 1) // 15).clamp(0, 7)
+        scores = torch.where(real, req_conf[req_idx], torch.ones_like(req_idx, dtype=torch.float32))
+        return torch.where(real, ids, torch.full_like(ids, 1000)), scores
+
+    buckets = {32: True, 64: True, 96: True}
+    head_ms = {32: 1.5, 64: 2.5, 96: 3.5}
+    worker = SimpleNamespace(
+        device=device, window=16, mask=0, embedding=torch.zeros(16, 2),
+        bounded_head=SimpleNamespace(
+            supports=lambda p, r: p in buckets and (r == 0 or r in buckets),
+            project=project,
+            buckets=buckets,
+            head_ms=head_ms,
+        ),
+        bounded_graph=object(), dense_graph=object(),
+        runner=SimpleNamespace(decode_cuda_graph_runner=None),
+        last_graph=False,
+        forward=lambda **_: SimpleNamespace(hidden_states=hidden_full.reshape(-1, 2)),
+        draft_head=None,
+    )
+    # Lagged repair passed in budget is 0, but peer_verify_ms=30ms leaves plenty of free overlap slack!
+    response, _ = RemoteDraftExecutor.propose(
+        worker, list(range(8)), [0] * 8, torch.zeros(8, dtype=torch.int64),
+        draft_cut_budget=[32, 0], draft_cut_k=24,
+        probe_limits=[15] * 8, probe_history=[1, 1, 1, 1, 6, 6, 6, 6],
+        draft_cut_repair_ctx=dict(
+            stage1_ms=10.0, peer_verify_ms=30.0, aux_ms=0.0, dense_rows=120, quantum=32,
+        ),
+    )
+    # Same-step selector overrides lagged repair=0 -> runs Stage-2 repair=32 or 64 immediately!
+    assert response["draft_cut_budget"][0] == 32
+    assert response["draft_cut_budget"][1] >= 32
+    assert calls == [32, response["draft_cut_budget"][1]]
+    assert response["draft_cut_counts"]["repair_rows"] > 0
+
+
+def test_update_draft_cut_history_preserves_prior_on_right_censored_ceiling_hit():
+    s = sched_mod.TwoMicroBatchScheduler.__new__(sched_mod.TwoMicroBatchScheduler)
+    s.draft_cut = BoundedDraftCut(16)
+    s.members = {
+        0: {"draft_cut_keep": 10},  # hit offered ceiling=6 -> do NOT shrink below 10
+        1: {"draft_cut_keep": 10},  # stopped early at 4 < offered 6 -> shrink normally to 4
+    }
+    batch = {"ids": [0, 1]}
+    response = {"draft_cut_budget": [32, 0], "draft_candidate_limits": [6, 6]}
+    s._update_draft_cut_history(batch, response, keep=[7, 5])  # keep includes anchor (+1)
+    assert s.members[0]["draft_cut_keep"] == 10
+    assert s.members[1]["draft_cut_keep"] == 4
+
+
+def test_select_batch_full_keep_clones_without_aliasing():
+    import torch
+    from sglang.srt.speculative.psd_tbo.scheduler import select_batch
+
+    features = torch.arange(20, dtype=torch.float32).view(5, 4)
+    tokens = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int64)
+    bonus = torch.tensor([100, 200], dtype=torch.int64)
+    batch = dict(
+        ids=[7, 9],
+        prefix=[12, 20],
+        bonus=bonus,
+        output=[[1, 2], [3]],
+        packet=dict(request_ids=[7, 9], starts=[10, 18], counts=[2, 3]),
+        tensors=dict(features=features, bonus=bonus, tokens=tokens),
+    )
+
+    kept_all = select_batch(batch, [0, 1])
+    assert kept_all["ids"] == [7, 9]
+    assert kept_all["packet"]["counts"] == [2, 3]
+    assert torch.equal(kept_all["tensors"]["features"], features)
+    assert torch.equal(kept_all["tensors"]["tokens"], tokens)
+    assert torch.equal(kept_all["bonus"], bonus)
+    # Must own independent storage so VerifyWorkspace reuse cannot corrupt it.
+    assert kept_all["tensors"]["features"].data_ptr() != features.data_ptr()
+    assert kept_all["tensors"]["tokens"].data_ptr() != tokens.data_ptr()
+    assert kept_all["bonus"].data_ptr() != bonus.data_ptr()
+
+    kept_sub = select_batch(batch, [1])
+    assert kept_sub["ids"] == [9]
+    assert kept_sub["packet"]["counts"] == [3]
+    assert torch.equal(kept_sub["tensors"]["features"], features[2:])
+    assert torch.equal(kept_sub["tensors"]["tokens"], tokens[2:])
+    assert torch.equal(kept_sub["bonus"], bonus[1:])

@@ -63,6 +63,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     draft_local_port: int | None = None
     mem_fraction_static: float | None = None
     chunked_prefill_size: int | None = None
+    cuda_graph_bs_decode: tuple[int, ...] | None = None
     psd_target_mem_fraction_static: float | None = None
     psd_draft_mem_fraction_static: float | None = None
     psd_prefill_token_budget: int | None = None
@@ -94,6 +95,9 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     draft_iface: str | None = None
     target_hca: str | None = None
     draft_hca: str | None = None
+    draft_target_model: str | None = None
+    draft_dflash_model: str | None = None
+    nccl_net: str | None = None
     disable_target_cuda_graph: bool = False
     disable_draft_cuda_graph: bool = False
     hf_hub_offline: str = "1"
@@ -300,6 +304,16 @@ def _server_command(method, settings, concurrency):
     ]
     if settings.fixed_batch:
         argv += ["--min-free-slots-delay", "1"]
+    if settings.cuda_graph_bs_decode:
+        max_bs = max(
+            (int(method.args[i + 1]) for i in range(len(method.args) - 1)
+             if method.args[i] == "--cuda-graph-max-bs-decode"),
+            default=concurrency,
+        )
+        tiers = sorted({b for b in settings.cuda_graph_bs_decode if 1 <= b <= max_bs})
+        if max_bs not in tiers:
+            tiers.append(max_bs)
+        argv += ["--cuda-graph-bs-decode", *(str(b) for b in tiers)]
     if settings.chunked_prefill_size is not None:
         argv += ["--chunked-prefill-size", str(settings.chunked_prefill_size)]
     if settings.gdn_replayssm:
@@ -330,13 +344,17 @@ def _server_command(method, settings, concurrency):
         # sglang's own shutdown path; without it a killed server can leave the
         # GPUs allocated for the next point.
         ("SGLANG_FORCE_SHUTDOWN", "1"),
+        *((("SGLANG_FLASHINFER_WORKSPACE_SIZE", os.environ.get("SGLANG_FLASHINFER_WORKSPACE_SIZE", str(1024 * 1024 * 1024))),) if (settings.gdn_replayssm or concurrency >= 128) else ()),
+        ("CUDA_DEVICE_ORDER", "PCI_BUS_ID"),
+        *((k, os.environ[k]) for k in ("CUDA_HOME", "MAX_JOBS", "FLASHINFER_WORKSPACE_BASE", "TRITON_CACHE_DIR") if k in os.environ),
     )
     return Command(role="server", argv=tuple(argv), env=env, cwd=str(REPO))
 
 
-def _worker_env(endpoint, settings):
+def _worker_env(endpoint, settings, role="target"):
     env = dict(
         CUDA_VISIBLE_DEVICES=endpoint["devices"],
+        CUDA_DEVICE_ORDER="PCI_BUS_ID",
         PYTHONPATH=endpoint["repo"] + "/python",
         PYTHONUNBUFFERED="1",
         NCCL_SOCKET_IFNAME=endpoint["iface"],
@@ -344,12 +362,20 @@ def _worker_env(endpoint, settings):
         HF_HUB_OFFLINE=os.getenv("HF_HUB_OFFLINE", settings.hf_hub_offline),
     )
     if remote_draft(settings):
-        env.update(
-            NCCL_NET=os.getenv("NCCL_NET", "IB"),
-            NCCL_IB_HCA=endpoint["hca"] or os.getenv("NCCL_IB_HCA", "mlx5_0"),
-        )
+        net = settings.nccl_net or os.getenv("NCCL_NET", "IB")
+        env["NCCL_NET"] = net
+        if net.lower() == "socket":
+            env["NCCL_IB_DISABLE"] = "1"
+            if endpoint["iface"]:
+                env["GLOO_SOCKET_IFNAME"] = endpoint["iface"].lstrip("=")
+        else:
+            env["NCCL_IB_HCA"] = endpoint["hca"] or os.getenv("NCCL_IB_HCA", "mlx5_0")
     elif settings.gdn_replayssm:
         env["NCCL_IB_DISABLE"] = "1"
+    if role == "target" or not remote_draft(settings):
+        for key in ("CUDA_HOME", "MAX_JOBS", "FLASHINFER_WORKSPACE_BASE", "TRITON_CACHE_DIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
     if "SGLANG_PSD_PROFILE_RPC" in os.environ:
         env["SGLANG_PSD_PROFILE_RPC"] = os.environ["SGLANG_PSD_PROFILE_RPC"]
     return env
@@ -395,9 +421,13 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         "--execution-mode",
         method.execution_mode,
         "--model",
-        settings.target_model,
+        (settings.draft_target_model if role == "draft" and settings.draft_target_model else settings.target_model),
         "--draft-model",
-        method.draft_model or settings.draft_model,
+        (
+            settings.draft_dflash_model
+            if role == "draft" and settings.draft_dflash_model and method.draft_algorithm == "dflash"
+            else (method.draft_model or settings.draft_model)
+        ),
         "--draft-algorithm",
         method.draft_algorithm,
         "--host",
@@ -466,7 +496,7 @@ def worker_command(role, method, settings, concurrency, *, directory):
     return Command(
         role=role,
         argv=tuple(_worker_argv(role, endpoint, method, settings, concurrency, directory)),
-        env=tuple(_worker_env(endpoint, settings).items()),
+        env=tuple(_worker_env(endpoint, settings, role=role).items()),
         cwd=endpoint["repo"],
     )
 
@@ -780,6 +810,10 @@ def start(method, settings, *, concurrency, directory):
     plan = commands(method, settings, concurrency, directory=directory)
     if method.engine == "psd":
         _reserve_ports(settings)
+    else:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", settings.http_port))
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "command.sh").open("w") as handle:
         for command in plan:

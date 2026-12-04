@@ -74,6 +74,8 @@ def parse_args(argv=None):
     parser.add_argument("--mem-fraction-static", type=float, default=launch.MEM_FRACTION["sglang"])
     parser.add_argument("--chunked-prefill-size", type=int,
                         help="Native prefill token chunk size; -1 disables chunking")
+    parser.add_argument("--cuda-graph-bs-decode",
+                        help="Optional comma-separated sparse native decode CUDA graph batch-size tiers")
     parser.add_argument("--port", type=int, default=31000)
     parser.add_argument("--startup-timeout", type=int, default=600)
     parser.add_argument("--case-timeout", type=int, default=7200)
@@ -167,6 +169,7 @@ def build_plan(args):
         max_tokens=max_tokens, prompt_max_tokens=args.input_len, gpus=args.gpus,
         python_bin=args.python_bin, sglang_bin=args.sglang_bin, http_port=args.port,
         mem_fraction_static=args.mem_fraction_static, chunked_prefill_size=args.chunked_prefill_size,
+        cuda_graph_bs_decode=tuple(int(x) for x in str(args.cuda_graph_bs_decode).replace(' ', ',').split(',') if x.strip()) if args.cuda_graph_bs_decode else None,
         startup_timeout=args.startup_timeout,
         case_timeout=args.case_timeout, hf_hub_offline=args.hf_hub_offline,
         gdn_replayssm=args.gdn_replayssm,

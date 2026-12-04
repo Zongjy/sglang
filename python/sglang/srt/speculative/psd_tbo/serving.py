@@ -150,9 +150,11 @@ class Frontend:
             if not isinstance(ignore_eos, bool):
                 raise HTTPException(400, "ignore_eos must be a boolean")
             sampling = sampling_options(params)
+            from ..block_proposer.protocol import draft_capabilities
+
             if sampling is not None and (
                 self.args.execution_mode != "psd_tbo"
-                or self.args.draft_algorithm != "dflash"
+                or not draft_capabilities(self.args).is_dflash_family
                 or self.args.tree_budget
             ):
                 raise HTTPException(400, "random sampling requires chain DFlash TBO")

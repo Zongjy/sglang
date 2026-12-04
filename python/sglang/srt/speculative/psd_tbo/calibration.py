@@ -29,8 +29,10 @@ def fitting_sizes(sizes, context, window, capacity):
 
 
 def calibrate(executor, client, args, rank, shared):
+    from ..block_proposer.protocol import draft_capabilities
+
     chain_dflash = (
-        args.execution_mode == "psd_tbo" and getattr(args, "draft_algorithm", "dflash") == "dflash"
+        args.execution_mode == "psd_tbo" and draft_capabilities(args).is_dflash_family
         and not getattr(args, "tree_budget", 0)
     )
     measure_serial = chain_dflash and getattr(args, "async_overlap", None) is not None
@@ -73,7 +75,7 @@ def calibrate(executor, client, args, rank, shared):
         return calibrate_tree(executor, client, args, rank, shared)
     sbo_spectre = args.execution_mode == "sbo_spectre"
     pre_draft = args.execution_mode == "pre_draft"
-    ar_draft = getattr(args, "draft_algorithm", "dflash") not in ("dflash", "dspark")
+    ar_draft = draft_capabilities(args).is_ar_draft
     draft_width = (
         args.pre_draft_query_width if pre_draft
         else args.block_size * (2 if sbo_spectre else 1)

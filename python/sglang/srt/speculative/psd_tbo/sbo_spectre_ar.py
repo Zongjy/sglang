@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import torch
 
 from .cuda_graph import batch_buckets, bucket_state, capture_cuda_buckets, run_bucket
-from .model import NativeExecutor, load_checkpoint_tensor
+from .executor_base import NativeExecutor, load_checkpoint_tensor
 
 
 def reusable_prefix(cached, desired, trusted_prefix=0):
@@ -243,11 +243,7 @@ class ARDraftExecutor(NativeExecutor):
         from sglang.srt.speculative.eagle_info import EagleDraftInput
 
         counts = [len(row) for row in rows]
-        if (
-            not self.eagle
-            and os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
-            and all(count == 1 for count in counts)
-        ):
+        if not self.eagle and all(count == 1 for count in counts):
             return self.step(
                 ids, starts,
                 torch.tensor([row[0] for row in rows], device=self.device, dtype=torch.int64),

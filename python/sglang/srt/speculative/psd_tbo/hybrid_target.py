@@ -5,8 +5,10 @@ from array import array
 
 import torch
 
+from ..block_proposer.protocol import draft_capabilities
 
-def hybrid_target_options(checkpoint, args, *, optimized):
+
+def hybrid_target_options(checkpoint, args, *, optimized=True):
     """Select the ReplaySSM-backed packed verify path for Qwen3.5 text input."""
     config = json.loads((checkpoint / "config.json").read_text())
     model_type = config.get("model_type")
@@ -19,7 +21,7 @@ def hybrid_target_options(checkpoint, args, *, optimized):
         or getattr(args, "execution_mode", "psd_tbo") != "psd_tbo"
         or getattr(args, "tree_budget", 0)
         or getattr(args, "target_kv_offload_fraction", 0)
-        or getattr(args, "draft_algorithm", "dflash") not in ("dflash", "dspark")
+        or draft_capabilities(args).is_ar_draft
     ):
         raise ValueError("Qwen3.5 PSD requires optimized chain TBO with resident target state")
     return dict(

@@ -2,12 +2,13 @@
 """Plot the throughput/GPU frontier and metrics versus concurrency or request rate.
 
 TPS = 1 / mean_tpot_s (decode speed, excluding TTFT and client queueing).
-Throughput/GPU counts every participating GPU, including a remote PSD drafter.
+Throughput/GPU uses the recorded device count or the equivalent count set by --weight.
 Total throughput (throughput.pdf) is output token/s for the recorded measurement window.
 Each method's curve connects measured batch/concurrency points without fitting.
 Colors and markers identify methods; all batch sizes use the same method marker.
 TBO methods use dashed lines. All other methods use solid lines.
-Verify-cut variants reuse their drafter color. Draft-cut variants use separate colors.
+Native DFlash+verify-cut takes a distinct violet hue plus a hollow triangle so it
+stays separable from DFlash; draft-cut variants use their own colors.
 --include draws only the listed methods, --exclude drops the listed ones; both accept
 repeats and comma-separated lists, and both filter throughput_points.csv.
 In fixed-batch results, B is the total decode cohort size across both TBO lanes.
@@ -34,6 +35,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 NATIVE_COLOR = "#2a78d6"
+# Deliberately the draft-cut violet; the hollow triangle separates the roles.
+NATIVE_VERIFY_CUT_COLOR = "#7046a1"
 TBO_COLOR = "#eb6834"
 DRAFT_CUT_COLOR = "#7046a1"
 TBO_DRAFT_CUT_COLOR = "#00828a"
@@ -47,7 +50,7 @@ LEGEND_NAMES = {
     "dflash+verify-cut+draft-cut": "DFlash+DC+VC",
     "dflash+tbo+verify-cut": "DFlash+VC+TBO",
     "dflash+tbo+verify-cut+async_overlap": "DFlash+VC+TBO+Async",
-    "dflash+tbo+verify-cut+draft-cut+async_overlap": "DFlash+DC+VC+TBO+Async",
+    "dflash+tbo+verify-cut+draft-cut+async_overlap": "Ours",
     "dflash+tbo+verify-cut+draft-cut": "DFlash+DC+VC+TBO",
 }
 
@@ -70,7 +73,7 @@ STYLES = {
     ),
     "dflash": dict(color=NATIVE_COLOR, marker="^"),
     "dflash+verify-cut": dict(
-        color=NATIVE_COLOR, marker="^", markerfacecolor="none"
+        color=NATIVE_VERIFY_CUT_COLOR, marker="^", markerfacecolor="none"
     ),
     "dflash+tbo": dict(color="tab:green", marker="^"),
     "dspark": dict(color="tab:brown", marker="h"),
@@ -277,20 +280,16 @@ def load_groups(args):
                 parsed["batch_size_source"] = (
                     "batch_size" if row.get("batch_size") else "max_concurrency"
                 )
-                if parsed["fixed_batch"] and not row.get("mean_tpot_s"):
+                if (parsed["fixed_batch"] or parsed["steady_concurrency"]) and not row.get("mean_tpot_s"):
                     parsed["mean_tpot_s"] = None
                 else:
                     parsed["mean_tpot_s"] = positive_number(row["mean_tpot_s"])
                 parsed["tps_tok_s_per_request"] = (
-                    None if parsed["fixed_batch"] or parsed["steady_concurrency"]
-                    else 1 / parsed["mean_tpot_s"]
+                    1 / parsed["mean_tpot_s"] if parsed["mean_tpot_s"] is not None else None
                 )
                 parsed["num_gpus"] = gpu_count(args, dataset, row["label"], parsed)
                 parsed["throughput_tok_s"] = positive_number(
                     row["output_throughput_tok_s"]
-                )
-                parsed["throughput_tok_s_per_gpu"] = (
-                    parsed["throughput_tok_s"] / parsed["num_gpus"]
                 )
                 parsed["request_rate_rps"] = (
                     positive_number(row["request_rate_rps"])
@@ -478,107 +477,6 @@ def dataset_axes(datasets, *, panel_width, panel_height, footer_inches=0.0):
     return fig, axes
 
 
-def plot_throughput_per_gpu(args, datasets, labels):
-    batches = sorted(
-        {
-            r["batch_size"]
-            for groups in datasets.values()
-            for rows in groups.values()
-            for r in rows
-        }
-    )
-    footer_inches = 0.65
-    x_column = "batch_size" if args.windowed else "tps_tok_s_per_request"
-    fig, axes = dataset_axes(
-        datasets, panel_width=5.6, panel_height=4.2, footer_inches=footer_inches
-    )
-    for ax, (dataset, groups) in zip(axes, datasets.items()):
-        for label in labels:
-            rows = groups.get(label, [])
-            if not rows:
-                continue
-            style = curve_style(label)
-            ax.plot(
-                [r[x_column] for r in rows],
-                [r["throughput_tok_s_per_gpu"] for r in rows],
-                label=display_name(label),
-                **style,
-            )
-            if args.annotate_batches and not args.windowed:
-                for row in rows:
-                    x, y = row["tps_tok_s_per_request"], row["throughput_tok_s_per_gpu"]
-                    ax.annotate(
-                        f"B={row['batch_size']}",
-                        (x, y),
-                        xytext=(4, 4),
-                        textcoords="offset points",
-                        fontsize=7,
-                        color=style["color"],
-                    )
-        ax.set_title(dataset_title(dataset, args.csv_path))
-        if args.windowed:
-            style_concurrency_axis(ax, groups, fixed_batch=args.fixed_batch)
-            ax.set_ylabel(f"{args.throughput_name} (token/s/GPU)")
-        else:
-            ax.set_xlabel("TPS (token/s/request)")
-            ax.set_ylabel("Throughput (token/s/GPU)")
-            ax.set_xlim(left=0)
-        ax.set_ylim(bottom=0)
-        ax.grid(True, alpha=0.2)
-        ax.spines[["top", "right"]].set_visible(False)
-    base_height = fig.get_figheight()
-    add_shared_legend(fig, axes, footer_inches=footer_inches)
-    footer_scale = base_height / fig.get_figheight()
-    sources = {
-        r["batch_size_source"]
-        for groups in datasets.values()
-        for rows in groups.values()
-        for r in rows
-    }
-    batch_values = ", ".join(map(str, batches))
-    batch_note = (
-        f"B = {batch_values} (request concurrency cap)"
-        if sources == {"max_concurrency"}
-        else f"B = {batch_values} (batch_size when supplied, otherwise request concurrency cap)"
-    )
-    if args.fixed_batch:
-        batch_note = f"B = {batch_values} (total requests per batch)"
-    if any("tbo" in label.split("+") for label in labels):
-        batch_note += "; TBO: two microbatches, each up to B/2"
-    fig.text(0.5, 0.04 * footer_scale, batch_note, ha="center", fontsize=8)
-    fig.text(
-        0.5,
-        0.012 * footer_scale,
-        ("Throughput normalized by all target + draft GPUs" if args.windowed else
-         "TPS = 1 / mean TPOT; throughput normalized by all target + draft GPUs"),
-        ha="center",
-        fontsize=8,
-    )
-    save_figure(fig, args.output_dir, "throughput_per_gpu")
-    fields = [
-        "dataset",
-        "label",
-        "batch_size",
-        "batch_size_source",
-        "max_concurrency",
-        "request_rate_rps",
-        "num_gpus",
-        "mean_tpot_s",
-        "tps_tok_s_per_request",
-        "throughput_tok_s",
-        "throughput_tok_s_per_gpu",
-        "goodput_tok_s",
-    ]
-    if args.mode is not None:
-        fields.append(args.mode)
-    with (args.output_dir / "throughput_points.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for groups in datasets.values():
-            for rows in groups.values():
-                writer.writerows(rows)
-
-
 def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
                      zero_origin=True):
     """Draw one saved metric using the common load axis, styles and filters."""
@@ -674,8 +572,12 @@ def plot_accept_length(args, datasets, labels):
     save_figure(fig, args.output_dir, "accept_length")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+PLOT_RC = {"pdf.fonttype": 42, "ps.fonttype": 42, "font.size": 10}
+
+
+def prepare_plots(argv=None, *, frontier_only=False):
+    description = "Plot per-request TPS against throughput per equivalent GPU." if frontier_only else __doc__
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "csv_path",
         nargs="?",
@@ -685,10 +587,11 @@ def main(argv=None):
     parser.add_argument(
         "--output-dir", type=Path, help="default: directory containing the CSV"
     )
-    parser.add_argument(
-        "--goodput", action="store_true",
-        help="also plot measured goodput_tok_s; requires SLO-labelled results",
-    )
+    if not frontier_only:
+        parser.add_argument(
+            "--goodput", action="store_true",
+            help="also plot measured goodput_tok_s; requires SLO-labelled results",
+        )
     parser.add_argument("--verify-cut-policy",
                         choices=(*VERIFY_CUT_POLICIES, "all"),
                         default="all",
@@ -701,7 +604,7 @@ def main(argv=None):
         "--target-gpus",
         type=positive_int,
         default=2,
-        help="fallback when saved GPU configuration is absent (default: 2)",
+        help="reference group size for --weight and fallback target GPU count (default: 2)",
     )
     parser.add_argument(
         "--draft-gpus",
@@ -710,17 +613,23 @@ def main(argv=None):
         help="additional PSD GPUs for the fallback (default: 1)",
     )
     parser.add_argument(
+        "--weight", metavar="METHOD=W", action="append", default=[],
+        help="throughput/GPU only: method or glob and hardware weight relative to the "
+             "target group; divide total throughput by --target-gpus times W (repeatable)",
+    )
+    parser.add_argument(
         "--gpu-count",
         action="append",
         default=[],
         metavar="LABEL=N",
         help="override total GPU count for a method; repeatable",
     )
-    parser.add_argument(
-        "--accept-length",
-        action="store_true",
-        help="also plot mean accept length (AR shown as one token per step)",
-    )
+    if not frontier_only:
+        parser.add_argument(
+            "--accept-length",
+            action="store_true",
+            help="also plot mean accept length (AR shown as one token per step)",
+        )
     parser.add_argument(
         "--annotate-batches",
         action="store_true",
@@ -774,7 +683,7 @@ def main(argv=None):
     }[args.mode]
     for groups in datasets.values():
         load_axis(args, groups)
-    if args.goodput and not any(
+    if not frontier_only and args.goodput and not any(
         row["goodput_tok_s"] is not None
         for groups in datasets.values() for rows in groups.values() for row in rows
     ):
@@ -794,7 +703,14 @@ def main(argv=None):
     for label in labels:
         style_for(label)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    with plt.rc_context({"pdf.fonttype": 42, "ps.fonttype": 42, "font.size": 10}):
+    return args, datasets, labels
+
+
+def main(argv=None):
+    from plot_throughput_per_gpu import plot_throughput_per_gpu
+
+    args, datasets, labels = prepare_plots(argv)
+    with plt.rc_context(PLOT_RC):
         plot_throughput(args, datasets, labels)
         plot_throughput_per_gpu(args, datasets, labels)
         plot_latency(args, datasets, labels)

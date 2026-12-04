@@ -263,6 +263,12 @@ def parse_args(argv=None, *, allow_unknown=False):
     where.add_argument("--draft-iface")
     where.add_argument("--target-hca")
     where.add_argument("--draft-hca")
+    where.add_argument("--draft-target-model", default=None,
+                       help="Optional target checkpoint path override on remote draft host (for embed_tokens/lm_head)")
+    where.add_argument("--draft-dflash-model", default=None,
+                       help="Optional DFlash checkpoint path override on remote draft host")
+    where.add_argument("--nccl-net", default=None,
+                       help="Optional NCCL_NET override for remote draft transport (e.g. Socket or IB)")
     where.add_argument("--http-port", type=int, default=31000)
     where.add_argument("--transport-port", type=int, default=32580)
     where.add_argument("--local-port", type=int, default=32600)
@@ -282,6 +288,8 @@ def parse_args(argv=None, *, allow_unknown=False):
     limits.add_argument("--mem-fraction-static", type=float)
     limits.add_argument("--chunked-prefill-size", type=int,
                         help="Native prefill token chunk size; -1 disables chunking; unset uses engine default")
+    limits.add_argument("--cuda-graph-bs-decode",
+                        help="Optional comma-separated sparse native decode CUDA graph batch-size tiers")
     limits.add_argument("--psd-target-mem-fraction-static", type=float,
                         help="PSD target-only override; otherwise use --mem-fraction-static")
     limits.add_argument("--psd-draft-mem-fraction-static", type=float,
@@ -465,7 +473,6 @@ def method_options(args):
             len((args.psd_gpus or args.gpus).split(",")) in (1, 2)
             and not args.target_kv_offload_fraction
             and not args.disable_draft_cuda_graph and not args.disable_target_cuda_graph
-            and os.getenv("SGLANG_PSD_EXECUTOR_LEGACY", "0") != "1"
         ),
         draft_cut=args.draft_cut,
         slo_max_tokens=args.slo_max_tokens,
@@ -541,6 +548,7 @@ def launcher_for(args, options):
         draft_local_port=args.draft_local_port,
         mem_fraction_static=args.mem_fraction_static,
         chunked_prefill_size=args.chunked_prefill_size,
+        cuda_graph_bs_decode=tuple(int(x) for x in str(args.cuda_graph_bs_decode).replace(' ', ',').split(',') if x.strip()) if args.cuda_graph_bs_decode else None,
         psd_target_mem_fraction_static=args.psd_target_mem_fraction_static,
         psd_draft_mem_fraction_static=args.psd_draft_mem_fraction_static,
         psd_prefill_token_budget=args.psd_prefill_token_budget,
@@ -566,6 +574,9 @@ def launcher_for(args, options):
         draft_iface=args.draft_iface,
         target_hca=args.target_hca,
         draft_hca=args.draft_hca,
+        draft_target_model=args.draft_target_model,
+        draft_dflash_model=args.draft_dflash_model,
+        nccl_net=args.nccl_net,
         disable_target_cuda_graph=args.disable_target_cuda_graph,
         disable_draft_cuda_graph=args.disable_draft_cuda_graph,
         hf_hub_offline=args.hf_hub_offline,
@@ -967,7 +978,7 @@ def profile_command(config, argv):
         return profile(remaining)
     from profile_dspark_sps import main as profile_native
     shared_keys = ("target-model", "gpus", "temperature", "top-p", "gdn-replayssm",
-                   "mem-fraction-static", "chunked-prefill-size", "hf-hub-offline", "startup-timeout", "case-timeout")
+                   "mem-fraction-static", "chunked-prefill-size", "cuda-graph-bs-decode", "hf-hub-offline", "startup-timeout", "case-timeout")
     shared = {key: benchmark[key] for key in shared_keys if key in benchmark}
     shared.update({out: benchmark[key] for key, out in (
         ("dflash-model", "draft-model"), ("dflash-draft-tokens", "draft-tokens"),
