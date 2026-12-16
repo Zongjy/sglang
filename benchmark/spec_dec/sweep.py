@@ -597,7 +597,7 @@ def methods(names, options, *, selected_labels=None):
         variants = [method]
         if options.draft_cut and family in ("dflash-verify-cut", "dflash-tbo-verify-cut"):
             if method.engine == "psd":
-                if method.draft_algorithm != "dflash" or method.draft_tokens != 16:
+                if method.draft_algorithm != "dflash" or method.draft_tokens < 2:
                     raise ValueError("TBO draft cut requires a DFlash B16 remote drafter")
                 flag = "--draft-cut"
             else:

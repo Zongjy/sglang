@@ -1,20 +1,39 @@
-"""JSON control plane and an independent two-rank NCCL tensor channel.
+"""Fast orjson/binary-multipart control plane and independent two-rank NCCL tensor channel.
 
 The NCCL group is NOT the SGLang WORLD/TP group. Only target TP rank 0 and
 the remote TP1 drafter participate. A single I/O thread owns the target's
 ZMQ socket and CUDA stream; the main thread can execute target TP collectives
-while a draft transaction is in progress. NCCL_NET=IB can require RDMA rather
-than silently accepting NCCL's socket fallback.
+while a draft transaction is in progress. Small return payloads (confidence
+matrices and candidate token tables) travel inline as raw binary ZMQ multipart
+frames, eliminating ASCII JSON float serialization and the return NCCL RTT.
 """
 
+import json as _stdlib_json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import zmq
+
+try:
+    import orjson as _orjson
+
+    def _dumps(obj) -> bytes:
+        return _orjson.dumps(obj, option=_orjson.OPT_NON_STR_KEYS)
+
+    def _loads(data: bytes):
+        return _orjson.loads(data)
+except Exception:  # pragma: no cover - fallback when orjson unavailable
+    def _dumps(obj) -> bytes:
+        return _stdlib_json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+    def _loads(data: bytes):
+        return _stdlib_json.loads(data)
+
 
 DTYPES = {
     str(d).removeprefix("torch."): d
@@ -27,6 +46,14 @@ DTYPES = {
         torch.uint8,
         torch.bool,
     )
+}
+_NP_DTYPES = {
+    "float32": np.float32,
+    "float16": np.float16,
+    "int32": np.int32,
+    "int64": np.int64,
+    "uint8": np.uint8,
+    "bool": np.bool_,
 }
 MAX_PACKET_BYTES = 2 * 1024**3
 
@@ -73,6 +100,8 @@ class TensorChannel:
         ]
 
     def send(self, tensors):
+        if not tensors:
+            return
         work = []
         for tensor in tensors.values():
             if tensor.device != self.device:
@@ -87,6 +116,8 @@ class TensorChannel:
             operation.wait()
 
     def recv(self, descriptors):
+        if not descriptors:
+            return {}
         result, total = {}, 0
         work = []
         for item in descriptors:
@@ -117,7 +148,6 @@ class TensorChannel:
 
 class RemoteDraftClient:
     def __init__(self, *, host, port, device="cuda:0", timeout=120):
-        # host is the target's address; the draft connects to these listeners.
         self.host, self.port, self.timeout = host, port, timeout
         self.channel = TensorChannel(host, port, 0, device, timeout)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="psd-tbo")
@@ -125,11 +155,13 @@ class RemoteDraftClient:
         self.socket = None
         self.closed = False
         self.profile_rpc = os.getenv("SGLANG_PSD_PROFILE_RPC", "0") == "1"
+        self._cand_in_pin = None
+        self._cand_gpu_ring = None
+        self._cand_gpu_idx = 0
 
     def submit(self, metadata, tensors, *, plan_response=None, stage_verify=None, gate=None):
         if self.closed:
             raise RuntimeError("remote drafter client is closed")
-        # The caller owns/must retain an immutable packet until completion.
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.channel.device))
         future = self.executor.submit(
@@ -144,6 +176,7 @@ class RemoteDraftClient:
         if self.socket is None:
             self.socket = self.context.socket(zmq.REQ)
             self.socket.setsockopt(zmq.LINGER, 0)
+            self.socket.setsockopt(zmq.IMMEDIATE, 1)
             self.socket.setsockopt(zmq.RCVTIMEO, int(self.timeout * 1000))
             self.socket.setsockopt(zmq.SNDTIMEO, int(self.timeout * 1000))
             self.socket.bind(f"tcp://{self.host}:{self.port + 1}")
@@ -153,11 +186,14 @@ class RemoteDraftClient:
             header["expose_aux"] = True
         if self.profile_rpc:
             header["profile_rpc"] = True
-        timing = ([torch.cuda.Event(enable_timing=True) for _ in range(4)]
-                  if self.profile_rpc else None)
+        timing = (
+            [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+            if self.profile_rpc
+            else None
+        )
         with torch.inference_mode(), torch.cuda.stream(self.channel.stream):
             self.channel.stream.wait_event(ready)
-            self.socket.send_json(header)
+            self.socket.send(_dumps(header))
             if timing:
                 timing[0].record(self.channel.stream)
             self.channel.send(tensors)
@@ -165,32 +201,56 @@ class RemoteDraftClient:
                 timing[1].record(self.channel.stream)
             if gate is not None:
                 gate.exchange(self.socket)
-            response = self.socket.recv_json()
+            frames = self.socket.recv_multipart()
+            response = _loads(frames[0])
             if "error" in response:
                 raise RuntimeError(f"remote drafter: {response['error']}")
+            bin_desc = response.pop("_bin_desc", ())
+            values = {}
+            cand_arr = None
+            for idx, (bkey, bshape, bdtype) in enumerate(bin_desc):
+                arr = np.frombuffer(frames[idx + 1], dtype=_NP_DTYPES[bdtype]).reshape(bshape)
+                if bkey == "confidence":
+                    response["confidence"] = arr
+                elif bkey == "candidates":
+                    cand_arr = arr
             if timing:
                 timing[2].record(self.channel.stream)
-            values = self.channel.recv(response["tensors"])
+            if cand_arr is not None:
+                bs, w = cand_arr.shape
+                pin = self._cand_in_pin
+                if pin is None or pin.shape[0] < bs or pin.shape[1] < w:
+                    cap = max(bs, 128)
+                    pin = torch.empty((cap, w), dtype=torch.int64, pin_memory=True)
+                    self._cand_in_pin = pin
+                    self._cand_gpu_ring = [
+                        torch.empty((cap, w), dtype=torch.int64, device=self.channel.device)
+                        for _ in range(3)
+                    ]
+                    self._cand_gpu_idx = 0
+                pin.numpy()[:bs, :w] = cand_arr
+                dst = self._cand_gpu_ring[self._cand_gpu_idx][:bs, :w]
+                self._cand_gpu_idx = (self._cand_gpu_idx + 1) % 3
+                dst.copy_(pin[:bs, :w], non_blocking=True)
+                values["candidates"] = dst
+                response["_candidates_cpu"] = cand_arr
+            nccl_desc = response.get("tensors") or ()
+            if nccl_desc:
+                values.update(self.channel.recv(nccl_desc))
             if timing:
                 timing[3].record(self.channel.stream)
-            # Publish a future only when its tensors are ready on this device.
-            # Intermediate send/receive dependencies stay on the CUDA stream.
             self.channel.stream.synchronize()
         response["target_rpc_start_ns"] = start
         response["target_rpc_end_ns"] = time.monotonic_ns()
         response["upload_bytes"] = tensor_bytes(tensors)
         response["download_bytes"] = tensor_bytes(values)
         if timing:
-            # The remote measurement uses its own CUDA clock. Durations are
-            # comparable without synchronizing clocks across the two hosts.
             response["rpc_profile"] = dict(
                 upload_ms=timing[0].elapsed_time(timing[1]),
                 draft_process_ms=response.pop("draft_process_ms", None),
                 download_ms=timing[2].elapsed_time(timing[3]),
             )
         if plan_response is not None:
-            # Run on the RPC thread while the target thread verifies the other lane.
-            # Keep the measured RPC duration independent of CPU planning.
             response["cut_plan_start_ns"] = time.monotonic_ns()
             response["cut_decision"] = plan_response(response)
             response["cut_plan_end_ns"] = time.monotonic_ns()
@@ -219,14 +279,15 @@ def serve_drafter(*, host, port, handler, device="cuda:0", timeout=120):
     context = zmq.Context()
     socket = context.socket(zmq.REP)
     socket.setsockopt(zmq.LINGER, 0)
+    socket.setsockopt(zmq.IMMEDIATE, 1)
     socket.setsockopt(zmq.RCVTIMEO, int(timeout * 1000))
     socket.setsockopt(zmq.SNDTIMEO, int(timeout * 1000))
     socket.connect(f"tcp://{host}:{port + 1}")
     try:
         while True:
-            message = socket.recv_json()
+            message = _loads(socket.recv())
+            message["_wire_bin"] = True
             with torch.inference_mode(), torch.cuda.stream(channel.stream):
-                # Receive input before invoking the model.
                 values = channel.recv(message["tensors"])
                 try:
                     if message["op"] == "close":
@@ -239,12 +300,24 @@ def serve_drafter(*, host, port, handler, device="cuda:0", timeout=120):
                         metadata, output = timed_handler(handler, message, values, channel.stream)
                         if "model_gate" in message:
                             metadata["aux_draft_wait_ms"] = message["model_gate"].wait_ms
-                    socket.send_json(
-                        dict(metadata, tensors=channel.descriptors(output))
-                    )
-                    channel.send(output)
+                    bin_frames = metadata.pop("_bin_frames", None)
+                    payload = dict(metadata, tensors=channel.descriptors(output))
+                    extra_frames = []
+                    if bin_frames:
+                        bin_desc = []
+                        for bkey, (bbytes, bshape, bdtype) in bin_frames.items():
+                            bin_desc.append([bkey, bshape, bdtype])
+                            extra_frames.append(bbytes)
+                        payload["_bin_desc"] = bin_desc
+                    meta_bytes = _dumps(payload)
+                    if extra_frames:
+                        socket.send_multipart([meta_bytes, *extra_frames], copy=False)
+                    else:
+                        socket.send(meta_bytes)
+                    if output:
+                        channel.send(output)
                 except Exception as exc:
-                    socket.send_json(dict(error=f"{type(exc).__name__}: {exc}"))
+                    socket.send(_dumps(dict(error=f"{type(exc).__name__}: {exc}")))
                     raise
             if message["op"] == "close":
                 break

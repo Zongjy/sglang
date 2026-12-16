@@ -12,23 +12,13 @@ _CONTEXT = dict(context=640, paired=True, peer_batch_size=62)
 
 def test_bounded_plan_uses_pilot_plus_cost_optimal_repair():
     policy = BoundedDraftCut(16)
-    # Default bootstrap uses 1 row/req (64), periodic dense every 16 steps.
+    # Default bootstrap uses 1 row/req (64) with continuous sparse execution.
     plans = [policy.choose(*_GEOMETRY, **_CONTEXT) for _ in range(32)]
-    assert plans == ([(640, 64)] * 15 + [_DENSE]) * 2
+    assert plans == [(640, 64)] * 32
     # Cost-optimal repair_budget=0 naturally skips Stage 2 (one-pass).
     assert policy.choose(*_GEOMETRY, **_CONTEXT, repair_budget=0) == (640, 0)
     # Cost-optimal repair_budget=96 rounds to quantum 32.
     assert policy.choose(*_GEOMETRY, **_CONTEXT, repair_budget=96) == (640, 96)
-
-
-def test_bounded_plan_keeps_separate_periodic_controls_by_geometry():
-    policy = BoundedDraftCut(16)
-    for _ in range(15):
-        assert policy.choose(*_GEOMETRY, **_CONTEXT) == (640, 64)
-    alternate = dict(_CONTEXT, peer_batch_size=61)
-    assert policy.choose(*_GEOMETRY, **alternate) == (640, 64)
-    assert policy.choose(*_GEOMETRY, **_CONTEXT) == _DENSE
-    assert policy.choose(*_GEOMETRY, **_CONTEXT) == (640, 64)
 
 
 def test_bounded_plan_respects_ragged_capacity_and_graph_quantum():

@@ -486,6 +486,31 @@ class NativeExecutor:
         )
         return rows, positions, locations
 
+    def _upload_seq_lens(self, seq):
+        n = len(seq)
+        if torch.device(self.device).type != "cuda":
+            return torch.tensor(seq, device=self.device, dtype=torch.int64)
+        slots = 4
+        ring = getattr(self, "_seq_lens_ring", None)
+        if ring is None or ring[0][0].shape[0] < n:
+            cap = max(n, getattr(self, "request_count", 256), 256)
+            pins = [torch.empty((cap,), dtype=torch.int64, pin_memory=True) for _ in range(slots)]
+            devs = [torch.empty((cap,), dtype=torch.int64, device=self.device) for _ in range(slots)]
+            evs = [torch.cuda.Event() for _ in range(slots)]
+            used = [False] * slots
+            ring = [pins, [p.numpy() for p in pins], devs, evs, used, 0]
+            self._seq_lens_ring = ring
+        pins, nps, devs, evs, used, idx = ring
+        ring[5] = (idx + 1) % slots
+        if used[idx] and not evs[idx].query():
+            evs[idx].synchronize()
+        nps[idx][:n] = seq
+        out = devs[idx][:n]
+        out.copy_(pins[idx][:n], non_blocking=True)
+        evs[idx].record(torch.cuda.current_stream(self.device))
+        used[idx] = True
+        return out
+
     def forward(
         self,
         *,
@@ -562,7 +587,7 @@ class NativeExecutor:
             batch_size=len(ids),
             input_ids=tokens,
             req_pool_indices=rows,
-            seq_lens=torch.tensor(seq, device=self.device, dtype=torch.int64),
+            seq_lens=self._upload_seq_lens(seq),
             seq_lens_cpu=torch.tensor(host_seq, dtype=torch.int32),
             out_cache_loc=locations,
             seq_lens_sum=sum(host_seq),

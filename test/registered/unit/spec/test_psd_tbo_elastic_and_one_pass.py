@@ -346,17 +346,14 @@ def test_target_feature_projector_equivalence_and_dual_width_draft(tmp_path):
     assert called == [k * h]
 
 
-def test_bounded_draft_cut_lane_cadence_survives_batch_jitter():
-    policy = BoundedDraftCut(16, control_interval=16)
-    dense_steps = 0
+def test_bounded_draft_cut_stays_sparse_across_batch_jitter():
+    policy = BoundedDraftCut(16)
     for step in range(32):
         bs = 64 - (step % 4)  # jitter 64, 63, 62, 61
         plan = policy.choose(
             bs, [15] * bs, bs * 6, context=512, paired=True, peer_batch_size=63, lane=0
         )
-        if plan == (0, 0):
-            dense_steps += 1
-    assert dense_steps == 2
+        assert plan != (0, 0)
 
 
 def test_plan_draft_cut_refreshes_dense_on_stale_or_collapsed_references():
@@ -500,18 +497,20 @@ def test_draft_worker_same_step_repair_selector_repairs_burst_with_zero_lag():
     assert response["draft_cut_counts"]["repair_rows"] > 0
 
 
-def test_update_draft_cut_history_preserves_prior_on_right_censored_ceiling_hit():
+def test_update_draft_cut_history_directly_tracks_latest_keep():
     s = sched_mod.TwoMicroBatchScheduler.__new__(sched_mod.TwoMicroBatchScheduler)
     s.draft_cut = BoundedDraftCut(16)
     s.members = {
-        0: {"draft_cut_keep": 10},  # hit offered ceiling=6 -> do NOT shrink below 10
-        1: {"draft_cut_keep": 10},  # stopped early at 4 < offered 6 -> shrink normally to 4
+        0: {"draft_cut_keep": 10},
+        1: {"draft_cut_keep": 10},
     }
     batch = {"ids": [0, 1]}
     response = {"draft_cut_budget": [32, 0], "draft_candidate_limits": [6, 6]}
     s._update_draft_cut_history(batch, response, keep=[7, 5])  # keep includes anchor (+1)
-    assert s.members[0]["draft_cut_keep"] == 10
+    assert s.members[0]["draft_cut_keep"] == 6
+    assert s.members[0]["draft_cut_reference_keep"] == 6
     assert s.members[1]["draft_cut_keep"] == 4
+    assert s.members[1]["draft_cut_reference_keep"] == 4
 
 
 def test_select_batch_full_keep_clones_without_aliasing():

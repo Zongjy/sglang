@@ -1,21 +1,14 @@
 """Plan cost-aware two-stage DFlash projection graphs for paired TBO decode."""
 
-from collections import OrderedDict
-
 _DENSE = (0, 0)
-_CONTROL_INTERVAL = 16
-_MAX_CONTEXTS = 128
 
 
 class BoundedDraftCut:
-    def __init__(self, block_size, row_quantum=32, *, control_interval=_CONTROL_INTERVAL):
-        if block_size < 2 or row_quantum < 1 or control_interval < 1:
+    def __init__(self, block_size, row_quantum=32):
+        if block_size < 2 or row_quantum < 1:
             raise ValueError("invalid bounded draft-cut settings")
         self.depth = block_size - 1
         self.quantum = row_quantum
-        self.control_interval = control_interval
-        self._picks = OrderedDict()
-        self._lane_picks = {}
 
     def _ceil(self, rows):
         return (rows + self.quantum - 1) // self.quantum * self.quantum
@@ -32,6 +25,7 @@ class BoundedDraftCut:
         cost-optimal bucket repair_budget selected by the throughput objective
         (G_1 + Delta_G(R)) / T(R), eliminating hardcoded repair caps.
         """
+        del context, peer_batch_size, lane
         if not paired or batch_size < 1 or estimated_k is None or estimated_k < 1:
             return _DENSE
         if (
@@ -53,24 +47,6 @@ class BoundedDraftCut:
         if max(self._ceil(nonempty), self._ceil(budget)) > upper:
             return _DENSE
 
-        if lane is not None:
-            # Steady-state lane cadence immune to batch_size jitter (e.g. 64->63->62).
-            picks = self._lane_picks.get(lane, 0) + 1
-            self._lane_picks[lane] = picks
-        else:
-            # Keep separate control cadences for similar request depths and contexts.
-            key = (
-                batch_size, peer_batch_size,
-                (budget + batch_size // 2) // batch_size,
-                (legal + batch_size // 2) // batch_size,
-                max(0, int(context)).bit_length(),
-            )
-            picks = self._picks.get(key, 0) + 1
-            self._picks[key] = picks
-            self._picks.move_to_end(key)
-            if len(self._picks) > _MAX_CONTEXTS:
-                self._picks.popitem(last=False)
-
         seed = min(legal, budget + nonempty)
         pilot_rows = self._ceil(seed)
         if repair_budget is None:
@@ -83,7 +59,6 @@ class BoundedDraftCut:
         if pilot_rows + repair_rows > upper:
             room = max(0, upper - pilot_rows)
             repair_rows = room // self.quantum * self.quantum
-        # A periodic full proposal refreshes the historical VC forecast.
-        if pilot_rows <= upper and pilot_rows + repair_rows <= upper and picks % self.control_interval:
+        if pilot_rows <= upper and pilot_rows + repair_rows <= upper:
             return pilot_rows, repair_rows
         return _DENSE

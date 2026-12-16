@@ -168,42 +168,56 @@ def _geometry(Metadata, Mapping, RequestRows, Rows, Positions, Locations,
 
 
 class GeometryWorkspace:
-    """One metadata upload and kernel instead of per-request CUDA allocations."""
+    """Ring-buffered metadata upload and kernel without per-request syncs or allocations."""
+
+    _SLOTS = 4
 
     def __init__(self, device, request_rows, mapping):
         self.device, self.mapping = device, mapping
         maximum = len(request_rows)
         self.request_rows = torch.tensor(list(request_rows), device=device,
                                          dtype=torch.int64)
-        self.host_metadata = torch.empty((maximum, 4), dtype=torch.int32,
-                                         pin_memory=True)
-        self.metadata = torch.empty_like(self.host_metadata, device=device)
+        self.host_metadata = [
+            torch.empty((maximum, 4), dtype=torch.int32, pin_memory=True)
+            for _ in range(self._SLOTS)
+        ]
+        self._host_np = [buf.numpy() for buf in self.host_metadata]
+        self.metadata = [
+            torch.empty((maximum, 4), dtype=torch.int32, device=device)
+            for _ in range(self._SLOTS)
+        ]
         self.rows = torch.empty(maximum, device=device, dtype=torch.int64)
         self.positions = torch.empty(0, device=device, dtype=torch.int64)
         self.locations = torch.empty_like(self.positions)
-        self.uploaded = torch.cuda.Event()
-        self.has_upload = False
+        self.uploaded = [torch.cuda.Event() for _ in range(self._SLOTS)]
+        self.has_upload = [False] * self._SLOTS
+        self._ring = 0
 
     def prepare(self, ids, starts, counts):
-        # Drafter context projection can be followed immediately by a second
-        # geometry call; do not overwrite pinned memory before its DMA ends.
-        if self.has_upload:
-            self.uploaded.synchronize()
-        offset, entries = 0, []
-        for slot, start, count in zip(ids, starts, counts):
-            entries.append((slot, start, count, offset))
-            offset += count
+        slot_idx = self._ring
+        self._ring = (slot_idx + 1) % self._SLOTS
+        if self.has_upload[slot_idx] and not self.uploaded[slot_idx].query():
+            self.uploaded[slot_idx].synchronize()
         batch = len(ids)
+        host_np = self._host_np[slot_idx]
+        offset = 0
+        for idx in range(batch):
+            c = counts[idx]
+            host_np[idx, 0] = ids[idx]
+            host_np[idx, 1] = starts[idx]
+            host_np[idx, 2] = c
+            host_np[idx, 3] = offset
+            offset += c
         if offset > self.positions.numel():
             capacity = triton.next_power_of_2(offset)
             self.positions = torch.empty(capacity, device=self.device, dtype=torch.int64)
             self.locations = torch.empty_like(self.positions)
-        self.host_metadata[:batch].copy_(torch.tensor(entries, dtype=torch.int32))
-        self.metadata[:batch].copy_(self.host_metadata[:batch], non_blocking=True)
-        self.uploaded.record(torch.cuda.current_stream(self.device))
-        self.has_upload = True
+        meta_dev = self.metadata[slot_idx]
+        meta_dev[:batch].copy_(self.host_metadata[slot_idx][:batch], non_blocking=True)
+        self.uploaded[slot_idx].record(torch.cuda.current_stream(self.device))
+        self.has_upload[slot_idx] = True
         _geometry[(batch,)](
-            self.metadata, self.mapping, self.request_rows, self.rows,
+            meta_dev, self.mapping, self.request_rows, self.rows,
             self.positions, self.locations, self.mapping.stride(0),
             triton.next_power_of_2(max(counts)),
         )

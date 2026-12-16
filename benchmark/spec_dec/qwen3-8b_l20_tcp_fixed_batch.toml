@@ -1,0 +1,81 @@
+[benchmark]
+methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo", "dflash-tbo-verify-cut"]
+method-labels = [
+    "AR",
+    "dflash",
+    "dflash+verify-cut",
+    "dflash+tbo",
+    "dflash+verify-cut+draft-cut",
+    "dflash+tbo+verify-cut",
+    "dflash+tbo+verify-cut+async_overlap",
+    "dflash+tbo+verify-cut+draft-cut+async_overlap",
+]
+draft-cut = ["off", "on"]
+async_overlap = ["off", "on"]
+dataset-dir = "dataset/dcut_sharegpt_long512"
+datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]
+concurrency = [32, 64, 128, 192, 256]
+fixed-batch = true
+request-rate = "saturated"
+repeats = 1
+seed = 1
+
+target-model = "Qwen/Qwen3-8B"
+dflash-model = "z-lab/Qwen3-8B-DFlash-b16"
+dflash-draft-tokens = 16
+psd-dflash-backend = "dflash"
+psd-draft-head = "torch"
+psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
+output-root = "results/qwen3-8b_l20_tcp_fixed_batch_261209"
+dflash-sps-table = "results/qwen3-8b_steady_concurrency_c64_256_261202/cost/dflash.json"
+psd-cost-profile = "results/qwen3-8b_l20_tcp_261208/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+
+gpus = "0,1"
+psd-gpus = "0,1"
+draft-gpus = "0"
+draft-host = "GPU06-R"
+draft-repo = "/raid0/liyi/sglang-dt-mux"
+draft-python = "/raid0/liyi/sglang-dt-mux/bin/draft-python"
+target-address = "10.16.120.206"
+target-iface = "ens44f0np0"
+draft-iface = "ens65f0np0"
+nccl-net = "Socket"
+http-port = 31690
+transport-port = 33690
+local-port = 33790
+draft-local-port = 33800
+
+mem-fraction-static = 0.60
+cuda-graph-bs-decode = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256]
+psd-target-mem-fraction-static = 0.70
+psd-draft-mem-fraction-static = 0.70
+psd-prefill-token-budget = 2048
+psd-pending-packet-mib = 64
+target-kv-offload-fraction = 0.0
+prompt-max-tokens = 818
+max-tokens = 512
+ignore-eos = true
+temperature = 0.0
+top-p = 1.0
+warmup-requests = 32
+warmup-max-tokens = 1024
+warmup-concurrency = 32
+startup-timeout = 1800
+case-timeout = 7200
+request-timeout-s = 3600
+cooldown-s = 2
+hf-hub-offline = "1"
+auto-profile-contexts = [128, 512, 1024, 1536]
+auto-profile-samples = 3
+
+[profile]
+kind = "all"
+draft-kind = "dflash"
+2d = true
+batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256]
+verify-caps = [1, 2, 3, 4, 8, 16]
+input-len = 128
+min-steady-steps = 12
+min-steady-seconds = 0.2
+repeats = 1
+reuse = true

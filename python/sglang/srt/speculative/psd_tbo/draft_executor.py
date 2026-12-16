@@ -182,7 +182,26 @@ class RemoteDraftExecutor(NativeExecutor):
         self.release([i for i, s in zip(ids, starts) if s == 0])
         self.release(set(message.get("release_slots", [])))
         prefix = [s + n for s, n in zip(starts, counts)]
-        features, bonus = values["features"], values["bonus"]
+        features = values["features"]
+        if "bonus" in values:
+            bonus = values["bonus"]
+        elif "_bonus_inline" in message:
+            b_list = message["_bonus_inline"]
+            bn = len(b_list)
+            if torch.device(self.device).type == "cuda":
+                bpin = getattr(self, "_bonus_in_pin", None)
+                if bpin is None or bpin.shape[0] < bn:
+                    cap = max(bn, 128)
+                    bpin = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+                    self._bonus_in_pin = bpin
+                    self._bonus_in_dev = torch.empty((cap,), dtype=torch.int64, device=self.device)
+                bpin.numpy()[:bn] = b_list
+                bonus = self._bonus_in_dev[:bn]
+                bonus.copy_(bpin[:bn], non_blocking=True)
+            else:
+                bonus = torch.tensor(b_list, dtype=torch.int64, device=self.device)
+        else:
+            raise ValueError("missing bonus tokens in draft request")
         raw_width, proj_width = _fc_dims(self.model.fc)
         if (
             features.ndim != 2
@@ -214,6 +233,7 @@ class RemoteDraftExecutor(NativeExecutor):
                 ids, prefix, values["anchors"], message["branch_positions"], bonus
             )
         sampling = message.get("sampling")
+        wire_bin = bool(message.get("_wire_bin", False))
         if "draft_cut_budget" in message:
             return self.propose(
                 ids, prefix, bonus,
@@ -223,19 +243,21 @@ class RemoteDraftExecutor(NativeExecutor):
                 probe_limits=message.get("probe_limits"),
                 probe_history=message.get("probe_history"),
                 draft_cut_repair_ctx=message.get("draft_cut_repair_ctx"),
+                wire_bin=wire_bin,
                 sampling=sampling,
             )
-        if "model_gate" in message or sampling is not None:
+        if "model_gate" in message or sampling is not None or wire_bin:
             return self.propose(
                 ids, prefix, bonus,
                 model_gate=message.get("model_gate"),
+                wire_bin=wire_bin,
                 sampling=sampling,
             )
         return self.propose(ids, prefix, bonus)
 
     def propose(self, ids, prefix, bonus, *, model_gate=None, draft_cut_budget=None,
                 draft_cut_k=None, probe_limits=None, probe_history=None,
-                draft_cut_repair_ctx=None, sampling=None):
+                draft_cut_repair_ctx=None, wire_bin=False, sampling=None):
         from ..dflash_draft_probe import lookup_head_ms, select_tbo_repair_budget
         from .cuda_graph import project_bounded_draft_cut
 
@@ -277,8 +299,17 @@ class RemoteDraftExecutor(NativeExecutor):
         if sparse and model_gate is not None:
             model_gate.include_vocab_output = True
         if sparse:
-            cut_geometry = torch.tensor((probe_limits, probe_history), pin_memory=True)
-            cut_geometry = cut_geometry.to(self.device, non_blocking=True)
+            if torch.device(self.device).type == "cuda":
+                pin = getattr(self, "_cut_geom_pin", None)
+                if pin is None or pin.shape[1] < batch:
+                    pin = torch.empty((2, max(batch, 128)), dtype=torch.int64, pin_memory=True)
+                    self._cut_geom_pin = pin
+                pin_np = pin.numpy()
+                pin_np[0, :batch] = probe_limits
+                pin_np[1, :batch] = probe_history
+                cut_geometry = pin[:, :batch].to(self.device, non_blocking=True)
+            else:
+                cut_geometry = torch.tensor((probe_limits, probe_history), device=self.device, dtype=torch.int64)
             self.runner.decode_cuda_graph_runner = self.bounded_graph
         try:
             out = self.forward(
@@ -376,8 +407,18 @@ class RemoteDraftExecutor(NativeExecutor):
                 quantum = int(same_step_ctx.get("quantum", 32))
 
                 def _select_same_step_repair(base_gain_t, demand_t, sampled_t):
-                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t))
-                    swap_host = swap_vec.cpu().tolist()
+                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t)).float()
+                    if torch.device(self.device).type == "cuda":
+                        sp = getattr(self, "_out_swap_pin", None)
+                        if sp is None or sp.shape[0] < swap_vec.numel():
+                            sp = torch.empty((max(swap_vec.numel(), 128),), dtype=torch.float32, pin_memory=True)
+                            self._out_swap_pin = sp
+                        sv = sp[:swap_vec.numel()]
+                        sv.copy_(swap_vec, non_blocking=True)
+                        torch.cuda.current_stream(self.device).synchronize()
+                        swap_host = sv.tolist()
+                    else:
+                        swap_host = swap_vec.cpu().tolist()
                     cached_swap["host"] = swap_host
                     chosen = select_tbo_repair_budget(
                         swap_host[0],
@@ -409,35 +450,101 @@ class RemoteDraftExecutor(NativeExecutor):
             layout = torch.stack((lengths, repairs), dim=1)
             if model_gate is not None:
                 model_gate.finish_vocab_output()
-            # Transfer lengths, confidence, and compact Stage-1 swap stats together.
-            rows = torch.cat((layout.to(scores.dtype), scores), dim=1).cpu().tolist()
-            if "host" in cached_swap:
-                swap_host = cached_swap["host"]
+            tokens[:, 1:] = proposed
+            use_bin = wire_bin and torch.device(self.device).type == "cuda"
+            if use_bin:
+                cpin = getattr(self, "_out_conf_pin", None)
+                if cpin is None or cpin.shape[0] < batch or cpin.shape[1] < depth:
+                    cpin = torch.empty((max(batch, 128), depth), dtype=torch.float32, pin_memory=True)
+                    self._out_conf_pin = cpin
+                lpin = getattr(self, "_out_layout_pin", None)
+                if lpin is None or lpin.shape[0] < batch:
+                    lpin = torch.empty((max(batch, 128), 2), dtype=torch.int32, pin_memory=True)
+                    self._out_layout_pin = lpin
+                tpin = getattr(self, "_out_cand_pin", None)
+                if tpin is None or tpin.shape[0] < batch or tpin.shape[1] < self.window:
+                    tpin = torch.empty((max(batch, 128), self.window), dtype=torch.int32, pin_memory=True)
+                    self._out_cand_pin = tpin
+                conf_view = cpin[:batch, :depth]
+                lay_view = lpin[:batch]
+                cand_view = tpin[:batch, :self.window]
+                conf_view.copy_(scores.float(), non_blocking=True)
+                lay_view.copy_(layout.to(torch.int32), non_blocking=True)
+                cand_view.copy_(tokens.to(torch.int32), non_blocking=True)
+                swap_cpu = None
+                if "host" not in cached_swap:
+                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t)).float()
+                    sp = getattr(self, "_out_swap_pin", None)
+                    if sp is None or sp.shape[0] < swap_vec.numel():
+                        sp = torch.empty((max(swap_vec.numel(), 128),), dtype=torch.float32, pin_memory=True)
+                        self._out_swap_pin = sp
+                    swap_cpu = sp[:swap_vec.numel()]
+                    swap_cpu.copy_(swap_vec, non_blocking=True)
+                torch.cuda.current_stream(self.device).synchronize()
+                lay_np = lay_view.numpy()
+                response["draft_candidate_limits"] = lay_np[:, 0].tolist()
+                evaluated_rows = int(lay_np[:, 0].sum())
+                repair_rows = int(lay_np[:, 1].sum())
+                response["_bin_frames"] = {
+                    "confidence": (conf_view.numpy().tobytes(), [batch, depth], "float32"),
+                    "candidates": (cand_view.numpy().tobytes(), [batch, self.window], "int32"),
+                }
+                swap_host = cached_swap["host"] if "host" in cached_swap else swap_cpu.tolist()
+                response["draft_cut_swap_stats"] = dict(
+                    base_gain=swap_host[0],
+                    repair_demand=int(round(swap_host[1])),
+                    cum_gains=swap_host[2:],
+                )
             else:
-                swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t))
-                swap_host = swap_vec.cpu().tolist()
-            response["draft_candidate_limits"] = [int(row[0]) for row in rows]
-            response["confidence"] = [row[2:] for row in rows]
-            response["draft_cut_swap_stats"] = dict(
-                base_gain=swap_host[0],
-                repair_demand=int(round(swap_host[1])),
-                cum_gains=swap_host[2:],
-            )
-            head_ms = getattr(self.bounded_head, "head_ms", None)
-            if head_ms and not getattr(self, "_sent_head_ms", False):
-                response["draft_head_ms"] = head_ms
-                self._sent_head_ms = True
-            evaluated_rows = sum(response["draft_candidate_limits"])
-            repair_rows = sum(int(row[1]) for row in rows)
+                rows = torch.cat((layout.to(scores.dtype), scores), dim=1).cpu().tolist()
+                if "host" in cached_swap:
+                    swap_host = cached_swap["host"]
+                else:
+                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t))
+                    swap_host = swap_vec.cpu().tolist()
+                response["draft_candidate_limits"] = [int(row[0]) for row in rows]
+                response["confidence"] = [row[2:] for row in rows]
+                response["draft_cut_swap_stats"] = dict(
+                    base_gain=swap_host[0],
+                    repair_demand=int(round(swap_host[1])),
+                    cum_gains=swap_host[2:],
+                )
+                evaluated_rows = sum(response["draft_candidate_limits"])
+                repair_rows = sum(int(row[1]) for row in rows)
         else:
             pilot = repair = 0
             if self.last_graph:
                 proposed, scores = self.draft_head.proposed[:batch], self.draft_head.confidence[:batch]
             else:
                 proposed, scores = self.draft_head.compute(out.hidden_states)
-            response["confidence"] = scores.cpu().tolist()
+            tokens[:, 1:] = proposed
+            use_bin = wire_bin and torch.device(self.device).type == "cuda"
+            if use_bin:
+                cpin = getattr(self, "_out_conf_pin", None)
+                if cpin is None or cpin.shape[0] < batch or cpin.shape[1] < depth:
+                    cpin = torch.empty((max(batch, 128), depth), dtype=torch.float32, pin_memory=True)
+                    self._out_conf_pin = cpin
+                tpin = getattr(self, "_out_cand_pin", None)
+                if tpin is None or tpin.shape[0] < batch or tpin.shape[1] < self.window:
+                    tpin = torch.empty((max(batch, 128), self.window), dtype=torch.int32, pin_memory=True)
+                    self._out_cand_pin = tpin
+                conf_view = cpin[:batch, :depth]
+                cand_view = tpin[:batch, :self.window]
+                conf_view.copy_(scores.float(), non_blocking=True)
+                cand_view.copy_(tokens.to(torch.int32), non_blocking=True)
+                torch.cuda.current_stream(self.device).synchronize()
+                response["_bin_frames"] = {
+                    "confidence": (conf_view.numpy().tobytes(), [batch, depth], "float32"),
+                    "candidates": (cand_view.numpy().tobytes(), [batch, self.window], "int32"),
+                }
+            else:
+                response["confidence"] = scores.cpu().tolist()
             if draft_cut_budget is not None:
                 response["draft_candidate_limits"] = probe_limits
+        head_ms = getattr(self.bounded_head, "head_ms", None)
+        if head_ms and not getattr(self, "_sent_head_ms", False):
+            response["draft_head_ms"] = head_ms
+            self._sent_head_ms = True
         if draft_cut_budget is not None:
             dense_rows = reference_bs * depth
             response["draft_cut_budget"] = [pilot, repair]
@@ -447,7 +554,8 @@ class RemoteDraftExecutor(NativeExecutor):
                 projected_rows=pilot + repair if sparse else dense_rows,
                 dense_reference_rows=dense_rows, repair_rows=repair_rows,
             )
-        tokens[:, 1:] = proposed
+        if "_bin_frames" in response and "candidates" in response["_bin_frames"]:
+            return response, {}
         return response, {"candidates": tokens}
 
 

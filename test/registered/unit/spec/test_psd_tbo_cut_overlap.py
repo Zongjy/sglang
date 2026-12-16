@@ -183,7 +183,7 @@ def test_draft_cut_forecast_uses_dense_reference_and_recent_pilot_history():
 
     scheduler._update_draft_cut_history(batch, {"draft_cut_budget": [64, 32]}, [3, 2])
     scheduler._plan_draft_cut(1, batch, packet, paired=True)
-    assert packet["draft_cut_k"] == 10
+    assert packet["draft_cut_k"] == 3
     assert packet["probe_history"] == [2, 1]
 
     # A fallback at the worker is a full proposal and refreshes the VC forecast.

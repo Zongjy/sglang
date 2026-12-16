@@ -34,6 +34,24 @@ def axis_interpolate(keys, x, value):
 
 def rank_chain(confidence, limits, survival=None):
     """Rank prefix-closed (request, depth) candidates by descending survival probability."""
+    if survival is None and hasattr(confidence, "ndim") and confidence.ndim == 2:
+        import numpy as np
+
+        arr = np.asarray(confidence, dtype=np.float64)
+        bs, width = arr.shape
+        if not np.isfinite(arr).all() or (arr < 0.0).any() or (arr > 1.0).any():
+            raise ValueError("invalid draft confidence")
+        cum = np.cumprod(arr, axis=1)
+        depths = np.arange(1, width + 1, dtype=np.int64)[None, :]
+        lim = np.asarray(limits, dtype=np.int64)[:, None]
+        mask = depths < lim
+        req_idx, col_idx = np.nonzero(mask)
+        if req_idx.size == 0:
+            return []
+        depth_vals = col_idx + 1
+        neg_cum = -cum[req_idx, col_idx]
+        order = np.lexsort((req_idx, depth_vals, neg_cum))
+        return list(zip(neg_cum[order].tolist(), depth_vals[order].tolist(), req_idx[order].tolist()))
     width = len(confidence[0])
     ranked = []
     for i, row in enumerate(confidence):

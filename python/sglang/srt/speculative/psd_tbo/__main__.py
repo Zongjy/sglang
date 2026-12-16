@@ -244,7 +244,7 @@ def parse_args(argv=None):
         parser.error("--async_overlap requires optimized TP1/TP2 chain DFlash psd_tbo "
                      "with --verify-cut auto, CUDA graphs and resident target KV")
     if args.draft_cut == "on":
-        if (not supports_async_overlap or args.block_size != 16
+        if (not supports_async_overlap or args.block_size < 2
                 or args.online_calibration or args.cut_policy != "cut"):
             parser.error("--draft-cut on requires TP1/TP2 DFlash B16 chain TBO with raw "
                          "confidence verify cut, CUDA graphs and resident target KV")

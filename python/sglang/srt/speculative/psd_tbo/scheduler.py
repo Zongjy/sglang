@@ -611,6 +611,29 @@ class TwoMicroBatchScheduler:
         if isinstance(tokens, torch.Tensor):
             candidates = tokens.to(device=self.executor.device, dtype=torch.int64)
             candidates.record_stream(torch.cuda.current_stream(self.executor.device))
+        elif isinstance(tokens, tuple) and len(tokens) == 3 and tokens[0] == "_bin_cand":
+            import numpy as np
+
+            arr = np.frombuffer(tokens[1], dtype=np.int32).reshape(tokens[2])
+            bs, w = arr.shape
+            if torch.device(self.executor.device).type == "cuda":
+                pin = getattr(self, "_r1_cand_pin", None)
+                if pin is None or pin.shape[0] < bs or pin.shape[1] < w:
+                    cap = max(bs, 128)
+                    pin = torch.empty((cap, w), dtype=torch.int64, pin_memory=True)
+                    self._r1_cand_pin = pin
+                    self._r1_cand_ring = [
+                        torch.empty((cap, w), dtype=torch.int64, device=self.executor.device)
+                        for _ in range(3)
+                    ]
+                    self._r1_cand_idx = 0
+                pin.numpy()[:bs, :w] = arr
+                dst = self._r1_cand_ring[self._r1_cand_idx][:bs, :w]
+                self._r1_cand_idx = (self._r1_cand_idx + 1) % 3
+                dst.copy_(pin[:bs, :w], non_blocking=True)
+                candidates = dst
+            else:
+                candidates = torch.from_numpy(arr.astype(np.int64))
         else:
             candidates = torch.tensor(
                 tokens, device=self.executor.device, dtype=torch.int64
@@ -1136,19 +1159,11 @@ class TwoMicroBatchScheduler:
     def _update_draft_cut_history(self, batch, response, keep):
         if self.draft_cut is None:
             return
-        dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
-        offered = response.get("draft_candidate_limits")
-        for idx, (slot, length) in enumerate(zip(batch["ids"], keep)):
+        for slot, length in zip(batch["ids"], keep):
             request = self.members[slot]
             keep_draft = length - 1
-            if not dense and offered is not None and idx < len(offered) and keep_draft == offered[idx]:
-                # Right-censored hit at the sparse offered ceiling: do not shrink prior downward.
-                prev = request.get("draft_cut_keep")
-                if prev is not None and prev > keep_draft:
-                    keep_draft = prev
             request["draft_cut_keep"] = keep_draft
-            if dense:
-                request["draft_cut_reference_keep"] = length - 1
+            request["draft_cut_reference_keep"] = keep_draft
 
     def dispatch(self):
         state = getattr(self, "_tail_merge_state", "paired")
@@ -1206,8 +1221,17 @@ class TwoMicroBatchScheduler:
                         self.aux_gate = TargetGate(self.client.timeout)
                         options["gate"] = self.aux_gate
                         self.stats["aux_exposed_steps"] += 1
+                send_tensors = batch["tensors"]
+                if (
+                    packet.get("op") == "draft"
+                    and "bonus" in send_tensors
+                    and len(batch.get("output", ())) == len(batch["ids"])
+                    and all(batch["output"])
+                ):
+                    packet["_bonus_inline"] = [out[-1] for out in batch["output"]]
+                    send_tensors = {k: v for k, v in send_tensors.items() if k != "bonus"}
                 self.future = self.client.submit(
-                    packet, batch["tensors"], plan_response=plan, **options
+                    packet, send_tensors, plan_response=plan, **options
                 )
                 if options.get("gate") is not None:
                     self.aux_gate.prepared.result(self.client.timeout)
@@ -1809,16 +1833,23 @@ def engine_main(rank, args, commands, events):
                         )
                         response["has_sparse_proposal"] = True
                     if args.target_tp == 1 and args.execution_mode == "psd_tbo":
+                        response.pop("_candidates_cpu", None)
                         payload = response, tensors["candidates"]
                     else:
                         candidates = tensors["candidates"]
-                        if "prepared_verify" in response or "sparse_proposal" in response:
-                            # GPU0-local tensors/events stay on rank 0; followers get metadata only.
-                            local_payload = response, candidates
-                            response = dict(response)
-                            response.pop("prepared_verify", None)
-                            response.pop("sparse_proposal", None)
-                        payload = response, candidates.cpu().tolist()
+                        cand_cpu = response.pop("_candidates_cpu", None)
+                        local_payload = response, candidates
+                        bcast_resp = dict(response)
+                        bcast_resp.pop("prepared_verify", None)
+                        bcast_resp.pop("sparse_proposal", None)
+                        bcast_resp.pop("draft_cut_swap_stats", None)
+                        if "cut_decision" in bcast_resp and scheduler.online_calibrator is None:
+                            bcast_resp.pop("confidence", None)
+                        if cand_cpu is not None:
+                            cand_wire = ("_bin_cand", cand_cpu.tobytes(), cand_cpu.shape)
+                        else:
+                            cand_wire = candidates.cpu().tolist()
+                        payload = bcast_resp, cand_wire
             messages, payload = shared((messages, payload), rank)
             if local_payload is not None:
                 payload = local_payload

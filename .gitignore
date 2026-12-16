@@ -287,3 +287,4 @@ internal-docs/
 # spec_dec experiment/profile artifacts
 benchmark/spec_dec/results/
 benchmark/spec_dec/dataset/
+assets/
