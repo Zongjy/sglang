@@ -1,6 +1,5 @@
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from sglang.srt.speculative.psd_tbo.cuda_graph import project_bounded_draft_cut
@@ -31,13 +30,9 @@ def test_worker_reports_actual_dense_arm_if_budget_exceeds_remaining_output():
 
 
 def test_active_frontier_repair_prunes_dead_suffixes_and_repairs_bursty_request():
-    # Request 0 has legal=0 (anchor only).
-    # Request 1 is bursty: history=0 (Stage 1 probes 1 row) with confidence=0.98.
-    # Requests 2, 3, 4 are hard: history=3 with confidence=0.3 -> dead boundary (< threshold).
     limits = torch.tensor([0, 10, 10, 10, 10])
-    history = torch.tensor([0, 0, 3, 3, 3])
+    priors = torch.tensor([0.50, 0.25, 0.85, 0.85, 0.85])
     rows = torch.arange(1, 51).view(5, 10)
-    # Construct row-specific confidence: req 1 gets 0.98, others get 0.30.
     req_conf = torch.tensor([0.0, 0.98, 0.30, 0.30, 0.30])
     projected = []
 
@@ -49,16 +44,11 @@ def test_active_frontier_repair_prunes_dead_suffixes_and_repairs_bursty_request(
         scores = torch.where(real, req_conf[req_idx], torch.ones_like(req_idx, dtype=torch.float32))
         return torch.where(real, ids, torch.full_like(ids, 1000)), scores
 
-    tokens, scores, lengths, repairs, swap_stats = project_bounded_draft_cut(
-        rows[..., None], head, limits, history, budget=6, pilot=16, repair=8, return_swap_stats=True,
+    tokens, scores, lengths, repairs = project_bounded_draft_cut(
+        rows[..., None], head, limits, priors, budget=6, pilot=16, repair=8,
     )
     assert [part.numel() for part in projected] == [16, 8]
-    # Request 1 should receive repairs (high frontier survival > weakest top-6 entries from hard reqs).
     assert repairs[1].item() > 0
-    # Hard requests (2, 3, 4) have boundary survival 0.3^3 = 0.027 << threshold -> certifiably pruned (0 repairs)!
     assert repairs[2].item() == 0 and repairs[3].item() == 0 and repairs[4].item() == 0
     assert lengths[0].item() == 0
     assert bool(torch.all(lengths <= limits))
-    base_gain, demand, _ = swap_stats
-    assert demand.item() >= repairs[1].item()
-    assert base_gain.item() > 4.0

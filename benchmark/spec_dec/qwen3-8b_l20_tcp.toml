@@ -28,7 +28,7 @@ psd-dflash-backend = "dflash"
 psd-draft-head = "torch"
 psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
 output-root = "results/qwen3-8b_l20_tcp_261208"
-dflash-sps-table = "results/qwen3-8b_steady_concurrency_c64_256_261202/cost/dflash.json"
+dflash-sps-table = "results/qwen3-8b_a10_tcp/cost/dflash.json"
 psd-cost-profile = "results/qwen3-8b_l20_tcp_261208/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
 gpus = "0,1"

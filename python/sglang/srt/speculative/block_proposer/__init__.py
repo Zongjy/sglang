@@ -12,6 +12,7 @@ from .selector import (
     BoundedTopKHead,
     SelectorBlockProposer,
     calibrated_selector_confidence,
+    pre_sample_selector_confidence,
     compute_topk_and_lse,
     ragged_prefix_selector_walk,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "IndependentBlockProposer",
     "SelectorBlockProposer",
     "calibrated_selector_confidence",
+    "pre_sample_selector_confidence",
     "capabilities_for",
     "compute_topk_and_lse",
     "draft_capabilities",

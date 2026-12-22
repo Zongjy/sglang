@@ -1,11 +1,6 @@
-"""Backward-compatible re-exports for split PSD TBO target and draft executors."""
+"""Re-exports for split PSD TBO target and draft executors."""
 
-from .draft_executor import (
-    DeepSpecDraftHead,
-    RemoteDraftExecutor,
-    RemoteDSparkDraftExecutor,
-    RemoteLMHead,
-)
+from .draft_executor import RemoteDraftExecutor
 from .executor_base import (
     NativeExecutor,
     TargetFeatureProjector,
@@ -20,13 +15,9 @@ from .executor_base import (
 from .target_executor import TargetExecutor, sparse_topk_rejection_accept
 
 __all__ = [
-    "DeepSpecDraftHead",
     "NativeExecutor",
-    "RemoteDSparkDraftExecutor",
     "RemoteDraftExecutor",
-    "RemoteLMHead",
     "TargetExecutor",
-    "sparse_topk_rejection_accept",
     "TargetFeatureProjector",
     "_fc_dims",
     "draft_algorithm",
@@ -35,4 +26,5 @@ __all__ = [
     "load_checkpoint_tensor",
     "remote_spec_kwargs",
     "resolve_checkpoint",
+    "sparse_topk_rejection_accept",
 ]

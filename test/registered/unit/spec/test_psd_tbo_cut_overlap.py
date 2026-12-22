@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from sglang.srt.speculative.psd_tbo.dcut import PROFILE_FORMAT, CostModel
-from sglang.srt.speculative.psd_tbo.online_calibration import OnlineAcceptanceCalibrator
 from sglang.srt.speculative.psd_tbo.scheduler import TwoMicroBatchScheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -38,22 +37,6 @@ def test_draft_response_uses_its_own_confidence_and_dispatch_costs():
     assert planner({"confidence": [[0., 0.], [1., 1.]]})["keep"] == [1, 3]
 
 
-def test_interleaved_predictions_pair_with_their_own_lane():
-    overlapping, serial = (OnlineAcceptanceCalibrator(2) for _ in range(2))
-    a, b = [[0.8, 0.6]], [[0.2, 0.1], [0.7, 0.9]]
-    overlapping.predict(a, lane=0)
-    overlapping.predict(b, lane=1)
-    with pytest.raises(RuntimeError, match="cannot reset"):
-        overlapping.reset_metrics()
-    overlapping.observe([1], [3], lane=0)
-    overlapping.observe([2, 3], [3, 3], lane=1)
-    serial.predict(a)
-    serial.observe([1], [3])
-    serial.predict(b)
-    serial.observe([2, 3], [3, 3])
-    np.testing.assert_allclose(overlapping.stats, serial.stats)
-    np.testing.assert_array_equal(overlapping.label_counts, serial.label_counts)
-    overlapping.reset_metrics()
 
 
 def test_aux_gate_releases_only_at_graph_boundaries(monkeypatch):
@@ -122,7 +105,7 @@ def test_async_overlap_off_default_and_supported_scope():
         with pytest.raises(SystemExit):
             parse_args(base + ["--async_overlap", invalid])
     for unsupported in (["--target-tp", "3"], ["--verify-cut", "off"],
-                        ["--disable-target-cuda-graph"], ["--draft-algorithm", "dspark"]):
+                        ["--disable-target-cuda-graph"]):
         worker = base + unsupported
         assert parse_args(worker).async_overlap is None
         for mode in ("on", "off"):
@@ -155,42 +138,6 @@ def test_target_cut_only_uses_drafter_projected_prefixes():
         planner({"confidence": q, "draft_candidate_limits": [2, 2]})
 
 
-def test_draft_cut_forecast_uses_dense_reference_and_recent_pilot_history():
-    chosen = []
-
-    def choose(*args, **kwargs):
-        chosen.append((args, kwargs))
-        return 64, 32
-
-    scheduler = TwoMicroBatchScheduler.__new__(TwoMicroBatchScheduler)
-    scheduler.draft_cut = SimpleNamespace(choose=choose)
-    scheduler.cancelled = set()
-    scheduler.args = SimpleNamespace(block_size=16)
-    scheduler.members = {
-        3: {"limit": 48, "draft_cut_reference_keep": 9},
-        5: {"limit": 4},
-    }
-    packet = dict(starts=[32, 16], counts=[9, 4])
-    batch = dict(ids=[3, 5], prefix=[41, 20], output=[[1], [1, 2]], packet=packet)
-    scheduler.batches = [dict(ids=[0]), batch]
-
-    scheduler._plan_draft_cut(1, batch, packet, paired=True)
-    assert packet["draft_cut_budget"] == [64, 32]
-    assert packet["draft_cut_k"] == 10
-    assert packet["probe_limits"] == [15, 1]
-    assert packet["probe_history"] == [9, 9]
-    assert chosen == [((2, (15, 1), 10), dict(context=30.5, paired=True, peer_batch_size=1))]
-
-    scheduler._update_draft_cut_history(batch, {"draft_cut_budget": [64, 32]}, [3, 2])
-    scheduler._plan_draft_cut(1, batch, packet, paired=True)
-    assert packet["draft_cut_k"] == 3
-    assert packet["probe_history"] == [2, 1]
-
-    # A fallback at the worker is a full proposal and refreshes the VC forecast.
-    scheduler._update_draft_cut_history(batch, {"draft_cut_budget": [0, 0]}, [6, 2])
-    scheduler._plan_draft_cut(1, batch, packet, paired=True)
-    assert packet["draft_cut_k"] == 6
-    assert packet["probe_history"] == [5, 1]
 
 
 def test_draft_cut_worker_only_exposes_on_off_flag():

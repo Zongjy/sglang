@@ -125,3 +125,60 @@ def test_tail_scheduler_drains_and_restores_lane_ownership(monkeypatch):
     assert [b["ids"] for b in s.batches] == [[2], [5]]
     assert [b["packet"]["counts"] for b in s.batches] == [[2], [3]]
     assert s.stats["tail_merge"]["merges"] == s.stats["tail_merge"]["restores"] == 1
+
+
+def test_serial_cut_planner_includes_serial_draft_overhead_and_serial_verify():
+    from types import SimpleNamespace
+
+    from sglang.srt.speculative.psd_tbo.scheduler import TwoMicroBatchScheduler
+
+    def rows(samples):
+        return [
+            dict(batch_size=batch, context=512, length=length, milliseconds=ms)
+            for batch, length, ms in samples
+        ]
+
+    # V alone jumps +5.5% from K=0 (tok=4) to K=4 (tok=8), while true serial
+    # V+D (with D=10ms) only grows +2.9%. A +4% gain should be kept serially.
+    cost = CostModel(dict(
+        format=PROFILE_FORMAT,
+        block_size=5,
+        verify_graph_tokens=[4, 8, 12, 16, 20],
+        overlap_committed=4,
+        verify=rows([(4, 1, 11.0), (4, 2, 13.0)]),
+        serial_verify=rows([(4, 1, 11.0), (4, 2, 11.6)]),
+        draft=rows([(4, 4, 10.0)]),
+        overlap_draft=rows([(4, 1, 10.0), (4, 2, 10.0)]),
+    ))
+
+    # Confidence gives +0.04 expected tokens per request for the 1st draft pos.
+    conf = [[0.04, 0.0, 0.0, 0.0] for _ in range(4)]
+
+    # Direct select without overhead_ms (old buggy behavior) cuts to K=0.
+    buggy = cost.select(conf, [5] * 4, 512, None, 1.0, objective="tbo_period")
+    assert buggy["keep"] == [1, 1, 1, 1]
+
+    s = TwoMicroBatchScheduler.__new__(TwoMicroBatchScheduler)
+    s.args = SimpleNamespace(block_size=5, auto_overlap_margin=1.0)
+    s.batches = [
+        dict(
+            ids=[0, 1, 2, 3],
+            prefix=[512] * 4,
+            output=[[1]] * 4,
+            packet=dict(counts=[4, 4, 4, 4]),
+        ),
+        None,
+    ]
+    s.members = {i: {"limit": 64} for i in range(4)}
+    s.cost = cost
+    s.cut_policy = "cut"
+    s.slo_max_tokens = s.slo_reserve_ratio = 0
+    s.slo_rescue_max = s.slo_rescue_extra = 1
+    s.online_calibrator = None
+    s.async_overlap = "off"
+
+    decision = s._make_cut_planner(0, None)({"confidence": conf})
+    assert decision["estimated_overhead_ms"] == pytest.approx(10.0)
+    assert decision["estimated_verify_ms"] == pytest.approx(11.6)
+    assert decision["estimated_period_ms"] == pytest.approx(21.6)
+    assert decision["keep"] == [2, 2, 2, 2]

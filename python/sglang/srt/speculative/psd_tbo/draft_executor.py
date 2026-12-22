@@ -1,12 +1,13 @@
 """Remote draft model executors for two-microbatch parallel block drafting."""
 
 import json
+import logging
+import math
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-from ..block_cut.frontier import lookup_head_ms, select_tbo_repair_budget
 from ..block_proposer import (
     BoundedTopKHead,
     IndependentBlockProposer,
@@ -20,6 +21,9 @@ from .executor_base import (
     load_checkpoint_tensor,
     resolve_checkpoint,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class RemoteDraftExecutor(NativeExecutor):
@@ -51,22 +55,22 @@ class RemoteDraftExecutor(NativeExecutor):
             enlarge_prefill_plan_workspace,
         )
 
-        self.sbo_spectre_draft = None
-        self.pre_draft = None
-        if getattr(args, "execution_mode", "psd_tbo") == "sbo_spectre":
-            from .sbo_spectre_draft import SboSpectreDraftRunner
+        self._fused_kv_helper = self._init_fused_kv_helper()
+        self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
+        mask_path = resolve_checkpoint(args.draft_model) / "mask_embedding.pt"
+        if mask_path.exists():
+            saved = torch.load(mask_path, map_location=self.device, weights_only=True)
+            if saved["mask_token_id"] != self.mask or saved.get("per_position"):
+                raise ValueError("unsupported trained mask embedding")
+            self.embedding[self.mask].copy_(saved["embedding"])
+        from .cuda_graph import (
+            BoundedDraftHead,
+            ContextKVGraphs,
+            DraftHead,
+            enlarge_prefill_plan_workspace,
+        )
 
-            # The ordinary draft graphs have a single bidirectional anchor.
-            # SBO-spectre captures its causal multi-anchor attention separately.
-            self.worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            _, proj_width = _fc_dims(self.model.fc)
-            self.context_graphs = (
-                ContextKVGraphs(self, feature_width=proj_width)
-                if self.graph_enabled
-                else None
-            )
-            self.sbo_spectre_draft = SboSpectreDraftRunner(self)
-            return
+        self._fused_kv_helper = self._init_fused_kv_helper()
         default_head = "fused" if args.execution_mode == "psd_tbo" else "torch"
         fused = getattr(args, "draft_head", default_head) == "fused"
         self.bounded_head = None
@@ -76,7 +80,6 @@ class RemoteDraftExecutor(NativeExecutor):
             # DFlash2: keep head outside backbone graph so SelectorBlockProposer
             # can run BoundedTopKHead (with lse_all) + ragged prefix selector walk
             # for both dense and bounded two-stage Draft-Cut modes.
-            self.model.lm_head = RemoteLMHead(self.head)
             self.draft_head = None
             self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
             self.dense_graph = self.runner.decode_cuda_graph_runner
@@ -139,18 +142,83 @@ class RemoteDraftExecutor(NativeExecutor):
                 window=self.window,
                 capabilities=self.capabilities,
             )
-        if args.execution_mode == "pre_draft":
-            from .sbo_spectre_draft import PreDraftRunner
 
-            self.pre_draft = PreDraftRunner(self, args.pre_draft_branch_grid)
+    def _init_fused_kv_helper(self):
+        """Initialize SGLang's native FusedKVMaterializeHelper when eligible."""
+        try:
+            from sglang.kernels.ops.speculative.fused_kv_materialize import (
+                FusedKVMaterializeHelper,
+            )
+            from sglang.srt.speculative.dflash_utils import (
+                can_dflash_use_fused_qkv_proj,
+            )
 
-    def materialize_context(self, features, positions, locations):
-        _, proj_width = _fc_dims(self.model.fc)
-        hidden = (
-            features
-            if features.shape[-1] == proj_width
-            else self.model.project_target_hidden(features)
-        )
+            layers = getattr(self.model, "layers", ())
+            disable_reason = None
+            if len(layers) == 0:
+                disable_reason = "no layers found"
+            elif not getattr(self.model, "supports_fused_context_kv", True):
+                disable_reason = "draft model does not support fused context KV"
+
+            if disable_reason is None:
+                for layer_idx, layer in enumerate(layers):
+                    attn = layer.self_attn
+                    eligible, reason = can_dflash_use_fused_qkv_proj(attn.qkv_proj)
+                    if not eligible:
+                        disable_reason = f"{reason}: layer={layer_idx}"
+                        break
+                    k_norm = getattr(attn, "k_norm", None)
+                    if (
+                        k_norm is None
+                        or getattr(k_norm, "weight", None) is None
+                        or getattr(k_norm, "variance_epsilon", None) is None
+                    ):
+                        disable_reason = f"missing k_norm: layer={layer_idx}"
+                        break
+                    k_scale = getattr(attn.attn, "k_scale", None)
+                    v_scale = getattr(attn.attn, "v_scale", None)
+                    if k_scale is not None and not math.isclose(float(k_scale), 1.0):
+                        disable_reason = (
+                            f"non-unit k_scale={k_scale}: layer={layer_idx}"
+                        )
+                        break
+                    if v_scale is not None and not math.isclose(float(v_scale), 1.0):
+                        disable_reason = (
+                            f"non-unit v_scale={v_scale}: layer={layer_idx}"
+                        )
+                        break
+                    if not bool(getattr(attn.rotary_emb, "is_neox_style", True)):
+                        disable_reason = f"non-neox RoPE: layer={layer_idx}"
+                        break
+
+            if disable_reason is not None:
+                logger.info("PSD DFlash fused KV materialization disabled: %s", disable_reason)
+                return None
+
+            first_attn = layers[0].self_attn
+            helper = FusedKVMaterializeHelper(
+                layers=layers,
+                rotary_emb=first_attn.rotary_emb,
+                num_kv_heads=first_attn.num_kv_heads,
+                head_dim=first_attn.head_dim,
+                device=self.device,
+                max_position_hint=int(self.capacity) + int(self.window),
+            )
+            logger.info(
+                "PSD DFlash fused KV materialization enabled: n_layers=%d, num_kv_heads=%d, head_dim=%d",
+                len(layers),
+                first_attn.num_kv_heads,
+                first_attn.head_dim,
+            )
+            return helper
+        except Exception as exc:
+            logger.warning(
+                "PSD DFlash fused KV initialization failed; falling back to sequential path: %s",
+                exc,
+            )
+            return None
+
+    def _materialize_context_sequential(self, hidden, positions, locations):
         for layer in self.model.layers:
             attn = layer.self_attn
             context = self.model.prepare_context_hidden_for_kv(layer, hidden)
@@ -165,14 +233,51 @@ class RemoteDraftExecutor(NativeExecutor):
                 attn.attn.v_scale,
             )
 
+    def materialize_context(self, features, positions, locations):
+        _, proj_width = _fc_dims(self.model.fc)
+        hidden = (
+            features
+            if features.shape[-1] == proj_width
+            else self.model.project_target_hidden(features)
+        )
+        helper = getattr(self, "_fused_kv_helper", None)
+        if helper is not None:
+            try:
+                token_to_kv_pool = self.runner.token_to_kv_pool
+                layers = self.model.layers
+
+                def _write_layer_kv(layer_idx, cache_k, cache_v):
+                    attn = layers[layer_idx].self_attn.attn
+                    token_to_kv_pool.set_kv_buffer(
+                        attn,
+                        locations,
+                        cache_k,
+                        cache_v,
+                        attn.k_scale,
+                        attn.v_scale,
+                    )
+
+                helper.materialize(
+                    ctx_hidden=hidden,
+                    positions=positions,
+                    write_layer_kv=_write_layer_kv,
+                )
+                return
+            except Exception as exc:
+                if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                    raise
+                logger.warning(
+                    "PSD DFlash fused KV materialization failed; falling back to sequential path: %s",
+                    exc,
+                )
+                self._fused_kv_helper = None
+        self._materialize_context_sequential(hidden, positions, locations)
+
     def __call__(self, message, values):
         if message["op"] == "reset":
             self.release(range(self.request_count))
             return {}, {}
-        sbo_spectre = getattr(self, "sbo_spectre_draft", None)
-        expected_op = "sbo_spectre_draft" if sbo_spectre is not None else "draft"
-        precompute = message["op"] == "pre_draft" and self.pre_draft is not None
-        if not precompute and message["op"] != expected_op:
+        if message["op"] != "draft":
             raise ValueError("unknown remote operation")
         ids, starts, counts = (
             message["request_ids"],
@@ -219,19 +324,6 @@ class RemoteDraftExecutor(NativeExecutor):
             self.materialize_context(features, positions, locations)
         else:
             self.context_graphs.run(features, positions, locations)
-        if sbo_spectre is not None:
-            return sbo_spectre(
-                ids,
-                prefix,
-                values["anchors"],
-                message["anchor_lens"],
-                bonus,
-                message["phase"],
-            )
-        if precompute:
-            return self.pre_draft(
-                ids, prefix, values["anchors"], message["branch_positions"], bonus
-            )
         sampling = message.get("sampling")
         wire_bin = bool(message.get("_wire_bin", False))
         if "draft_cut_budget" in message:
@@ -242,7 +334,7 @@ class RemoteDraftExecutor(NativeExecutor):
                 draft_cut_k=message.get("draft_cut_k"),
                 probe_limits=message.get("probe_limits"),
                 probe_history=message.get("probe_history"),
-                draft_cut_repair_ctx=message.get("draft_cut_repair_ctx"),
+                probe_priors=message.get("probe_priors"),
                 wire_bin=wire_bin,
                 sampling=sampling,
             )
@@ -257,8 +349,8 @@ class RemoteDraftExecutor(NativeExecutor):
 
     def propose(self, ids, prefix, bonus, *, model_gate=None, draft_cut_budget=None,
                 draft_cut_k=None, probe_limits=None, probe_history=None,
-                draft_cut_repair_ctx=None, wire_bin=False, sampling=None):
-        from ..dflash_draft_probe import lookup_head_ms, select_tbo_repair_budget
+                probe_priors=None,
+                wire_bin=False, sampling=None):
         from .cuda_graph import project_bounded_draft_cut
 
         batch = len(ids)
@@ -268,6 +360,7 @@ class RemoteDraftExecutor(NativeExecutor):
         )
         tokens[:, 0] = bonus
         pilot = repair = 0
+        priors_t = None
         if draft_cut_budget is not None:
             pilot, repair = draft_cut_budget
             if (
@@ -276,25 +369,22 @@ class RemoteDraftExecutor(NativeExecutor):
                 or len(probe_limits) != batch or len(probe_history) != batch
                 or any(type(n) is not int or not 0 <= n <= depth
                        for n in (*probe_limits, *probe_history))
+                or (
+                    probe_priors is not None
+                    and (
+                        len(probe_priors) != batch
+                        or any(not (0.0 < float(x) < 1.0) for x in probe_priors)
+                    )
+                )
             ):
                 raise ValueError("invalid per-request draft cut geometry")
-        same_step_ctx = (
-            draft_cut_repair_ctx
-            if (
-                isinstance(draft_cut_repair_ctx, dict)
-                and self.bounded_head is not None
-                and getattr(self.bounded_head, "head_ms", None)
-            )
-            else None
-        )
         sparse = (
             draft_cut_budget is not None
-            and self.bounded_head is not None and self.bounded_graph is not None
-            and (
-                (self.bounded_head.supports(pilot, 0) and pilot <= sum(probe_limits))
-                if same_step_ctx is not None
-                else (self.bounded_head.supports(pilot, repair) and pilot + repair <= sum(probe_limits))
-            )
+            and pilot > 0
+            and self.bounded_head is not None
+            and self.bounded_graph is not None
+            and self.bounded_head.supports(pilot, repair)
+            and pilot + repair <= sum(probe_limits)
         )
         if sparse and model_gate is not None:
             model_gate.include_vocab_output = True
@@ -310,6 +400,18 @@ class RemoteDraftExecutor(NativeExecutor):
                 cut_geometry = pin[:, :batch].to(self.device, non_blocking=True)
             else:
                 cut_geometry = torch.tensor((probe_limits, probe_history), device=self.device, dtype=torch.int64)
+            if probe_priors is not None:
+                if torch.device(self.device).type == "cuda":
+                    ppin = getattr(self, "_cut_priors_pin", None)
+                    if ppin is None or ppin.shape[0] < batch:
+                        ppin = torch.empty((max(batch, 128),), dtype=torch.float32, pin_memory=True)
+                        self._cut_priors_pin = ppin
+                    ppin.numpy()[:batch] = probe_priors
+                    priors_t = ppin[:batch].to(self.device, non_blocking=True)
+                else:
+                    priors_t = torch.tensor(probe_priors, device=self.device, dtype=torch.float32)
+            else:
+                priors_t = None
             self.runner.decode_cuda_graph_runner = self.bounded_graph
         try:
             out = self.forward(
@@ -343,7 +445,7 @@ class RemoteDraftExecutor(NativeExecutor):
                     budget=draft_cut_k,
                     pilot=pilot,
                     repair=repair,
-                    repair_ctx=same_step_ctx,
+                    priors=priors_t,
                     sampling=sampling,
                 )
                 repair = proposal.repair_rows_budget
@@ -351,16 +453,6 @@ class RemoteDraftExecutor(NativeExecutor):
                     model_gate.finish_vocab_output()
                 response["draft_candidate_limits"] = proposal.candidate_limits
                 response["confidence"] = proposal.confidence.cpu().tolist()
-                if proposal.swap_host is not None:
-                    response["draft_cut_swap_stats"] = dict(
-                        base_gain=proposal.swap_host[0],
-                        repair_demand=int(round(proposal.swap_host[1])),
-                        cum_gains=proposal.swap_host[2:],
-                    )
-                head_ms = selector_proposer.head_ms
-                if head_ms and not getattr(self, "_sent_head_ms", False):
-                    response["draft_head_ms"] = head_ms
-                    self._sent_head_ms = True
                 evaluated_rows = sum(proposal.candidate_limits)
                 repair_rows = proposal.repair_rows_executed
             else:
@@ -374,6 +466,10 @@ class RemoteDraftExecutor(NativeExecutor):
                 response["confidence"] = proposal.confidence.cpu().tolist()
                 if draft_cut_budget is not None:
                     response["draft_candidate_limits"] = proposal.candidate_limits
+            head_ms = selector_proposer.head_ms
+            if head_ms and not getattr(self, "_sent_head_ms", False):
+                response["draft_head_ms"] = head_ms
+                self._sent_head_ms = True
             if draft_cut_budget is not None:
                 dense_rows = reference_bs * depth
                 response["draft_cut_budget"] = [pilot, repair]
@@ -397,56 +493,12 @@ class RemoteDraftExecutor(NativeExecutor):
 
         if sparse:
             hidden = out.hidden_states[:batch * self.window].reshape(batch, self.window, -1)[:, 1:]
-            limits, history = cut_geometry.unbind()
-            cached_swap = {}
-            repair_selector = None
-            if same_step_ctx is not None:
-                head_ms_map = self.bounded_head.head_ms
-                buckets = getattr(self.bounded_head, "buckets", None)
-                max_dense = min(int(same_step_ctx.get("dense_rows", sum(probe_limits))), sum(probe_limits))
-                quantum = int(same_step_ctx.get("quantum", 32))
-
-                def _select_same_step_repair(base_gain_t, demand_t, sampled_t):
-                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t)).float()
-                    if torch.device(self.device).type == "cuda":
-                        sp = getattr(self, "_out_swap_pin", None)
-                        if sp is None or sp.shape[0] < swap_vec.numel():
-                            sp = torch.empty((max(swap_vec.numel(), 128),), dtype=torch.float32, pin_memory=True)
-                            self._out_swap_pin = sp
-                        sv = sp[:swap_vec.numel()]
-                        sv.copy_(swap_vec, non_blocking=True)
-                        torch.cuda.current_stream(self.device).synchronize()
-                        swap_host = sv.tolist()
-                    else:
-                        swap_host = swap_vec.cpu().tolist()
-                    cached_swap["host"] = swap_host
-                    chosen = select_tbo_repair_budget(
-                        swap_host[0],
-                        int(round(swap_host[1])),
-                        swap_host[2:],
-                        pilot_rows=pilot,
-                        dense_rows=max_dense,
-                        stage1_ms=float(same_step_ctx.get("stage1_ms", 0.0)),
-                        head_ms_fn=lambda r: lookup_head_ms(head_ms_map, r),
-                        peer_verify_ms=float(same_step_ctx.get("peer_verify_ms", 0.0)),
-                        aux_ms=float(same_step_ctx.get("aux_ms", 0.0)),
-                        quantum=quantum,
-                        supported_buckets=buckets,
-                    )
-                    if pilot + chosen > sum(probe_limits):
-                        chosen = 0
-                    cached_swap["repair"] = chosen
-                    return chosen
-
-                repair_selector = _select_same_step_repair
-
-            proposed, scores, lengths, repairs, swap_stats = project_bounded_draft_cut(
-                hidden, self.bounded_head.project, limits, history, draft_cut_k, pilot, repair,
-                return_swap_stats=True, repair_selector=repair_selector,
+            limits, _ = cut_geometry.unbind()
+            if priors_t is None:
+                priors_t = torch.full((batch,), 0.5, device=self.device, dtype=torch.float32)
+            proposed, scores, lengths, repairs = project_bounded_draft_cut(
+                hidden, self.bounded_head.project, limits, priors_t, draft_cut_k, pilot, repair,
             )
-            if "repair" in cached_swap:
-                repair = cached_swap["repair"]
-            base_gain_t, demand_t, sampled_t = swap_stats
             layout = torch.stack((lengths, repairs), dim=1)
             if model_gate is not None:
                 model_gate.finish_vocab_output()
@@ -471,15 +523,6 @@ class RemoteDraftExecutor(NativeExecutor):
                 conf_view.copy_(scores.float(), non_blocking=True)
                 lay_view.copy_(layout.to(torch.int32), non_blocking=True)
                 cand_view.copy_(tokens.to(torch.int32), non_blocking=True)
-                swap_cpu = None
-                if "host" not in cached_swap:
-                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t)).float()
-                    sp = getattr(self, "_out_swap_pin", None)
-                    if sp is None or sp.shape[0] < swap_vec.numel():
-                        sp = torch.empty((max(swap_vec.numel(), 128),), dtype=torch.float32, pin_memory=True)
-                        self._out_swap_pin = sp
-                    swap_cpu = sp[:swap_vec.numel()]
-                    swap_cpu.copy_(swap_vec, non_blocking=True)
                 torch.cuda.current_stream(self.device).synchronize()
                 lay_np = lay_view.numpy()
                 response["draft_candidate_limits"] = lay_np[:, 0].tolist()
@@ -489,26 +532,10 @@ class RemoteDraftExecutor(NativeExecutor):
                     "confidence": (conf_view.numpy().tobytes(), [batch, depth], "float32"),
                     "candidates": (cand_view.numpy().tobytes(), [batch, self.window], "int32"),
                 }
-                swap_host = cached_swap["host"] if "host" in cached_swap else swap_cpu.tolist()
-                response["draft_cut_swap_stats"] = dict(
-                    base_gain=swap_host[0],
-                    repair_demand=int(round(swap_host[1])),
-                    cum_gains=swap_host[2:],
-                )
             else:
                 rows = torch.cat((layout.to(scores.dtype), scores), dim=1).cpu().tolist()
-                if "host" in cached_swap:
-                    swap_host = cached_swap["host"]
-                else:
-                    swap_vec = torch.cat((base_gain_t.reshape(1), demand_t.float().reshape(1), sampled_t))
-                    swap_host = swap_vec.cpu().tolist()
                 response["draft_candidate_limits"] = [int(row[0]) for row in rows]
                 response["confidence"] = [row[2:] for row in rows]
-                response["draft_cut_swap_stats"] = dict(
-                    base_gain=swap_host[0],
-                    repair_demand=int(round(swap_host[1])),
-                    cum_gains=swap_host[2:],
-                )
                 evaluated_rows = sum(response["draft_candidate_limits"])
                 repair_rows = sum(int(row[1]) for row in rows)
         else:
@@ -557,227 +584,3 @@ class RemoteDraftExecutor(NativeExecutor):
         if "_bin_frames" in response and "candidates" in response["_bin_frames"]:
             return response, {}
         return response, {"candidates": tokens}
-
-
-class RemoteLMHead(torch.nn.Module):
-    """An unsharded target head with the native DSpark projection interface."""
-
-    def __init__(self, weight):
-        super().__init__()
-        self.weight = torch.nn.Parameter(weight, requires_grad=False)
-        self.org_vocab_size = int(weight.shape[0])
-        self.quant_method = None
-
-
-class DeepSpecDraftHead:
-    """Use the native proposal and conditional-confidence computation in PSD.
-
-    The query rows follow the checkpoint's sample_from_anchor convention;
-    candidates always contain the separate anchor followed by gamma drafts.
-    """
-
-    def __init__(self, model, window, max_batch, device, tp_sync):
-        from sglang.srt.speculative.dflash_dcut import MaxProbConfidence
-        from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
-            DsparkDraftSampler,
-        )
-
-        self.model, self.gamma = model, int(window) - 1
-        if self.gamma != int(model.gamma):
-            raise ValueError("PSD verify window must equal checkpoint block_size + 1")
-        self.query_token_num = self.gamma if model.sample_from_anchor else window
-        self.confidence_source = (
-            "logits_max_probability"
-            if model.is_independent_draft
-            else "learned_confidence_head"
-        )
-        if not model.is_independent_draft and model.confidence_head is None:
-            raise ValueError("PSD DSpark auto requires its learned confidence head")
-        self.logits_confidence = MaxProbConfidence()
-        self.sampler = DsparkDraftSampler(
-            model=model,
-            gamma=self.gamma,
-            max_bs=max_batch,
-            device=device,
-            tp_sync=tp_sync,
-            confidence_fn=self.compute_confidence,
-            folded_sampling=False,
-        )
-        self.proposed = self.sampler.out.view(max_batch, self.gamma)
-        self.confidence = self.sampler.confidence_out
-
-    def compute_confidence(
-        self,
-        *,
-        draft_hidden,
-        anchor_tokens,
-        draft_tokens,
-        confidence_tap=None,
-        base_logits=None,
-        temperatures=None,
-        greedy_mask=None,
-    ):
-        # PSD serves greedy requests; the shared sampler passes these optional
-        # sampling arguments even when folded_sampling is disabled.
-        del confidence_tap, temperatures, greedy_mask
-        if self.model.is_independent_draft:
-            if base_logits is None:
-                raise ValueError("DeepSpec DFlash confidence requires draft logits")
-            logits = base_logits.reshape(-1, base_logits.shape[-1])
-            return self.logits_confidence.finalize(
-                self.logits_confidence.local(None, logits), logits.shape[0]
-            ).view(-1, self.gamma)
-        from sglang.srt.speculative.dspark_components.dspark_planner import (
-            compute_confidence,
-        )
-
-        return compute_confidence(
-            draft_hidden=draft_hidden,
-            anchor_tokens=anchor_tokens,
-            draft_tokens=draft_tokens,
-            confidence_head=self.model.confidence_head,
-            markov_head=self.model.markov_head,
-            gamma=self.gamma,
-        )
-
-    def compute(self, hidden, input_ids):
-        self.sampler(hidden, input_ids)
-        batch = input_ids.numel() // self.query_token_num
-        return self.proposed[:batch], self.confidence[:batch]
-
-    def capture_hook(self, runner, out, forward_batch, num_tokens):
-        del runner, num_tokens
-        self.compute(out.hidden_states, forward_batch.input_ids)
-
-
-class RemoteDSparkDraftExecutor(RemoteDraftExecutor):
-    """Remote DeepSpec DFlash or DSpark, with the same proposal as native SD."""
-
-    def __init__(self, args):
-        # Skip the legacy DFlash initialization: its anchor row is input-only.
-        NativeExecutor.__init__(self, args, draft=True)
-        from sglang.srt.distributed.parallel_state import get_tp_group
-        from sglang.srt.speculative.dspark_components.dspark_config import (
-            parse_dspark_draft_config,
-            resolve_runtime_config,
-        )
-        from sglang.srt.speculative.spec_tp_sync import SpecTpSync
-
-        from .cuda_graph import ContextKVGraphs
-
-        self.model = self.runner.model
-        cfg = parse_dspark_draft_config(
-            draft_hf_config=self.runner.model_config.hf_config
-        )
-        if cfg.resolve_gamma() != self.window - 1:
-            raise ValueError("PSD verify window must equal checkpoint block_size + 1")
-        self.embedding = load_checkpoint_tensor(args.model, "model.embed_tokens.weight")
-        self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
-        runtime = resolve_runtime_config(
-            draft_hf_config=self.runner.model_config.hf_config,
-            speculative_num_draft_tokens=self.window,
-            target_vocab_size=int(self.embedding.shape[0]),
-        )
-        self.mask = runtime.mask_token_id
-        self.query_token_num = (
-            runtime.gamma if self.model.sample_from_anchor else self.window
-        )
-        self.model.set_block_size(self.query_token_num)
-        self.model.attach_shared_modules(
-            embed_tokens=torch.nn.Embedding.from_pretrained(
-                self.embedding, freeze=True
-            ),
-            lm_head=RemoteLMHead(self.head),
-        )
-        if self.tree_enabled:
-            from .tree_execution import DeepSpecTreeDraftHead
-
-            self.draft_head = DeepSpecTreeDraftHead(
-                self.model,
-                self.window,
-                args.microbatch,
-                self.device,
-                args,
-            )
-        else:
-            self.draft_head = DeepSpecDraftHead(
-                self.model,
-                self.window,
-                args.microbatch,
-                self.device,
-                SpecTpSync(get_tp_group()),
-            )
-        self.sbo_spectre_draft = None
-        if self.graph_enabled:
-            self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
-        self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
-        self.context_graphs = ContextKVGraphs(self) if self.graph_enabled else None
-        if self.tree_enabled:
-            self.draft_head.init_tree_graphs()
-        print(
-            json.dumps(
-                dict(
-                    remote_draft="deepspec",
-                    draft_model=args.draft_model,
-                    markov_rank=cfg.markov_rank,
-                    gamma=runtime.gamma,
-                    query_token_num=self.query_token_num,
-                    verify_window=self.window,
-                    confidence_source=self.draft_head.confidence_source,
-                )
-            ),
-            flush=True,
-        )
-
-    def materialize_context(self, features, positions, locations):
-        self.model.write_target_hidden_kv(
-            target_hidden=features,
-            pool=self.runner.token_to_kv_pool,
-            positions=positions,
-            cache_loc=locations,
-        )
-
-    def propose(self, ids, prefix, bonus):
-        query = torch.full(
-            (len(ids), self.query_token_num),
-            self.mask,
-            dtype=torch.int64,
-            device=self.device,
-        )
-        query[:, 0] = bonus
-        out = self.forward(
-            ids=ids,
-            starts=list(prefix),
-            counts=[self.query_token_num] * len(ids),
-            tokens=query.flatten(),
-            draft=True,
-        )
-        if self.tree_enabled:
-            from .tree_execution import tree_metadata
-
-            tree = self.draft_head.propose(
-                bonus,
-                None if self.last_graph else out.hidden_states,
-            )
-            metadata = tree_metadata(tree)
-            return dict(
-                tree=metadata,
-                confidence=metadata["survival"],
-                confidence_source=self.draft_head.confidence_source,
-            ), {"candidates": tree.tokens}
-        if self.last_graph:
-            proposed, scores = (
-                self.draft_head.proposed[: len(ids)],
-                self.draft_head.confidence[: len(ids)],
-            )
-        else:
-            proposed, scores = self.draft_head.compute(
-                out.hidden_states, query.flatten()
-            )
-        candidates = torch.cat((bonus[:, None], proposed), dim=1)
-        return dict(
-            confidence=scores.cpu().tolist(),
-            confidence_source=self.draft_head.confidence_source,
-        ), {"candidates": candidates}
-
-

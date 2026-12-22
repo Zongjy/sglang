@@ -27,7 +27,6 @@ class CostModel:
             )
         self.profile = profile
         self.scales = {}
-        self.head_fractions = {}
         self.aux_post_ms = 0.0
         self.draft_head_ms = {}
         grid = profile.get("verify_graph_tokens", [])
@@ -130,10 +129,40 @@ class CostModel:
         observed = min(previous * 2, max(previous / 2, observed))
         self.scales[key] = 0.9 * previous + 0.1 * observed
 
-    def head_fraction(self, batch_size, context):
-        return self.head_fractions.get(self.bucket("draft", batch_size, context), 0.5)
+    def predict_draft_plan(self, batch_size, context, length, plan, *, include_aux=False):
+        """Predict draft RPC latency for a discrete (pilot, repair) plan; (0, 0) is dense."""
+        dense = self.predict("draft", batch_size, context, length)
+        pilot, repair = int(plan[0]), int(plan[1])
+        if pilot <= 0 and repair <= 0:
+            ms = dense
+        else:
+            depth = max(1, int(self.profile.get("block_size", 16)) - 1)
+            dense_rows = max(1, int(batch_size) * depth)
+            if self.draft_head_ms:
+                dense_head = self.predict_head_ms(
+                    batch_size, context, length, dense_rows, dense_rows
+                )
+                proj_head = (
+                    self.predict_head_ms(batch_size, context, length, pilot, dense_rows)
+                    + (
+                        self.predict_head_ms(batch_size, context, length, repair, dense_rows)
+                        if repair > 0
+                        else 0.0
+                    )
+                )
+                ms = max(0.001, dense - dense_head + proj_head)
+            else:
+                r = min(1.0, max(0.0, (pilot + repair) / dense_rows))
+                ms = max(0.001, dense * (0.5 + 0.5 * r))
+        return ms + (self.aux_post_ms if include_aux else 0.0)
 
-    def predict_draft(self, batch_size, context, length, *, row_ratio=1.0, include_aux=False):
+    def predict_draft(
+        self, batch_size, context, length, *, row_ratio=1.0, draft_plan=None, include_aux=False
+    ):
+        if draft_plan is not None:
+            return self.predict_draft_plan(
+                batch_size, context, length, draft_plan, include_aux=include_aux
+            )
         dense = self.predict("draft", batch_size, context, length)
         r = min(1.0, max(0.0, float(row_ratio)))
         if r < 1.0:
@@ -146,25 +175,64 @@ class CostModel:
                 saved = max(0.0, dense_head - proj_head)
                 ms = max(0.001, dense - saved)
             else:
-                h = self.head_fraction(batch_size, context)
-                ms = max(0.001, dense * ((1.0 - h) + h * r))
+                ms = max(0.001, dense * (0.5 + 0.5 * r))
         else:
             ms = dense
         return ms + (self.aux_post_ms if include_aux else 0.0)
 
-    def observe_draft_cut(self, batch_size, context, length, row_ratio, milliseconds):
-        if not math.isfinite(milliseconds) or milliseconds <= 0:
-            raise ValueError("invalid measured cut-draft time")
-        r = float(row_ratio)
-        if not (0.0 < r < 0.98):
-            return
-        dense = self.predict("draft", batch_size, context, length)
-        if dense <= 0:
-            return
-        implied_h = min(0.65, max(0.0, (1.0 - milliseconds / dense) / (1.0 - r)))
-        key = self.bucket("draft", batch_size, context)
-        previous = self.head_fractions.get(key, 0.5)
-        self.head_fractions[key] = 0.85 * previous + 0.15 * implied_h
+    def verify_grid_costs(self, batch_size, context, legal_budget, *, paired=True):
+        """Return [(k_candidates, verify_ms, overlap_delta_ms), ...] for joint planning."""
+        bs = int(batch_size)
+        legal = max(0, int(legal_budget))
+        if bs <= 0 or legal <= 0:
+            return []
+        window = max(2, int(self.profile.get("block_size", 16)))
+        verify_kind = (
+            "serial_verify"
+            if (not paired) and bs <= self.max_profiled_batch("serial_verify")
+            else "verify"
+        )
+        reference_draft = (
+            self.predict("draft", bs, context, self.profile.get("overlap_committed", min(4, window)))
+            if paired
+            else 0.0
+        )
+        grid = self.profile.get("verify_graph_tokens", ())
+        result = []
+        seen_k = set()
+        if grid:
+            first = bisect_left(grid, bs)
+            last = bisect_left(grid, bs + legal)
+            end = min(len(grid) - 1, last)
+            for positions in grid[first:end + 1]:
+                k = min(legal, max(0, int(positions) - bs))
+                if k <= 0 or k in seen_k:
+                    continue
+                seen_k.add(k)
+                length = positions / bs
+                v_ms = float(self.predict(verify_kind, bs, context, length))
+                ov_delta = (
+                    max(0.0, float(self.predict("overlap_draft", bs, context, length)) - float(reference_draft))
+                    if paired
+                    else 0.0
+                )
+                result.append((k, v_ms, ov_delta))
+        if not result:
+            for length in range(2, window + 1):
+                k = min(legal, bs * (length - 1))
+                if k <= 0 or k in seen_k:
+                    continue
+                seen_k.add(k)
+                v_ms = float(self.predict(verify_kind, bs, context, length))
+                ov_delta = (
+                    max(0.0, float(self.predict("overlap_draft", bs, context, length)) - float(reference_draft))
+                    if paired
+                    else 0.0
+                )
+                result.append((k, v_ms, ov_delta))
+                if k >= legal:
+                    break
+        return result
 
     def observe_aux_post(self, milliseconds):
         if not math.isfinite(milliseconds) or milliseconds < 0:
@@ -187,46 +255,7 @@ class CostModel:
                 return self.draft_head_ms[keys[idx]]
             return self.draft_head_ms[keys[-1]]
         dense = self.predict("draft", batch_size, context, length)
-        h = self.head_fraction(batch_size, context)
-        return max(0.001, dense * h * (rows / max(1, dense_rows)))
-
-    def select_repair_budget(
-        self,
-        swap_stats,
-        *,
-        batch_size,
-        context,
-        committed,
-        pilot_rows,
-        dense_rows,
-        peer_verify_ms=0.0,
-        quantum=32,
-        include_aux=True,
-    ):
-        """Choose R* in {0, q, 2q, ...} maximizing (G_1 + Delta_G(R)) / T(R)."""
-        from ..block_cut.frontier import select_tbo_repair_budget
-
-        demand = int(swap_stats.get("repair_demand", 0))
-        cum_gains = swap_stats.get("cum_gains") or []
-        base_gain = float(swap_stats.get("base_gain", batch_size))
-        if demand <= 0 or not cum_gains or dense_rows <= pilot_rows:
-            return 0
-        aux = self.aux_post_ms if include_aux else 0.0
-        stage1_ms = self.predict_draft(
-            batch_size, context, committed, row_ratio=pilot_rows / dense_rows
-        )
-        return select_tbo_repair_budget(
-            base_gain,
-            demand,
-            cum_gains,
-            pilot_rows=pilot_rows,
-            dense_rows=dense_rows,
-            stage1_ms=stage1_ms,
-            head_ms_fn=lambda r: self.predict_head_ms(batch_size, context, committed, r, dense_rows),
-            peer_verify_ms=peer_verify_ms,
-            aux_ms=aux,
-            quantum=quantum,
-        )
+        return max(0.001, dense * 0.5 * (rows / max(1, dense_rows)))
 
     def outside_profile(self, kind, batch_size, context, length):
         return any(
@@ -236,7 +265,18 @@ class CostModel:
             )
         )
 
-    def _graph_costs(self, bs, context, legal_budget, peer, window, objective, base_draft):
+    def _graph_costs(
+        self,
+        bs,
+        context,
+        legal_budget,
+        peer,
+        window,
+        objective,
+        base_draft,
+        *,
+        verify_kind="verify",
+    ):
         grid = self.profile.get("verify_graph_tokens", ())
         if not grid:
             return {}
@@ -256,7 +296,7 @@ class CostModel:
                     base_draft, base_draft + self.predict("overlap_draft", bs, context, length)
                     - reference_draft,
                 )
-            costs[positions] = self.predict("verify", bs, context, length), draft_ms
+            costs[positions] = self.predict(verify_kind, bs, context, length), draft_ms
         return costs
 
     def select(
@@ -270,13 +310,8 @@ class CostModel:
         survival=None,
         objective="tbo_period",
         overhead_ms=0.0,
-        slo=None,
-        slo_max_tokens=0,
-        slo_reserve_ratio=0.02,
-        slo_rescue_max=8,
-        slo_rescue_extra=2,
-        cut_policy="cut-greedy",
         peer_draft_row_ratio=1.0,
+        peer_draft_plan=None,
         peer_aux_ms=0.0,
     ):
         """Maximize expected MAT/max(V,D) using TBO contention costs by default.
@@ -291,7 +326,6 @@ class CostModel:
         TBO's standard 'tbo_period' uses the SAME contention model but has
         no V>=D feasibility restriction.
         """
-        selection_started = time.perf_counter() if slo is not None else None
         bs = len(confidence)
         if (
             objective not in ("verify", "tbo_period", "period")
@@ -305,24 +339,35 @@ class CostModel:
             raise ValueError("invalid survival rows")
         if not bs or len(limits) != bs or any(n < 1 for n in limits):
             raise ValueError("invalid request lengths for auto")
-        if slo is not None and (len(slo) != bs or objective != "tbo_period"):
-            raise ValueError("SLO allocation requires matching chain TBO request states")
-        if slo is not None and cut_policy not in (
-                "cut-adaserve", "cut-greedy", "cut-feedback", "cut-goodput"):
-            raise ValueError("SLO allocation requires a SLO CUT policy")
         window = len(confidence[0]) + 1
         ranked = _rank_chain(confidence, limits, survival)
         base_draft = (
-            self.predict_draft(*peer, row_ratio=peer_draft_row_ratio) + peer_aux_ms
+            self.predict_draft(
+                *peer,
+                row_ratio=peer_draft_row_ratio,
+                draft_plan=peer_draft_plan,
+            ) + peer_aux_ms
             if peer is not None
             else 0.0
         )
+        verify_kind = (
+            "serial_verify"
+            if peer is None and bs <= self.max_profiled_batch("serial_verify")
+            else "verify"
+        )
         graph_costs = self._graph_costs(
-            bs, context, len(ranked), peer, window, objective, base_draft
+            bs,
+            context,
+            len(ranked),
+            peer,
+            window,
+            objective,
+            base_draft,
+            verify_kind=verify_kind,
         )
         if not graph_costs:
             verify_curve = [
-                (k, self.predict("verify", bs, context, k)) for k in range(1, window + 1)
+                (k, self.predict(verify_kind, bs, context, k)) for k in range(1, window + 1)
             ]
             reference_draft = self.predict(
                 "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
@@ -340,7 +385,6 @@ class CostModel:
             draft_curve = [(k, draft_cost(k)) for k in range(1, window + 1)]
         gains = _ranked_gains(ranked, bs)
         best, best_period = None, None
-        plans = [] if slo is not None and cut_policy == "cut-greedy" else None
 
         def period_cost(verify_ms, draft_ms):
             return max(verify_ms, draft_ms) + overhead_ms
@@ -358,7 +402,7 @@ class CostModel:
                 feasible=verify_ms >= margin * draft_ms,
             )
 
-        if graph_costs and objective == "tbo_period" and slo is None:
+        if graph_costs and objective == "tbo_period":
             periods = [
                 (min(len(ranked), executed - bs), period_cost(verify_ms, draft_ms))
                 for executed, (verify_ms, draft_ms) in graph_costs.items()
@@ -385,8 +429,6 @@ class CostModel:
                 c = candidate(
                     _earliest_tie(gains, bs, lo, hi, period), executed, verify_ms, draft_ms
                 )
-                if plans is not None:
-                    plans.append(c)
                 if (
                     best_period is None
                     or c["expected_mat"] / period
@@ -409,8 +451,6 @@ class CostModel:
                         else 0.0
                     )
                 c = candidate(index, executed, verify_ms, draft_ms)
-                if plans is not None:
-                    plans.append(c)
                 if c["feasible"] and (
                     best is None
                     or c["objective_mat_per_ms"] > best["objective_mat_per_ms"]
@@ -434,116 +474,6 @@ class CostModel:
                 else "feasible" if best is not None else "no_feasible_budget"
             )
         keep = _chain_keep(ranked, bs, selected["verify_positions"] - bs)
-        if slo is not None and cut_policy == "cut-adaserve":
-            from .slo_cut import allocate_adaserve
-
-            request_gains = [[0., 1.] for _ in range(bs)]
-            for negative, _, request in ranked:
-                request_gains[request].append(request_gains[request][-1] - negative)
-            keep = allocate_adaserve(
-                ranked, request_gains, slo, selected["verify_positions"],
-                selected["estimated_verify_ms"] + (time.perf_counter() - selection_started) * 1000,
-                slo_max_tokens,
-            )
-            # AdaServe can stop before spending B on very low-probability nodes.
-            # Charge the actual graph bucket, including padding, rather than the
-            # original throughput budget. These fields also drive online costs.
-            allocation_budget = selected["verify_positions"]
-            positions = sum(keep)
-            executed = self.executed_positions(positions)
-            verify_ms = self.predict("verify", bs, context, executed / bs)
-            draft_ms = draft_cost(executed / bs)
-            selected = candidate(positions - bs, executed, verify_ms, draft_ms)
-            selected["allocation_budget"] = allocation_budget
-            selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
-            selected["objective_mat_per_ms"] = selected["expected_mat"] / verify_ms
-            reason = "cut-adaserve"
-        elif (slo is not None and cut_policy == "cut-feedback"
-              and any(state is not None for state in slo)):
-            from .slo_cut import allocate_feedback
-
-            request_gains = [[0., 1.] for _ in range(bs)]
-            for negative, _, request in ranked:
-                request_gains[request].append(request_gains[request][-1] - negative)
-            planning_ms = (time.perf_counter() - selection_started) * 1000
-            keep, feedback = allocate_feedback(
-                request_gains, slo, keep,
-                selected["estimated_verify_ms"] + planning_ms,
-                selected["estimated_period_ms"],
-                2, slo_max_tokens,
-            )
-            selected["feedback"] = feedback
-            selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
-            selected["objective_mat_per_ms"] = selected["expected_mat"] / selected["estimated_verify_ms"]
-            reason = "cut-feedback"
-        elif (slo is not None and cut_policy == "cut-goodput"
-              and any(state is not None for state in slo)):
-            from .slo_cut import allocate_goodput
-
-            request_gains = [[0., 1.] for _ in range(bs)]
-            for negative, _, request in ranked:
-                request_gains[request].append(request_gains[request][-1] - negative)
-            planning_ms = (time.perf_counter() - selection_started) * 1000
-            keep, goodput = allocate_goodput(
-                request_gains, slo, keep,
-                selected["estimated_verify_ms"] + planning_ms,
-                selected["estimated_period_ms"],
-                2, slo_max_tokens,
-                reserve_ratio=slo_reserve_ratio,
-                max_rescue=slo_rescue_max,
-                max_extra=slo_rescue_extra,
-            )
-            selected["goodput"] = goodput
-            selected["expected_mat"] = sum(row[k] for row, k in zip(request_gains, keep)) / bs
-            selected["objective_mat_per_ms"] = selected["expected_mat"] / selected["estimated_verify_ms"]
-            reason = "cut-goodput"
-        elif slo is not None and any(state is not None for state in slo):
-            from .slo_cut import MAX_DONOR_LOSS, MAX_RATE_LOSS, allocate_greedy, requirements, score
-
-            request_gains = [[0., 1.] for _ in range(bs)]
-            for negative, _, request in ranked:
-                request_gains[request].append(request_gains[request][-1] - negative)
-            planning_ms = (time.perf_counter() - selection_started) * 1000
-            lanes = 2
-            targets, cycles = requirements(
-                request_gains, slo, selected["estimated_verify_ms"] + planning_ms,
-                selected["estimated_period_ms"], lanes,
-            )
-            reference_rates = [row[k] / cycle for row, k, cycle in zip(request_gains, keep, cycles)]
-            rate_floor = (1 - MAX_RATE_LOSS) * selected["expected_mat"] / selected["estimated_period_ms"]
-            eligible = [p for p in plans if p["expected_mat"] / p["estimated_period_ms"] >= rate_floor]
-            # Search actual execution buckets: throughput optimum, lowest delay,
-            # and most progress within the capacity bound. At most three plans.
-            candidates = {p["verify_positions"]: p for p in (
-                selected, min(eligible, key=lambda p: p["estimated_period_ms"]),
-                max(eligible, key=lambda p: p["expected_mat"]),
-            )}
-            rate = selected["expected_mat"] / selected["estimated_period_ms"]
-            best_score = (score(request_gains, slo, keep, targets) * rate, rate)
-            for plan in candidates.values():
-                initial = [1] * bs
-                for _, _, request in ranked[: plan["verify_positions"] - bs]:
-                    initial[request] += 1
-                targets, cycles = requirements(
-                    request_gains, slo, plan["estimated_verify_ms"] + planning_ms,
-                    plan["estimated_period_ms"], lanes,
-                )
-                revised, gain = allocate_greedy(
-                    request_gains, slo, initial, targets,
-                    rate_floor * bs * plan["estimated_period_ms"], slo_max_tokens,
-                )
-                if any(row[k] / cycle + 1e-10 < (1 - MAX_DONOR_LOSS) * reference
-                       for row, k, cycle, reference in zip(request_gains, revised, cycles, reference_rates)):
-                    continue
-                rate = gain / bs / plan["estimated_period_ms"]
-                candidate_score = (score(request_gains, slo, revised, targets) * rate, rate)
-                if (candidate_score[0] > best_score[0]
-                        or (candidate_score[0] == best_score[0]
-                            and candidate_score[1] > best_score[1] * (1 + 1e-12))):
-                    selected, keep, best_score = dict(plan), revised, candidate_score
-                    selected["expected_mat"] = gain / bs
-            selected["objective_mat_per_ms"] = selected["expected_mat"] / selected["estimated_verify_ms"]
-            reason = "cut-greedy"
         selected["keep"] = keep
         selected.update(
             reason=reason,
@@ -552,7 +482,7 @@ class CostModel:
             draft_outside_profile=peer is not None
             and self.outside_profile("draft", *peer),
             verify_outside_profile=self.outside_profile(
-                "verify", bs, context, selected["verify_graph_tokens"] / bs
+                verify_kind, bs, context, selected["verify_graph_tokens"] / bs
             ),
             candidate_count=len(ranked) + 1,
             objective=objective,

@@ -63,6 +63,7 @@ class LaunchSettings(msgspec.Struct, frozen=True, kw_only=True):
     draft_local_port: int | None = None
     mem_fraction_static: float | None = None
     chunked_prefill_size: int | None = None
+    min_free_slots_delay: int | None = None
     cuda_graph_bs_decode: tuple[int, ...] | None = None
     psd_target_mem_fraction_static: float | None = None
     psd_draft_mem_fraction_static: float | None = None
@@ -259,11 +260,6 @@ def _context_capacity(settings, method=None):
         raise ValueError("Prepare datasets to determine the full prompt capacity")
     window = method.draft_tokens if method and method.draft_tokens else settings.draft_tokens
     reserve = window + 256
-    if method and method.execution_mode == "pre_draft":
-        from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
-
-        grid = branch_grid(window, settings.pre_draft_branches)
-        reserve = max(reserve, window * (grid[-1] + 1))
     return prompt_capacity + max(settings.warmup_max_tokens, settings.max_tokens, probe) + reserve
 
 
@@ -304,6 +300,8 @@ def _server_command(method, settings, concurrency):
     ]
     if settings.fixed_batch:
         argv += ["--min-free-slots-delay", "1"]
+    elif settings.min_free_slots_delay is not None:
+        argv += ["--min-free-slots-delay", str(settings.min_free_slots_delay)]
     if settings.cuda_graph_bs_decode:
         max_bs = max(
             (int(method.args[i + 1]) for i in range(len(method.args) - 1)
@@ -467,6 +465,8 @@ def _worker_argv(role, endpoint, method, settings, concurrency, directory):
         argv += ["--prefill-token-budget", str(settings.psd_prefill_token_budget)]
     if settings.psd_pending_packet_mib is not None:
         argv += ["--pending-packet-mib", str(settings.psd_pending_packet_mib)]
+    if settings.min_free_slots_delay is not None:
+        argv += ["--min-free-slots-delay", str(settings.min_free_slots_delay)]
     profile = cost_profile_path(method, settings, concurrency)
     if role == "target" and profile is not None:
         argv += ["--cost-profile", str(profile)]

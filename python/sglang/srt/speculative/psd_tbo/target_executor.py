@@ -17,34 +17,171 @@ from .executor_base import (
 
 
 
+def _top_p_mask_1d_or_2d(probs: torch.Tensor, top_p: float) -> torch.Tensor:
+    sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
+    cumsum = sorted_probs.cumsum(dim=-1)
+    remove = (cumsum - sorted_probs) > float(top_p)
+    remove[..., 0] = False
+    keep_sorted = ~remove
+    mask = torch.zeros_like(keep_sorted)
+    mask.scatter_(-1, sorted_idx, keep_sorted)
+    return mask
+
+
 def _target_probs_row(logits_row: torch.Tensor, params) -> torch.Tensor:
-    """Compute filtered and renormalized target probabilities for one logits row."""
+    """Compute filtered and renormalized target probabilities matching native SGLang sampler semantics."""
     temperature, top_k, top_p, min_p = params
     scaled = logits_row.float() / max(float(temperature), 1e-5)
-    probs = torch.softmax(scaled, dim=-1)
-    vocab = probs.shape[-1]
-    if top_k is not None and 0 < int(top_k) < vocab:
-        k = int(top_k)
-        top_vals, top_idx = torch.topk(probs, k, dim=-1)
-        filtered = torch.zeros_like(probs)
-        filtered.scatter_(0, top_idx, top_vals)
-        probs = filtered
-    if top_p is not None and 0.0 < float(top_p) < 1.0:
-        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
-        cumsum = sorted_probs.cumsum(dim=-1)
-        remove = (cumsum - sorted_probs) > float(top_p)
-        remove[0] = False
-        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
-        probs = torch.zeros_like(probs).scatter_(0, sorted_idx, sorted_probs)
-    if min_p is not None and float(min_p) > 0.0:
-        threshold = float(min_p) * probs.amax()
-        probs = torch.where(probs >= threshold, probs, torch.zeros_like(probs))
-    total = probs.sum()
-    if total > 0:
-        probs = probs / total
-    else:
-        probs = torch.softmax(scaled, dim=-1)
-    return probs
+    raw = torch.softmax(scaled, dim=-1)
+    vocab = int(raw.shape[-1])
+    has_k = top_k is not None and 0 < int(top_k) < vocab
+    has_p = top_p is not None and 0.0 < float(top_p) < 1.0
+    has_mp = min_p is not None and float(min_p) > 0.0
+
+    if has_mp:
+        # Native sampler min-p order: top_k_renorm -> top_p_renorm -> min_p filter -> renorm.
+        probs = raw
+        if has_k:
+            k = int(top_k)
+            top_vals, top_idx = torch.topk(probs, k, dim=-1)
+            filtered = torch.zeros_like(probs).scatter_(-1, top_idx, top_vals)
+            probs = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+        if has_p:
+            tp_mask = _top_p_mask_1d_or_2d(probs, float(top_p))
+            filtered = probs.masked_fill(~tp_mask, 0.0)
+            probs = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+        thresh = float(min_p) * probs.amax(dim=-1, keepdim=True)
+        filtered = probs.masked_fill(probs < thresh, 0.0)
+        total = filtered.sum(dim=-1, keepdim=True)
+        return torch.where(total > 0, filtered / total.clamp_min(1e-30), raw)
+
+    if not has_k and not has_p:
+        return raw
+
+    # Native sampler non-min-p order: filter_apply_order="joint" on raw probabilities.
+    keep_mask = None
+    if has_k:
+        _, top_idx = torch.topk(raw, int(top_k), dim=-1)
+        keep_mask = torch.zeros(raw.shape, dtype=torch.bool, device=raw.device)
+        keep_mask.scatter_(-1, top_idx, True)
+    if has_p:
+        tp_mask = _top_p_mask_1d_or_2d(raw, float(top_p))
+        keep_mask = tp_mask if keep_mask is None else (keep_mask & tp_mask)
+
+    filtered = raw.masked_fill(~keep_mask, 0.0)
+    total = filtered.sum(dim=-1, keepdim=True)
+    return torch.where(total > 0, filtered / total.clamp_min(1e-30), raw)
+
+
+def _build_sampled_target_probs_cuda(
+    logits: torch.Tensor,
+    sampled_items: list[tuple[int, int, float, int, float, float]],
+) -> torch.Tensor:
+    """Batch-compute filtered target probability rows on CUDA via FlashInfer without torch.sort or syncs."""
+    from flashinfer.sampling import (
+        softmax,
+        top_k_renorm_probs,
+        top_p_renorm_probs,
+    )
+
+    vocab = int(logits.shape[-1])
+    device = logits.device
+    total_sampled_rows = sum(item[1] for item in sampled_items)
+
+    def _copy_host_vec(values, dtype):
+        host = torch.tensor(values, dtype=dtype, device="cpu", pin_memory=True)
+        return host.to(device, non_blocking=True)
+
+    def _row_param(values, counts, dtype):
+        if all(v == values[0] for v in values):
+            return values[0]
+        expanded = [v for v, c in zip(values, counts) for _ in range(c)]
+        return _copy_host_vec(expanded, dtype)
+
+    groups: dict[str, list[tuple[int, int, int, float, int, float, float]]] = {
+        "pure": [],
+        "joint": [],
+        "min_p": [],
+    }
+    prob_cursor = 0
+    for orig_start, count, temp, tk, tp, mp in sampled_items:
+        eff_k = min(tk, vocab) if tk > 0 else vocab
+        mode = "pure"
+        if mp > 0.0:
+            mode = "min_p"
+        elif eff_k < vocab or tp < 1.0:
+            mode = "joint"
+        groups[mode].append((orig_start, prob_cursor, count, temp, eff_k, tp, mp))
+        prob_cursor += count
+
+    out_probs = None
+    for mode, items in groups.items():
+        if not items:
+            continue
+        orig_starts, prob_starts, g_counts, temps, tks, tps, mps = zip(*items)
+        g_rows = sum(g_counts)
+        if g_rows == logits.shape[0] and orig_starts[0] == 0 and len(items) == 1:
+            selected = logits
+        elif (
+            g_rows == logits.shape[0]
+            and all(
+                orig_starts[j] == (0 if j == 0 else orig_starts[j - 1] + g_counts[j - 1])
+                for j in range(len(items))
+            )
+        ):
+            selected = logits
+        else:
+            src_rows = [
+                r
+                for s, c in zip(orig_starts, g_counts)
+                for r in range(s, s + c)
+            ]
+            selected = logits.index_select(0, _copy_host_vec(src_rows, torch.int64))
+
+        temp_arg = _row_param(temps, g_counts, torch.float32)
+        probs = softmax(selected, temperature=temp_arg)
+
+        if mode == "min_p":
+            if any(k < vocab for k in tks):
+                probs = top_k_renorm_probs(probs, _row_param(tks, g_counts, torch.int32))
+            if any(p < 1.0 for p in tps):
+                probs = top_p_renorm_probs(probs, _row_param(tps, g_counts, torch.float32))
+            mp_arg = _row_param(mps, g_counts, torch.float32)
+            mp_col = mp_arg.view(-1, 1) if isinstance(mp_arg, torch.Tensor) else float(mp_arg)
+            thresh = mp_col * probs.amax(dim=-1, keepdim=True)
+            probs = probs.masked_fill(probs < thresh, 0.0)
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+        elif mode == "joint":
+            has_any_k = any(k < vocab for k in tks)
+            has_any_p = any(p < 1.0 for p in tps)
+            if has_any_k and not has_any_p:
+                probs = top_k_renorm_probs(probs, _row_param(tks, g_counts, torch.int32))
+            elif has_any_p and not has_any_k:
+                probs = top_p_renorm_probs(probs, _row_param(tps, g_counts, torch.float32))
+            elif has_any_k and has_any_p:
+                tk_p = top_k_renorm_probs(probs, _row_param(tks, g_counts, torch.int32))
+                tp_p = top_p_renorm_probs(probs, _row_param(tps, g_counts, torch.float32))
+                joint = probs.masked_fill((tk_p <= 0.0) | (tp_p <= 0.0), 0.0)
+                probs = joint / joint.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+
+        if g_rows == total_sampled_rows and prob_starts[0] == 0 and all(
+            prob_starts[j] == (0 if j == 0 else prob_starts[j - 1] + g_counts[j - 1])
+            for j in range(len(items))
+        ):
+            return probs
+
+        if out_probs is None:
+            out_probs = torch.empty(
+                (total_sampled_rows, vocab), dtype=torch.float32, device=device
+            )
+        dst_rows = [
+            r
+            for ps, c in zip(prob_starts, g_counts)
+            for r in range(ps, ps + c)
+        ]
+        out_probs.index_copy_(0, _copy_host_vec(dst_rows, torch.int64), probs)
+
+    return out_probs
 
 
 def sparse_topk_rejection_accept(
@@ -62,9 +199,104 @@ def sparse_topk_rejection_accept(
     device = target_logits.device
     if total_rows != int(target_logits.shape[0]):
         raise ValueError("target_logits row count must match sum(keep)")
+    if total_rows == 0:
+        return torch.empty((0,), dtype=torch.int64, device=device)
     if generator is None:
         generator = torch.Generator(device=device).manual_seed(0x5053445F53504152)
 
+    sampled_items: list[tuple[int, int, float, int, float, float]] = []
+    req_indices_list: list[int] = []
+    out_offsets_list: list[int] = []
+    prob_offsets_list: list[int] = []
+    counts_list: list[int] = []
+    greedy_rows: list[int] = []
+
+    offset = 0
+    prob_offset = 0
+    for i, count in enumerate(keep):
+        c_int = int(count)
+        if c_int <= 0:
+            continue
+        params = sampling[i] if sampling and i < len(sampling) else None
+        is_greedy = (
+            params is None
+            or float(params[0]) <= 0.0
+            or (len(params) > 1 and int(params[1]) == 1)
+        )
+        if is_greedy:
+            greedy_rows.extend(range(offset, offset + c_int))
+        else:
+            temp = max(float(params[0]), 1e-5)
+            tk = int(params[1]) if len(params) > 1 and params[1] is not None else 0
+            tp = float(params[2]) if len(params) > 2 and params[2] is not None else 1.0
+            mp = float(params[3]) if len(params) > 3 and params[3] is not None else 0.0
+            sampled_items.append((offset, c_int, temp, tk, tp, mp))
+            req_indices_list.append(i)
+            out_offsets_list.append(offset)
+            prob_offsets_list.append(prob_offset)
+            counts_list.append(c_int)
+            prob_offset += c_int
+        offset += c_int
+
+    if not sampled_items:
+        return target_logits.argmax(dim=-1)
+
+    if target_logits.is_cuda:
+        from sglang.kernels.ops.speculative.dflash import (
+            ragged_sparse_topk_rejection_triton,
+        )
+
+        predictions = (
+            target_logits.argmax(dim=-1)
+            if greedy_rows
+            else torch.empty((total_rows,), dtype=torch.int64, device=device)
+        )
+        sampled_probs = _build_sampled_target_probs_cuda(target_logits, sampled_items)
+        n_sampled = len(req_indices_list)
+        window = int(candidates.shape[1])
+        coins = torch.rand(
+            (n_sampled, max(1, window)),
+            dtype=torch.float32,
+            device=device,
+            generator=generator,
+        )
+        meta_host = torch.tensor(
+            [req_indices_list, out_offsets_list, prob_offsets_list, counts_list],
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=True,
+        )
+        meta_dev = meta_host.to(device, non_blocking=True)
+        cand_dev = (
+            candidates
+            if candidates.device == device and candidates.dtype == torch.int64
+            else candidates.to(device=device, dtype=torch.int64)
+        )
+        cids_dev = (
+            candidate_ids
+            if candidate_ids.device == device and candidate_ids.dtype == torch.int64
+            else candidate_ids.to(device=device, dtype=torch.int64)
+        )
+        q_dev = (
+            q_rows
+            if q_rows.device == device and q_rows.dtype == torch.float32
+            else q_rows.to(device=device, dtype=torch.float32)
+        )
+        ragged_sparse_topk_rejection_triton(
+            predictions=predictions,
+            candidates=cand_dev,
+            sampled_probs=sampled_probs,
+            candidate_ids=cids_dev,
+            q_rows=q_dev,
+            coins=coins,
+            req_indices=meta_dev[0],
+            out_offsets=meta_dev[1],
+            prob_offsets=meta_dev[2],
+            counts=meta_dev[3],
+        )
+        return predictions
+
+    # CPU fallback (used in CPU unit tests)
     predictions = torch.empty((total_rows,), dtype=torch.int64, device=device)
     cand_dev = candidates.to(device=device, dtype=torch.int64)
     cids_dev = candidate_ids.to(device=device, dtype=torch.int64)
@@ -72,7 +304,7 @@ def sparse_topk_rejection_accept(
 
     offset = 0
     for i, count in enumerate(keep):
-        params = sampling[i] if i < len(sampling) else None
+        params = sampling[i] if sampling and i < len(sampling) else None
         is_greedy = (
             params is None
             or float(params[0]) <= 0.0
@@ -134,7 +366,6 @@ def sparse_topk_rejection_accept(
         offset += count
 
     return predictions
-
 
 class TargetExecutor(NativeExecutor):
     def __init__(self, args, rank):
@@ -335,24 +566,29 @@ class TargetExecutor(NativeExecutor):
         return predictions
 
     def prefill(self, ids, prompts, *, sampling=None):
-        self.release(ids)
-        counts = [len(p) for p in prompts]
+        return self.prefill_chunks(ids, prompts, [0] * len(ids), sampling=sampling)
+
+    def prefill_chunks(
+        self, ids, prompts, starts, *, sampling=None, previous=None, unfinished=None
+    ):
+        """Retain target KV and projected features until the final prompt chunk.
+
+        Only row zero can continue a prompt. Only the final row can be
+        incomplete. Intermediate chunks must not sample, emit or reach draft.
+        """
+        fresh = [slot for slot, start in zip(ids, starts) if start == 0]
+        if fresh:
+            self.release(fresh)
+        pieces = [p[start:] if start else p for p, start in zip(prompts, starts)]
+        counts = [len(piece) for piece in pieces]
         tokens = torch.tensor(
-            [t for p in prompts for t in p], device=self.device, dtype=torch.int64
+            [t for piece in pieces for t in piece], device=self.device, dtype=torch.int64
         )
         out = self.forward(
-            ids=ids, starts=[0] * len(ids), counts=counts, tokens=tokens, prefill=True
+            ids=ids, starts=starts, counts=counts, tokens=tokens, prefill=True
         )
-        bonus = self._sample_predictions(
-            out.next_token_logits, sampling, [1] * len(ids) if sampling else None
-        )
-        if bonus.numel() != len(ids) or (
-            getattr(self, "capture_target_features", True) and out.hidden_states is None
-        ):
-            raise RuntimeError(
-                "target prefill did not return full context features and bonus tokens"
-            )
-        packet = dict(op="draft", request_ids=ids, starts=[0] * len(ids), counts=counts)
+        if getattr(self, "capture_target_features", True) and out.hidden_states is None:
+            raise RuntimeError("target prefill did not return full context features")
         features = (
             out.hidden_states.contiguous()
             if out.hidden_states is not None
@@ -361,6 +597,28 @@ class TargetExecutor(NativeExecutor):
         projector = getattr(self, "feature_projector", None)
         if projector is not None and features.numel() > 0:
             features = projector(features)
+        complete = len(ids) - int(unfinished is not None)
+        if unfinished is not None:
+            split = sum(counts[:-1])
+            unfinished.features.append(features[split:].clone())
+            if not complete:
+                return None
+            features = features[:split]
+            tokens = tokens[:split]
+        if previous is not None:
+            features = torch.cat([*previous.features, features])
+            if self.capabilities.is_ar_draft:
+                prefix = tokens.new_tensor(prompts[0][:starts[0]])
+                tokens = torch.cat([prefix, tokens])
+        ids = ids[:complete]
+        counts = [len(p) for p in prompts[:complete]]
+        sampling = sampling[:complete] if sampling else None
+        bonus = self._sample_predictions(
+            out.next_token_logits[:complete], sampling, [1] * complete if sampling else None
+        )
+        if bonus.numel() != complete or features.shape[0] != sum(counts):
+            raise RuntimeError("incomplete target prefill output")
+        packet = dict(op="draft", request_ids=ids, starts=[0] * complete, counts=counts)
         return dict(
             ids=ids,
             prefix=counts,
@@ -418,13 +676,6 @@ class TargetExecutor(NativeExecutor):
     def verify(self, lane, keep, candidates, tree_metadata=None, *, lane_index=None,
                prepared=None, model_gate=None, after_launch=None,
                sparse_proposal=None, has_sparse_proposal=False):
-        if self.tree_enabled:
-            from .tree_execution import verify_tree
-
-            if tree_metadata is None:
-                raise ValueError("tree verify requires proposal topology metadata")
-            return verify_tree(self, lane, keep, candidates, tree_metadata)
-
         keep = self._clip_keep(lane, keep, candidates)
         start_ns = time.monotonic_ns()
         workspace = self.verify_workspace if lane_index is None else self.lane_workspaces[lane_index]

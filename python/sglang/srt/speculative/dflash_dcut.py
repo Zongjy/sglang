@@ -9,6 +9,7 @@ requested budget.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import logging
 import math
 from typing import Protocol
@@ -323,9 +324,70 @@ class DFlashDcutPlanner:
         grid = ragged_capture_num_tokens(model_runner=model_runner)
         return min(self._budget_from_staged(grid), bs * (self.window - 1))
 
+    def _select_budget_exact_device(
+        self, confidence, *, bs, draft_bs, grid, projected_lens=None, head_delta_ms=0.0
+    ):
+        """Select K <= projected_total maximizing expected_mat(K) / (t_d(P,R) + t_v(K))."""
+        device = confidence.device
+        depth = self.window - 1
+        survival = compute_sort_survival(confidence)
+        if projected_lens is not None:
+            depths = torch.arange(depth, device=device)
+            valid_mask = depths[None, :] < projected_lens[:, None]
+            survival = survival.masked_fill(~valid_mask, -torch.inf)
+            max_valid_k_t = valid_mask.sum()
+        else:
+            max_valid_k_t = None
+        n_cand = draft_bs * depth
+        if n_cand <= 0:
+            return 0, survival
+        vals = survival.reshape(-1).sort(descending=True).values
+        cum = vals.masked_fill(~torch.isfinite(vals), 0.0).clamp_min(0.0).cumsum(0)
+        sps_table = self._cost_table_for_graph(bs, grid, draft_bs)
+        cand_k: list[int] = []
+        cand_ms: list[float] = []
+        delta_ms = float(head_delta_ms)
+        if grid:
+            first = bisect_left(grid, bs)
+            last = min(len(grid) - 1, bisect_left(grid, bs + n_cand))
+            seen: set[int] = set()
+            if first < len(grid):
+                for total in grid[first : last + 1]:
+                    k = min(n_cand, max(0, int(total) - bs))
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    sps = float(sps_table.lookup(bs + k))
+                    if sps <= 0.0:
+                        continue
+                    cand_k.append(k)
+                    cand_ms.append(max(0.001, (1000.0 / sps) + delta_ms))
+        if not cand_k:
+            for k in range(0, n_cand + 1):
+                if isinstance(sps_table, SpsAdditiveCostTable):
+                    sec = float(sps_table.step_time(num_reqs=bs, budget=k))
+                    ms = max(0.001, 1000.0 * sec + delta_ms)
+                else:
+                    sps = float(sps_table.lookup(bs + k))
+                    ms = max(0.001, (1000.0 / sps) + delta_ms) if sps > 0.0 else float("inf")
+                cand_k.append(k)
+                cand_ms.append(ms)
+        cand_k_t = torch.tensor(cand_k, dtype=torch.long, device=device)
+        cand_ms_t = torch.tensor(cand_ms, dtype=torch.float32, device=device)
+        eff_k_t = torch.minimum(cand_k_t, max_valid_k_t) if max_valid_k_t is not None else cand_k_t
+        gain = torch.where(
+            eff_k_t > 0,
+            cum.index_select(0, (eff_k_t - 1).clamp_min(0)),
+            torch.zeros(len(cand_k), dtype=cum.dtype, device=device),
+        )
+        best_idx = ((float(bs) + gain) / cand_ms_t).argmax()
+        budget = int(eff_k_t.index_select(0, best_idx).item())
+        return budget, survival
+
     def plan(
         self, *, confidence, model_runner, batch_size=None, staged_budget=None,
         projected_lens=None, staging_confidence=None,
+        exact_budget=False, head_delta_ms=0.0,
     ):
         # Confidence contains only the selected prefix; AR rows never participate
         # in the top-k, even when all candidate probabilities underflow to zero.
@@ -334,12 +396,22 @@ class DFlashDcutPlanner:
         if not 0 <= draft_bs <= bs or confidence.shape[1] != self.window - 1:
             raise ValueError("Invalid D-Cut confidence shape or full batch size")
         grid = ragged_capture_num_tokens(model_runner=model_runner)
+        precomputed_survival = None
         if draft_bs == 0:
             budget = 0
         elif self.forced_budget_frac is not None:
             # Native SPS profiling pins the extra-token budget independently of
             # predictions, then measures this same compact verify/commit path.
             budget = int(self.forced_budget_frac * draft_bs * (self.window - 1))
+        elif exact_budget:
+            budget, precomputed_survival = self._select_budget_exact_device(
+                confidence,
+                bs=bs,
+                draft_bs=draft_bs,
+                grid=grid,
+                projected_lens=projected_lens,
+                head_delta_ms=head_delta_ms,
+            )
         else:
             # Token ids are chosen with this step's confidence either way.
             # Only the budget integer lags, and only while the batch size stays
@@ -365,7 +437,11 @@ class DFlashDcutPlanner:
         # Use the deterministic reference scheduler; it keeps ties prefix-closed
         # and all TP ranks choose the same lengths, including underflow ties.
         lens = torch.ones(bs, dtype=torch.int32, device=confidence.device)
-        if draft_bs and projected_lens is None:
+        if draft_bs and precomputed_survival is not None:
+            lens[:draft_bs] = schedule_verify_lens_topk_from_survival(
+                survival_probs=precomputed_survival, budget=budget, cfg=self.cfg,
+            )
+        elif draft_bs and projected_lens is None:
             lens[:draft_bs] = ScheduleVerifyLensTopk.torch(
                 confidence=confidence, budget=budget, cfg=self.cfg
             )

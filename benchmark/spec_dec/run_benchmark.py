@@ -298,6 +298,8 @@ def parse_args(argv=None, *, allow_unknown=False):
                         help="PSD prefill batch token budget (default 8192); one prompt may exceed it")
     limits.add_argument("--psd-pending-packet-mib", type=int,
                         help="PSD buffered features per lane in MiB (default 1024); flush before growing past it")
+    limits.add_argument("--min-free-slots-delay", type=int,
+                        help="Min free running-request slots before admitting fresh prefill (unset uses engine default)")
     limits.add_argument("--startup-timeout", type=int, default=600)
     limits.add_argument("--case-timeout", type=int, default=3600)
     limits.add_argument("--request-timeout-s", type=float, default=1800)
@@ -312,10 +314,7 @@ def parse_args(argv=None, *, allow_unknown=False):
     )
     limits.add_argument("--auto-profile-samples", type=int, default=3)
     limits.add_argument("--auto-overlap-margin", type=float, default=1.0)
-    from sglang.srt.speculative.psd_tbo.pre_draft_budget import parse_branch_setting
-
-    limits.add_argument("--pre-draft-branches", type=parse_branch_setting, default="auto",
-                        help="auto fits the most branches into verify time; an integer fixes the count")
+    limits.add_argument("--pre-draft-branches", default="auto", help=argparse.SUPPRESS)
     limits.add_argument("--sbo-spectre-retry-fail-ratio", default="auto")
     limits.add_argument("--sbo-spectre-retry-min-count", type=int, default=4)
     limits.add_argument(
@@ -403,13 +402,6 @@ def parse_args(argv=None, *, allow_unknown=False):
         parser.error("--temperature must be finite and nonnegative")
     if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
-    if any(name in ("pre_draft", "pre_draft+verify-cut") for name in args.methods):
-        from sglang.srt.speculative.psd_tbo.pre_draft_budget import branch_grid
-
-        try:
-            branch_grid(args.dflash_draft_tokens, args.pre_draft_branches)
-        except ValueError as exc:
-            parser.error(str(exc))
     if args.warmup_requests < 0 or args.warmup_concurrency < 0 or args.warmup_max_tokens < 1:
         parser.error("warmup requests/concurrency must be nonnegative and tokens positive")
     if not args.concurrency or any(c < 1 for c in args.concurrency):
@@ -425,6 +417,8 @@ def parse_args(argv=None, *, allow_unknown=False):
         parser.error("PSD prefill token budget must be positive")
     if args.psd_pending_packet_mib is not None and not 1 <= args.psd_pending_packet_mib <= 1024:
         parser.error("PSD pending packet budget must be in [1, 1024] MiB")
+    if args.min_free_slots_delay is not None and args.min_free_slots_delay < 1:
+        parser.error("--min-free-slots-delay must be >= 1")
     for name in ("mem_fraction_static", "psd_target_mem_fraction_static", "psd_draft_mem_fraction_static"):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or not 0 < value < 1):
@@ -548,6 +542,7 @@ def launcher_for(args, options):
         draft_local_port=args.draft_local_port,
         mem_fraction_static=args.mem_fraction_static,
         chunked_prefill_size=args.chunked_prefill_size,
+        min_free_slots_delay=args.min_free_slots_delay,
         cuda_graph_bs_decode=tuple(int(x) for x in str(args.cuda_graph_bs_decode).replace(' ', ',').split(',') if x.strip()) if args.cuda_graph_bs_decode else None,
         psd_target_mem_fraction_static=args.psd_target_mem_fraction_static,
         psd_draft_mem_fraction_static=args.psd_draft_mem_fraction_static,
@@ -968,14 +963,11 @@ def profile_psd(args, *, reuse):
 def profile_command(config, argv):
     benchmark, options = config.get("benchmark", {}), dict(config.get("profile", {}))
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--kind", choices=("all", "chain", "tbo", "tree"),
+    parser.add_argument("--kind", choices=("all", "chain", "tbo"),
                         default=options.pop("kind", "chain"))
     parser.add_argument("--reuse", action=argparse.BooleanOptionalAction,
                         default=options.pop("reuse", False))
     selected, remaining = parser.parse_known_args(argv)
-    if selected.kind == "tree":
-        from profile_block_tree import main as profile
-        return profile(remaining)
     from profile_dspark_sps import main as profile_native
     shared_keys = ("target-model", "gpus", "temperature", "top-p", "gdn-replayssm",
                    "mem-fraction-static", "chunked-prefill-size", "cuda-graph-bs-decode", "hf-hub-offline", "startup-timeout", "case-timeout")
@@ -1016,15 +1008,6 @@ def profile_command(config, argv):
 
 def execute(args, *, legacy=False):
     methods = sweep.methods(args.methods, method_options(args), selected_labels=args.method_labels)
-    if args.workload == "adaserve":
-        from adaserve import run as run_adaserve
-        status = 0
-        base = args.output_root or sweep.default_root(args.target_model)
-        for repeat in range(1, args.repeats + 1):
-            item = copy.copy(args)
-            item.output_root = base if legacy and args.repeats == 1 else base / f"r{repeat}" / args.repeat_subdir
-            status = max(status, run_adaserve(item, methods))
-        return status
     check_profiles(args, methods)
     run = build_run(args)
     manifest_path = run.root / "experiment.json"

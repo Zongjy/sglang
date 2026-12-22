@@ -123,8 +123,8 @@ class Frontend:
 
         @app.post("/reset_metrics")
         async def reset_metrics():
-            if self.args.execution_mode not in ("psd_tbo", "pre_draft"):
-                raise HTTPException(400, "metrics reset requires psd_tbo or pre_draft")
+            if self.args.execution_mode != "psd_tbo":
+                raise HTTPException(400, "metrics reset requires psd_tbo")
             return await request_metrics("reset_metrics")
 
         @app.post("/generate")
@@ -155,7 +155,6 @@ class Frontend:
             if sampling is not None and (
                 self.args.execution_mode != "psd_tbo"
                 or not draft_capabilities(self.args).is_dflash_family
-                or self.args.tree_budget
             ):
                 raise HTTPException(400, "random sampling requires chain DFlash TBO")
             tokens = await asyncio.to_thread(
@@ -165,16 +164,7 @@ class Frontend:
                 not tokens
                 or len(tokens)
                 + limit
-                + max(
-                    self.args.block_size,
-                    getattr(self.args, "tree_budget", 0),
-                    getattr(self.args, "pre_draft_query_width", 0),
-                )
-                + (
-                    self.args.block_size
-                    if self.args.execution_mode == "sbo_spectre"
-                    else 0
-                )
+                + self.args.block_size
                 > self.args.context_capacity
             ):
                 raise HTTPException(400, "request exceeds context capacity")

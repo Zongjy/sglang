@@ -30,9 +30,9 @@ dflash-draft-tokens = 10
 psd-dflash-backend = "dflash"
 psd-draft-head = "torch"
 psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
-output-root = "results/llama3.1-8b_a10_tcp_261209"
-dflash-sps-table = "results/llama3.1-8b_a10_tcp_261209/cost/dflash.json"
-psd-cost-profile = "results/llama3.1-8b_a10_tcp_261209/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+output-root = "results/llama3.1-8b_a10_tcp"
+dflash-sps-table = "results/llama3.1-8b_a10_tcp/cost/dflash.json"
+psd-cost-profile = "results/llama3.1-8b_a10_tcp/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
 
 gpus = "0,1"
 psd-gpus = "0,1"

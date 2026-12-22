@@ -205,14 +205,12 @@ class NativeExecutor:
             "disable_draft_cuda_graph" if draft else "disable_target_cuda_graph",
             False,
         )
-        self.tree_enabled = bool(getattr(args, "tree_budget", 0))
+        self.tree_enabled = False
         self.last_graph = False
         self.last_graph_tokens = 0
         # Remote PSD uses compact causal verification with pruning off or auto.
         os.environ["SGLANG_RAGGED_VERIFY_MODE"] = "compact"
-        self.window = (
-            args.tree_budget if self.tree_enabled and not draft else args.block_size
-        )
+        self.window = args.block_size
         self.device = torch.device("cuda", rank)
         torch.cuda.set_device(self.device)
         self.kv_offload = None
@@ -287,8 +285,6 @@ class NativeExecutor:
             draft_attention_backend="flashinfer" if draft else None,
         )
         self.runner = self.worker.model_runner
-        if self.tree_enabled and not draft:
-            self.runner.tree_verify_budget = int(args.tree_budget)
         if not draft:
             # Native SD budgets reserve both models on the target's device.
             # This target has no colocated drafter. Keep its feature-capture
@@ -536,10 +532,6 @@ class NativeExecutor:
 
         rows, positions, locations = self.geometry(ids, starts, counts)
         custom_mask = None
-        if tree is not None:
-            from .tree_execution import tree_attention_geometry
-
-            custom_mask, positions = tree_attention_geometry(tree, starts, counts)
         seq = [s + n for s, n in zip(starts, counts)] if prefill else starts
         # DFlash's uniform FlashInfer graph planner consumes final KV lengths
         # on the host, while generate_attn_arg_prefill adds the window to the

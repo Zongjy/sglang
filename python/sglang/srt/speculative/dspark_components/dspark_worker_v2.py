@@ -54,10 +54,6 @@ from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
-from sglang.srt.speculative.dspark_components.dspark_observability import (
-    DsparkStepObservers,
-    InfoSegment,
-)
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkVerifyPlanner,
     alloc_verify_window,
@@ -314,9 +310,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._probe_counts = None
         self._probe_previous = None
         self._probe_graphs = None
+        self._joint_budget_allocator = None
+        self._probe_acc = None
+        self._probe_rej = None
+        self._probe_slot_rid = {}
+        self._probe_slot_has_hist = set()
         self._probe_enabled = get_spec().speculative_dflash_draft_cut == "on"
         if self._probe_enabled:
             from ..dflash_draft_probe import empty_counts
+            from ..psd_tbo.draft_cut import JointBudgetAllocator
             if (not self._verify_planner.uses_dflash_dcut or self.ps.tp_size not in (1, 2)
                     or get_spec().speculative_dflash_verify_cut_online_calibration
                     or get_spec().speculative_verify_cut_metrics or self._tree_decoder is not None):
@@ -326,6 +328,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._probe_counts = empty_counts()
             self._probe_actions = {}
             self._probe_includes_warmup = True
+            self._joint_budget_allocator = JointBudgetAllocator(
+                self.verify_num_draft_tokens, row_quantum=16, rho=0.9
+            )
         self._verify_epilogue = None
         if (
             self._verify_planner.is_compact_mode
@@ -390,15 +395,6 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._forced_budget_frac: Optional[float] = None
         self._need_mamba_verify_commit = False
-
-        self._observers = DsparkStepObservers(
-            planner=self._verify_planner,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            tp_rank=self.ps.tp_rank,
-            device=self.device,
-            simulate_acc_len=self._simulate_acc_len,
-        )
 
         if self._is_pd_prefill and not self._draft_is_moe:
             self.draft_model.prune_to_ctx_kv_injection()
@@ -503,10 +499,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 from ..dflash_probe_graph import DFlashProbeGraphs
 
                 tiers = get_exec().graph.cuda_graph_config.decode.bs
+                max_probe_rows = max(tiers) * self.gamma
+                probe_caps = [bs * self.verify_num_draft_tokens for bs in tiers] + [
+                    c for c in (384, 640, 1280) if c < max_probe_rows
+                ]
                 try:
                     self._probe_graphs = DFlashProbeGraphs(
                         self.draft_model, max(tiers), self.gamma,
-                        [bs * self.verify_num_draft_tokens for bs in tiers],
+                        probe_caps,
                         self.draft_model_runner.model_config.hidden_size,
                         self.draft_model_runner.dtype, self.device, tp_size=self.ps.tp_size,
                     )
@@ -593,10 +593,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         }
 
     def dump_info_records(self) -> Optional[dict]:
-        return self._observers.dump_info_records()
+        return None
 
     def clear_info_records(self) -> None:
-        self._observers.clear_info_records()
+        pass
 
     def validate_tree_profile_case(self, config) -> None:
         if self._tree_decoder is None:
@@ -608,10 +608,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._tree_decoder.set_profile_case(config)
 
     def block_accept_estimate_log_suffix(self) -> Optional[str]:
-        return self._observers.block_accept_estimate_log_suffix()
+        return None
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
-        self._observers.note_request_finished(rid=rid, natural_stop=natural_stop)
+        pass
 
     def forward_batch_generation(
         self,
@@ -621,7 +621,6 @@ class DSparkWorkerV2(BaseSpecWorker):
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._verify_planner.note_non_decode_step()
-            self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish)
 
         return self._forward_decode(batch, on_publish, grammar_barrier)
@@ -775,7 +774,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
         if batch.forward_mode.is_idle():
-            self._observers.note_idle_decode_step()
             if get_parallel().enable_dp_attention:
                 if self._draft_is_moe:
                     self._proposer.run_idle_participation(batch)
@@ -790,8 +788,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         bs = len(batch.seq_lens)
         device = self.device
         prefix_lens = batch.seq_lens
-
-        self._observers.begin_step()
 
         target_model = self.target_worker.model_runner.model
         verify_window = alloc_verify_window(
@@ -821,19 +817,43 @@ class DSparkWorkerV2(BaseSpecWorker):
         staged_dcut_budget = None
         dcut_projected_lens = None
         dcut_staging_confidence = None
+        dcut_head_delta_ms = 0.0
         probe = None
+        probe_slots = None
         if (
             self._probe_enabled
             and self._verify_planner._dcut_planner.forced_budget_frac is None
             and (sampling_info is None or sampling_info.is_all_greedy)
         ):
-            from ..dflash_draft_probe import (
-                impute_tail_confidence,
-                project_bounded_boundaries,
-            )
+            from ..dflash_draft_probe import empty_counts
+            from ..dflash_probe_graph import NativeSerialCostAdapter
             from ..draft_distribution_confidence import max_probability
 
             rids = [req.rid for req in batch.reqs]
+            if getattr(batch, "req_pool_indices_cpu", None) is not None:
+                probe_slots = [int(x) for x in batch.req_pool_indices_cpu[:bs].tolist()]
+            else:
+                probe_slots = [int(req.kv.req_pool_idx) for req in batch.reqs]
+            if self._probe_acc is None:
+                pool_size = int(self.model_runner.req_to_token_pool.req_to_token.shape[0])
+                self._probe_acc = torch.zeros(pool_size, dtype=torch.float32, device=device)
+                self._probe_rej = torch.zeros(pool_size, dtype=torch.float32, device=device)
+            reset_slots = []
+            for slot, rid in zip(probe_slots, rids):
+                if self._probe_slot_rid.get(slot) != rid:
+                    self._probe_slot_rid[slot] = rid
+                    self._probe_slot_has_hist.discard(slot)
+                    reset_slots.append(slot)
+            if reset_slots:
+                reset_t = torch.tensor(reset_slots, dtype=torch.long, device=device)
+                self._probe_acc.index_fill_(0, reset_t, 0.0)
+                self._probe_rej.index_fill_(0, reset_t, 0.0)
+            known_count = sum(1 for slot in probe_slots if slot in self._probe_slot_has_hist)
+            idx_slots = batch.req_pool_indices[:bs].long()
+            acc_cur = self._probe_acc.index_select(0, idx_slots)
+            rej_cur = self._probe_rej.index_select(0, idx_slots)
+            priors_gpu = (acc_cur + 1.0) / (acc_cur + rej_cur + 2.0)
+
             graphs = self._probe_graphs
             if graphs is not None and bs > graphs.max_bs:
                 graphs = None
@@ -843,37 +863,73 @@ class DSparkWorkerV2(BaseSpecWorker):
                 return logits.argmax(-1), max_probability(logits, gamma=1)
 
             def probe(hidden):
-                nonlocal staged_dcut_budget, dcut_projected_lens, dcut_staging_confidence
-                # The proposer has already enqueued the draft backbone.
-                staged_dcut_budget = (
-                    self._verify_planner._dcut_planner.prepare_draft_cut_budget(
-                        bs, self.model_runner
-                    )
-                )
-                if self._probe_previous is None:
-                    history = torch.full((bs,), -1, dtype=torch.long, device=device)
-                else:
-                    previous_index, previous_lengths = self._probe_previous
-                    positions = [previous_index.get(rid, 0) for rid in rids]
-                    history = previous_lengths[torch.tensor(positions, device=device)]
-                step_time_ms = (
-                    self._verify_planner._dcut_planner.last_predicted_step_ms
-                )
+                nonlocal dcut_projected_lens, dcut_head_delta_ms
                 if graphs is None:
-                    tokens, measured, counts = project_bounded_boundaries(
-                        hidden, project, staged_dcut_budget, history
+                    n = bs * self.gamma
+                    tok_f, q_f = project(hidden.reshape(n, -1))
+                    tokens = tok_f.view(bs, self.gamma)
+                    measured = q_f.view(bs, self.gamma)
+                    counts = empty_counts()
+                    counts.update(
+                        steps=1, available_rows=n, evaluated_rows=n,
+                        projected_rows=n, dense_reference_rows=n,
                     )
                 else:
-                    tokens, measured, counts = graphs.project(
-                        hidden, staged_dcut_budget, history, step_time_ms=step_time_ms
+                    plan, k_ref, is_probe, probe_reason = (
+                        self._joint_budget_allocator.plan_native_step(
+                            bs,
+                            bs * self.gamma,
+                            known_count,
+                            has_head_ms=bool(graphs.head_ms),
+                            supported_buckets=graphs.head_ms,
+                        )
                     )
+                    tokens, measured, counts = graphs.project_budget(
+                        hidden, plan[0], plan[1], k_ref, priors_gpu
+                    )
+                    if counts["active_steps"] and graphs.head_ms:
+                        dense_cap = graphs._capacity(bs * self.gamma)
+                        dense_head = graphs.head_ms.get(dense_cap, 0.0)
+                        actual_head = graphs.head_ms.get(plan[0], 0.0) + (
+                            graphs.head_ms.get(plan[1], 0.0) if plan[1] > 0 else 0.0
+                        )
+                        dcut_head_delta_ms = actual_head - dense_head
+                    if is_probe:
+                        best_p, best_r, best_k = 0, 0, -1
+                        if self.ps.tp_rank == 0:
+                            adapter = NativeSerialCostAdapter(
+                                self._verify_planner._dcut_planner,
+                                graphs.head_ms,
+                                self.model_runner,
+                                self.gamma,
+                            )
+                            res = self._joint_budget_allocator.observe_dense_probe(
+                                measured.detach().cpu(),
+                                [self.gamma] * bs,
+                                priors_gpu.detach().cpu().tolist(),
+                                bs=bs,
+                                context=0.0,
+                                committed=1.0,
+                                paired=False,
+                                cost=adapter,
+                                probe_reason=probe_reason,
+                            )
+                            if res is not None:
+                                (best_p, best_r), best_k = res
+                        if self.ps.tp_size > 1:
+                            best_p, best_r, best_k = graphs.broadcast_budget_plan(
+                                best_p, best_r, best_k
+                            )
+                            if self.ps.tp_rank != 0 and best_k >= 0:
+                                self._joint_budget_allocator.set_bucket_plan(
+                                    bs, False, (best_p, best_r), best_k
+                                )
                 if counts["active_steps"]:
                     known = measured >= 0
                     dcut_projected_lens = known.sum(dim=1)
-                    dcut_staging_confidence = impute_tail_confidence(measured, known)
                     measured = measured.clamp_min(0)
                 return tokens, measured, counts
-        with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
+        with self._draft_context():
             proposal = self._proposer.propose(
                 batch=batch,
                 draft_input=draft_input,
@@ -937,18 +993,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             staged_dcut_budget=staged_dcut_budget,
             dcut_projected_lens=dcut_projected_lens,
             dcut_staging_confidence=dcut_staging_confidence,
+            dcut_exact_budget=(probe is not None),
+            dcut_head_delta_ms=dcut_head_delta_ms,
         )
         if self._probe_counts is not None:
             k = layout.total_verify_tokens - bs
             p = counts["evaluated_rows"] - counts["repair_rows"] if counts.get("active_steps") else 0
             action = f"{bs}:{k}:{p}"
             self._probe_actions[action] = self._probe_actions.get(action, 0) + 1
-        if probe is not None:
-            lens = layout.verify_lens.long() - 1
-            self._probe_previous = ({rid: i + 1 for i, rid in enumerate(rids)},
-                                    torch.cat((lens.new_full((1,), -1), lens)))
-            if self._verify_epilogue is not None:
-                self._verify_epilogue.draft_tokens_buf[:draft_tokens.numel()].copy_(draft_tokens.flatten())
+        if probe is not None and self._verify_epilogue is not None:
+            self._verify_epilogue.draft_tokens_buf[:draft_tokens.numel()].copy_(draft_tokens.flatten())
         run_compact = self._verify_planner.should_run_compact(layout=layout)
 
         verify_ids_2d = torch.cat(
@@ -974,7 +1028,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and not batch.has_grammar
         )
         prepare_mamba_track_for_verify(batch)
-        with self._observers.segment(InfoSegment.TARGET_VERIFY):
+        if True:
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
                     batch=batch,
@@ -1025,6 +1079,24 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
         )
         self._verify_planner.observe_acceptance(accept.correct_len, layout)
+        if probe is not None and self._joint_budget_allocator is not None and probe_slots is not None:
+            if layout is not None:
+                k_d = (layout.verify_lens[:bs].to(torch.float32) - 1.0).clamp_min(0.0)
+            else:
+                k_d = torch.full((bs,), float(self.gamma), dtype=torch.float32, device=device)
+            a_d = torch.minimum(
+                accept.correct_len[:bs].to(torch.float32).clamp_min(0.0), k_d
+            )
+            valid = k_d > 0
+            censored = a_d >= k_d
+            idx_slots = batch.req_pool_indices[:bs].long()
+            rho = self._joint_budget_allocator.rho
+            cur_a = self._probe_acc.index_select(0, idx_slots)
+            cur_r = self._probe_rej.index_select(0, idx_slots)
+            self._probe_acc.index_copy_(0, idx_slots, torch.where(valid, rho * cur_a + a_d, cur_a))
+            self._probe_rej.index_copy_(0, idx_slots, torch.where(valid, rho * cur_r + (~censored).float(), cur_r))
+            for slot in probe_slots:
+                self._probe_slot_has_hist.add(slot)
         if batch.return_logprob:
             compute_spec_logprobs(
                 batch,
@@ -1059,29 +1131,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 run_compact=run_compact,
             )
         logits_output.hidden_states = None
-
-        self._observers.observe_verify_step(
-            forward_ct=int(batch.forward_iter),
-            reqs=batch.reqs,
-            bs=bs,
-            proposal_folded=proposal.folded,
-            verify_ids_2d=verify_ids_2d,
-            target_logits=logits_output.next_token_logits,
-            layout=layout,
-            confidence=confidence,
-            prefix_lens=prefix_lens,
-            draft_tokens=draft_tokens,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            correct_len=accept.correct_len,
-            cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus,
-            commit_lens=accept.commit_lens,
-            verify_token_budget=verify_token_budget,
-            req_pool_indices=batch.req_pool_indices,
-            verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
-            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
-        )
 
         next_draft_input = make_next_draft_input(
             bonus_tokens=accept.bonus,

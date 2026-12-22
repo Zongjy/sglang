@@ -577,19 +577,20 @@ class DSparkVerifyPlanner:
         staged_dcut_budget: Optional[int] = None,
         dcut_projected_lens: Optional[torch.Tensor] = None,
         dcut_staging_confidence: Optional[torch.Tensor] = None,
+        dcut_exact_budget: bool = False,
+        dcut_head_delta_ms: float = 0.0,
     ) -> Optional[RaggedVerifyLayout]:
         if self._dcut_planner is not None:
             if confidence is None:
                 raise RuntimeError("DeepSpec DFlash verify cut requires draft confidence")
-            # Feed conditional probabilities once; DFlashDcutPlanner applies
-            # prefix survival and its lagged-auto budget policy. Its
-            # layout is consumed by the existing compact verify and KV commit.
             return self._dcut_planner.plan(
                 confidence=confidence,
                 model_runner=self.model_runner,
                 staged_budget=staged_dcut_budget,
                 projected_lens=dcut_projected_lens,
                 staging_confidence=dcut_staging_confidence,
+                exact_budget=dcut_exact_budget,
+                head_delta_ms=dcut_head_delta_ms,
             )
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None

@@ -6,11 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from ..block_proposer.protocol import draft_capabilities
-from ..block_cut.frontier import (
-    DRAFT_CUT_ROW_QUANTUM,
-    active_frontier_swap_stats,
-    boundary_probe_mask,
-)
+from ..block_cut.frontier import DRAFT_CUT_ROW_QUANTUM
 
 
 def batch_buckets(count):
@@ -102,45 +98,14 @@ def execution_config(args):
     return dict(
         executor="gpu_commit",
         target_verify=(
-            (
-                "tree_custom_mask_eager"
-                if getattr(args, "disable_target_cuda_graph", False)
-                else "tree_custom_mask_cuda_graph"
-            )
-            if getattr(args, "tree_budget", 0)
-            else "eager"
-            if getattr(args, "disable_target_cuda_graph", False)
-            else "cuda_graph"
+            "eager" if getattr(args, "disable_target_cuda_graph", False) else "cuda_graph"
         ),
         draft=(
-            "eager"
-            if getattr(args, "disable_draft_cuda_graph", False)
-            else "cuda_graph"
+            "eager" if getattr(args, "disable_draft_cuda_graph", False) else "cuda_graph"
         ),
-        draft_attention=(
-            "native_dspark"
-            if draft_capabilities(args).uses_dspark_confidence_head
-            else (
-                "causal_ar"
-                if draft_capabilities(args).is_ar_draft
-                else (
-                    {
-                        "pre_draft": "featureless_anchor_top_boundaries",
-                        "sbo_spectre": "causal_anchors_bidirectional_masks",
-                    }.get(getattr(args, "execution_mode", "psd_tbo"), "native_dflash")
-                )
-            )
-        ),
+        draft_attention="native_dflash",
         draft_head=getattr(args, "draft_head", None),
         prefill="eager",
-        tree_budget=getattr(args, "tree_budget", 0),
-        tree_policy=getattr(args, "tree_policy", None),
-        tree_branch_cap=getattr(args, "tree_branch_cap", None),
-        tree_shaping=(
-            "cuda_graph" if getattr(args, "tree_build_cuda_graph", False) else "eager"
-        )
-        if getattr(args, "tree_budget", 0)
-        else None,
     )
 
 
@@ -339,6 +304,14 @@ class ContextKVGraphs:
                         self.locations[:size],
                     )
                 self.graphs[size] = graph
+        helper = getattr(executor, "_fused_kv_helper", None)
+        # Keep the captured workspaces alive even if a later eager call (> grid[-1])
+        # grows helper's workspace buffers.
+        self._captured_fused_workspaces = (
+            (helper._proj_workspace, helper._k_workspace, helper._v_workspace)
+            if helper is not None
+            else None
+        )
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize(executor.device)
 
