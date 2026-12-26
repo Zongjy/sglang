@@ -335,6 +335,12 @@ class RemoteDraftExecutor(NativeExecutor):
                 probe_limits=message.get("probe_limits"),
                 probe_history=message.get("probe_history"),
                 probe_priors=message.get("probe_priors"),
+                draft_cut_mode=message.get("draft_cut_mode"),
+                probe_avg_lens=message.get("probe_avg_lens"),
+                draft_cut_verify_grid=message.get("draft_cut_verify_grid"),
+                draft_cut_base_ms=message.get("draft_cut_base_ms", 0.0),
+                draft_cut_dense_head_ms=message.get("draft_cut_dense_head_ms"),
+                draft_cut_paired=message.get("draft_cut_paired", False),
                 wire_bin=wire_bin,
                 sampling=sampling,
             )
@@ -349,7 +355,9 @@ class RemoteDraftExecutor(NativeExecutor):
 
     def propose(self, ids, prefix, bonus, *, model_gate=None, draft_cut_budget=None,
                 draft_cut_k=None, probe_limits=None, probe_history=None,
-                probe_priors=None,
+                probe_priors=None, draft_cut_mode=None, probe_avg_lens=None,
+                draft_cut_verify_grid=None, draft_cut_base_ms=0.0,
+                draft_cut_dense_head_ms=None, draft_cut_paired=False,
                 wire_bin=False, sampling=None):
         from .cuda_graph import project_bounded_draft_cut
 
@@ -378,7 +386,41 @@ class RemoteDraftExecutor(NativeExecutor):
                 )
             ):
                 raise ValueError("invalid per-request draft cut geometry")
-        sparse = (
+        online_active = False
+        online_stage1_mask = None
+        online_limits_t = None
+        online_capacities = None
+        if (
+            draft_cut_mode == "online"
+            and probe_avg_lens is not None
+            and probe_limits is not None
+            and self.bounded_head is not None
+            and self.bounded_graph is not None
+        ):
+            from ..block_cut.online_rk import compute_stage1_plan_from_avg_len
+            online_capacities = sorted(self.bounded_head.buckets)
+            online_head_ms = getattr(self.bounded_head, "head_ms", None)
+            online_limits_cpu = torch.tensor(probe_limits, dtype=torch.int64)
+            avg_cpu = torch.tensor(probe_avg_lens, dtype=torch.float32)
+            cap_p, s1_mask_cpu, _, online_p_eval = compute_stage1_plan_from_avg_len(
+                avg_cpu,
+                online_limits_cpu,
+                online_capacities,
+                online_head_ms,
+                depth=depth,
+                dense_cap=batch * depth,
+                dense_head_ms=draft_cut_dense_head_ms,
+                pack_free_slots=True,
+                dense_guard=True,
+            )
+            online_legal_total = int(sum(probe_limits))
+            if cap_p > 0 and s1_mask_cpu is not None:
+                pilot = int(cap_p)
+                repair = 0
+                online_limits_t = online_limits_cpu.to(self.device, non_blocking=True)
+                online_stage1_mask = s1_mask_cpu.to(self.device, non_blocking=True)
+                online_active = True
+        sparse = online_active or (
             draft_cut_budget is not None
             and pilot > 0
             and self.bounded_head is not None
@@ -435,7 +477,27 @@ class RemoteDraftExecutor(NativeExecutor):
         if selector_proposer is not None:
             hidden_all = out.hidden_states[: batch * self.window].reshape(batch, self.window, -1)
             pred_hidden = hidden_all[:, 1:, :].contiguous()
-            if sparse:
+            if sparse and online_active:
+                proposal = selector_proposer.propose_online(
+                    pred_hidden,
+                    anchor_token_ids=bonus,
+                    limits=online_limits_t,
+                    stage1_mask=online_stage1_mask,
+                    cap_p=pilot,
+                    verify_grid=draft_cut_verify_grid or [],
+                    paired=bool(draft_cut_paired),
+                    draft_base_ms=float(draft_cut_base_ms),
+                    sampling=sampling,
+                )
+                pilot = proposal.pilot_rows
+                repair = proposal.repair_rows_budget
+                if model_gate is not None:
+                    model_gate.finish_vocab_output()
+                response["draft_candidate_limits"] = proposal.candidate_limits
+                response["confidence"] = proposal.confidence.cpu().tolist()
+                evaluated_rows = sum(proposal.candidate_limits)
+                repair_rows = proposal.repair_rows_executed
+            elif sparse:
                 limits, history = cut_geometry.unbind()
                 proposal = selector_proposer.propose_bounded(
                     pred_hidden,
@@ -493,12 +555,29 @@ class RemoteDraftExecutor(NativeExecutor):
 
         if sparse:
             hidden = out.hidden_states[:batch * self.window].reshape(batch, self.window, -1)[:, 1:]
-            limits, _ = cut_geometry.unbind()
-            if priors_t is None:
-                priors_t = torch.full((batch,), 0.5, device=self.device, dtype=torch.float32)
-            proposed, scores, lengths, repairs = project_bounded_draft_cut(
-                hidden, self.bounded_head.project, limits, priors_t, draft_cut_k, pilot, repair,
-            )
+            if online_active:
+                from ..block_cut.online_rk import project_online_draft_cut
+                proposed, scores, lengths, repairs, pilot, repair = project_online_draft_cut(
+                    hidden,
+                    self.bounded_head.project,
+                    online_limits_t,
+                    online_stage1_mask,
+                    pilot,
+                    online_capacities,
+                    getattr(self.bounded_head, "head_ms", None),
+                    draft_cut_verify_grid or [],
+                    p_eval=online_p_eval,
+                    legal_total=online_legal_total,
+                    paired=bool(draft_cut_paired),
+                    draft_base_ms=float(draft_cut_base_ms),
+                )
+            else:
+                limits, _ = cut_geometry.unbind()
+                if priors_t is None:
+                    priors_t = torch.full((batch,), 0.5, device=self.device, dtype=torch.float32)
+                proposed, scores, lengths, repairs = project_bounded_draft_cut(
+                    hidden, self.bounded_head.project, limits, priors_t, draft_cut_k, pilot, repair,
+                )
             layout = torch.stack((lengths, repairs), dim=1)
             if model_gate is not None:
                 model_gate.finish_vocab_output()

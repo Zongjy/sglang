@@ -15,6 +15,8 @@ selection via:
 
 from __future__ import annotations
 
+from collections import deque
+
 import torch
 
 from ..block_cut.frontier import active_frontier_swap_stats, prior_survival_mask
@@ -443,3 +445,97 @@ class JointBudgetAllocator:
                 probes=st["n_probes"],
             )
         return dict(rho=self.rho, probe_period=self.probe_period, stats=dict(self.stats), buckets=buckets)
+
+
+class OnlineDraftCutController:
+    """Training-free, zero-probe V2-Online Draft-Cut controller for Cross-Batch PSD.
+
+    Tracks each request's recent-t accepted draft lengths for Stage 1 and passes the
+    verify bucket cost grid + non-head draft base latency to the Draft GPU so Stage 2
+    solves the exact online (R*, K*) swap-gain problem under max(T_V(K), T_D(P, R)).
+    """
+
+    def __init__(
+        self,
+        block_size: int,
+        *,
+        hist_t: int = 4,
+        min_sparse_batch: int = 4,
+    ):
+        if block_size < 2 or hist_t < 1:
+            raise ValueError("invalid online draft cut settings")
+        self.depth = int(block_size) - 1
+        self.hist_t = int(hist_t)
+        self.min_sparse_batch = max(1, int(min_sparse_batch))
+        self.stats = dict(steps=0, online_steps=0, dense_cold_steps=0)
+
+    @staticmethod
+    def request_avg_len(request: dict) -> float:
+        hist = request.get("draft_cut_hist")
+        if not hist:
+            return -1.0
+        return float(sum(hist)) / float(len(hist))
+
+    def update_request(self, request: dict, verified_draft: int, accepted_draft: int) -> None:
+        k = int(verified_draft)
+        if k <= 0:
+            return
+        a = max(0, min(k, int(accepted_draft)))
+        hist = request.get("draft_cut_hist")
+        if hist is None or not isinstance(hist, deque) or hist.maxlen != self.hist_t:
+            hist = deque(maxlen=self.hist_t)
+            request["draft_cut_hist"] = hist
+        hist.append(a)
+
+    def observe_realized_mat(self, bs: int, paired: bool, mat: float) -> None:
+        del bs, paired, mat
+
+    def plan_online_step(
+        self,
+        bs: int,
+        limits,
+        requests,
+        *,
+        cost,
+        context: float,
+        committed: float,
+        paired: bool,
+        include_aux: bool,
+    ):
+        self.stats["steps"] += 1
+        avg_lens = [self.request_avg_len(req) for req in requests]
+        legal = sum(int(x) for x in limits)
+        head_ms = getattr(cost, "draft_head_ms", None) if cost is not None else None
+        if (
+            bs < self.min_sparse_batch
+            or cost is None
+            or not head_ms
+            or legal <= 0
+            or not any(v >= 0.0 for v in avg_lens)
+        ):
+            self.stats["dense_cold_steps"] += 1
+            return None
+
+        verify_grid = cost.verify_grid_costs(bs, context, legal, paired=paired)
+        if not verify_grid:
+            self.stats["dense_cold_steps"] += 1
+            return None
+
+        dense_rows = max(1, int(bs) * self.depth)
+        dense_draft_ms = float(cost.predict("draft", bs, context, committed))
+        dense_head_ms = float(
+            cost.predict_head_ms(bs, context, committed, dense_rows, dense_rows)
+        )
+        aux_ms = float(getattr(cost, "aux_post_ms", 0.0)) if include_aux else 0.0
+        draft_base_ms = max(0.001, dense_draft_ms - dense_head_ms) + aux_ms
+        self.stats["online_steps"] += 1
+        return dict(
+            avg_lens=avg_lens,
+            verify_grid=[[int(k), float(v), float(ov)] for k, v, ov in verify_grid],
+            draft_base_ms=draft_base_ms,
+            dense_head_ms=dense_head_ms,
+            paired=bool(paired),
+        )
+
+    def snapshot_summary(self) -> dict:
+        return dict(algo="v2_online", hist_t=self.hist_t, stats=dict(self.stats))

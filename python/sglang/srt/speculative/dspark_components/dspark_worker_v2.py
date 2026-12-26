@@ -311,6 +311,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._probe_previous = None
         self._probe_graphs = None
         self._joint_budget_allocator = None
+        self._ablation = None
         self._probe_acc = None
         self._probe_rej = None
         self._probe_slot_rid = {}
@@ -330,6 +331,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._probe_includes_warmup = True
             self._joint_budget_allocator = JointBudgetAllocator(
                 self.verify_num_draft_tokens, row_quantum=16, rho=0.9
+            )
+            from ..draft_cut_ablation import AblationConfig, DraftCutAblationController
+            self._ablation_cfg = AblationConfig.from_env()
+            self._ablation = (
+                DraftCutAblationController(self._ablation_cfg, self.gamma)
+                if self._ablation_cfg.enabled
+                else None
             )
         self._verify_epilogue = None
         if (
@@ -556,7 +564,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def dump_cut_metrics(self):
         if self._probe_counts is not None:
-            return dict(
+            out = dict(
                 draft_cut_counts=dict(self._probe_counts),
                 draft_cut_actions=self._probe_actions.copy(),
                 decode_steps=self._probe_counts["steps"],
@@ -565,6 +573,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_cut_execution="graph" if self._probe_graphs is not None else "eager",
                 includes_warmup=self._probe_includes_warmup,
             )
+            if self._ablation is not None:
+                out["ablation_stats"] = self._ablation.dump_stats()
+            return out
         return self._verify_planner.dump_cut_metrics()
 
     def reset_cut_metrics(self):
@@ -573,6 +584,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._probe_counts = empty_counts()
             self._probe_actions = {}
             self._probe_includes_warmup = False
+        if self._ablation is not None:
+            self._ablation.reset_stats()
         planner = self._verify_planner
         metrics = (
             planner._dcut_planner.metrics
@@ -848,6 +861,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 reset_t = torch.tensor(reset_slots, dtype=torch.long, device=device)
                 self._probe_acc.index_fill_(0, reset_t, 0.0)
                 self._probe_rej.index_fill_(0, reset_t, 0.0)
+            if self._ablation is not None:
+                self._ablation.prepare_slots(
+                    int(self.model_runner.req_to_token_pool.req_to_token.shape[0]),
+                    probe_slots,
+                    rids,
+                    device,
+                )
             known_count = sum(1 for slot in probe_slots if slot in self._probe_slot_has_hist)
             idx_slots = batch.req_pool_indices[:bs].long()
             acc_cur = self._probe_acc.index_select(0, idx_slots)
@@ -873,6 +893,18 @@ class DSparkWorkerV2(BaseSpecWorker):
                     counts.update(
                         steps=1, available_rows=n, evaluated_rows=n,
                         projected_rows=n, dense_reference_rows=n,
+                    )
+                elif self._ablation is not None:
+                    tokens, measured, counts, dcut_head_delta_ms = (
+                        self._ablation.run_probe(
+                            hidden=hidden,
+                            graphs=graphs,
+                            dcut_planner=self._verify_planner._dcut_planner,
+                            model_runner=self.model_runner,
+                            idx_slots=idx_slots,
+                            tp_rank=self.ps.tp_rank,
+                            tp_size=self.ps.tp_size,
+                        )
                     )
                 else:
                     plan, k_ref, is_probe, probe_reason = (
@@ -996,6 +1028,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             dcut_exact_budget=(probe is not None),
             dcut_head_delta_ms=dcut_head_delta_ms,
         )
+        if self._ablation is not None and probe is not None:
+            self._ablation.observe_layout(
+                layout=layout,
+                confidence=confidence,
+                bs=bs,
+                projected_lens=dcut_projected_lens,
+            )
         if self._probe_counts is not None:
             k = layout.total_verify_tokens - bs
             p = counts["evaluated_rows"] - counts["repair_rows"] if counts.get("active_steps") else 0
@@ -1097,6 +1136,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._probe_rej.index_copy_(0, idx_slots, torch.where(valid, rho * cur_r + (~censored).float(), cur_r))
             for slot in probe_slots:
                 self._probe_slot_has_hist.add(slot)
+            if self._ablation is not None:
+                self._ablation.observe_acceptance(idx_slots, k_d, a_d)
         if batch.return_logprob:
             compute_spec_logprobs(
                 batch,

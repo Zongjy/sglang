@@ -1,3 +1,4 @@
+import os
 """Two-lane online admission, completion, and slot reuse for remote DFlash."""
 
 import queue
@@ -14,7 +15,7 @@ from ..dflash_draft_probe import empty_counts
 from .calibration import calibrate
 from .cuda_graph import execution_config
 from .dcut import CostModel
-from .draft_cut import JointBudgetAllocator
+from .draft_cut import JointBudgetAllocator, OnlineDraftCutController
 from .target_executor import TargetExecutor
 from .tail_merge import (
     TailLane,
@@ -232,11 +233,15 @@ class TwoMicroBatchScheduler:
         lane_count = 2
         self.batches = [None] * lane_count
         self.ready = [None] * lane_count
-        self.draft_cut = (
-            JointBudgetAllocator(args.block_size, rho=0.9)
-            if rank == 0 and getattr(args, "draft_cut", "off") == "on"
-            else None
-        )
+        dc_algo = os.environ.get("SGLANG_PSD_DRAFT_CUT_ALGO", "v2_online").strip().lower()
+        if rank == 0 and getattr(args, "draft_cut", "off") == "on":
+            self.draft_cut = (
+                JointBudgetAllocator(args.block_size, rho=0.9)
+                if dc_algo == "probe"
+                else OnlineDraftCutController(args.block_size, hist_t=4)
+            )
+        else:
+            self.draft_cut = None
         self._last_draft_plan = [None] * lane_count
         self._pending_probe_meta = [None] * lane_count
         split = (executor.request_count + lane_count - 1) // lane_count
@@ -541,6 +546,13 @@ class TwoMicroBatchScheduler:
             self.cost.set_draft_head_ms(response["draft_head_ms"])
         # Update the VC cost model using both dense and cut proposals.
         dense = tuple(response.get("draft_cut_budget", (0, 0))) == (0, 0)
+        if (
+            isinstance(getattr(self, "draft_cut", None), OnlineDraftCutController)
+            and hasattr(self, "_last_draft_plan")
+            and "draft_cut_budget" in response
+        ):
+            p_done, r_done = response["draft_cut_budget"]
+            self._last_draft_plan[lane] = (int(p_done), int(r_done))
         probe_meta = None
         if hasattr(self, "_pending_probe_meta"):
             probe_meta = self._pending_probe_meta[lane]
@@ -1054,6 +1066,34 @@ class TwoMicroBatchScheduler:
         cost = getattr(self, "cost", None)
         head_ms = getattr(cost, "draft_head_ms", None) or {}
         eff_paired = bool(paired and not self.cancelled)
+        if isinstance(controller, OnlineDraftCutController):
+            committed = (
+                sum(batch["packet"]["counts"]) / bs
+                if bs > 0 and batch.get("packet") and batch["packet"].get("counts")
+                else 1.0
+            )
+            online = controller.plan_online_step(
+                bs,
+                limits,
+                requests,
+                cost=cost,
+                context=context,
+                committed=committed,
+                paired=eff_paired,
+                include_aux=(getattr(self, "async_overlap", None) == "on"),
+            )
+            packet["draft_cut_budget"] = [0, 0]
+            packet["draft_cut_k"] = 0
+            packet["probe_limits"] = list(limits)
+            packet["probe_history"] = [0] * bs
+            if online is not None:
+                packet["draft_cut_mode"] = "online"
+                packet["probe_avg_lens"] = online["avg_lens"]
+                packet["draft_cut_verify_grid"] = online["verify_grid"]
+                packet["draft_cut_base_ms"] = float(online["draft_base_ms"])
+                packet["draft_cut_dense_head_ms"] = float(online["dense_head_ms"])
+                packet["draft_cut_paired"] = bool(online["paired"])
+            return
         plan, k_ref, priors, is_probe, probe_reason = controller.plan_step(
             bs,
             limits,

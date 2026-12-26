@@ -789,3 +789,169 @@ class SelectorBlockProposer:
             repair_rows_executed=repair_exec,
             swap_host=swap_host,
         )
+
+
+    def propose_online(
+        self,
+        hidden: torch.Tensor,
+        *,
+        anchor_token_ids: torch.Tensor,
+        limits: torch.Tensor,
+        stage1_mask: torch.Tensor,
+        cap_p: int,
+        verify_grid: list,
+        paired: bool = False,
+        draft_base_ms: float = 0.0,
+        sampling=None,
+        temperatures: Optional[torch.Tensor] = None,
+        greedy_mask: Optional[torch.Tensor] = None,
+        uniforms: Optional[torch.Tensor] = None,
+        impute: str = "mean",
+        plateau_tol: float = 0.05,
+    ) -> BlockDraftProposal:
+        """Online V2 two-stage DFlash2 proposal with suffix-only selector walk resume."""
+        from ..block_cut.online_rk import extract_repair_plateaus, select_online_rk_exact
+
+        batch, depth, width = hidden.shape
+        device = hidden.device
+        count = batch * depth
+        top_k = int(self.selector.top_k)
+
+        flat_hidden = F.pad(hidden.reshape(count, width), (0, 0, 0, 1))
+        cand_buf = torch.zeros((count + 1, top_k), dtype=torch.int64, device=device)
+        unary_buf = torch.zeros((count + 1, top_k), dtype=torch.float32, device=device)
+        lse_buf = torch.zeros((count + 1,), dtype=torch.float32, device=device)
+        legal = torch.arange(depth, device=device)[None, :] < limits[:, None]
+
+        def _eval_rows(row_indices: torch.Tensor, capacity: int) -> None:
+            m = int(row_indices.numel())
+            if capacity <= 0 or m <= 0:
+                return
+            if m < capacity:
+                pad = torch.full((capacity - m,), count, dtype=torch.int64, device=device)
+                rows = torch.cat([row_indices, pad], dim=0)
+            else:
+                rows = row_indices[:capacity]
+            c_ids, u_log, lse = self.topk_head.project(flat_hidden.index_select(0, rows))
+            cand_buf.index_copy_(0, rows, c_ids)
+            unary_buf.index_copy_(0, rows, u_log)
+            lse_buf.index_copy_(0, rows, lse)
+
+        if temperatures is None or greedy_mask is None:
+            t_res, g_res = _resolve_sampling_tensors(sampling, batch, device)
+            temperatures = t_res if temperatures is None else temperatures
+            greedy_mask = g_res if greedy_mask is None else greedy_mask
+        if uniforms is None:
+            uniforms = torch.rand((batch, depth), dtype=torch.float32, device=device)
+
+        # Stage 1: projection + prefix selector walk
+        s1_idx = torch.nonzero(stage1_mask.reshape(-1), as_tuple=False).squeeze(1)
+        _eval_rows(s1_idx, cap_p)
+        stage1_lens = stage1_mask.sum(dim=1)
+        p_eval = int(s1_idx.numel())
+        legal_total = int(legal.sum().item())
+        u_cnt = max(0, legal_total - p_eval)
+
+        cand_3d = cand_buf[:count].view(batch, depth, top_k)
+        unary_3d = unary_buf[:count].view(batch, depth, top_k)
+        lse_2d = lse_buf[:count].view(batch, depth)
+
+        tokens, observed, q_rows = ragged_prefix_selector_walk(
+            self.selector,
+            hidden_states=hidden,
+            candidate_ids=cand_3d,
+            unary_logits=unary_3d,
+            lse_all=lse_2d,
+            anchor_token_ids=anchor_token_ids,
+            valid_mask=stage1_mask,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            uniforms=uniforms,
+        )
+
+        # Stage 2: Online exact (R*, K*) swap-gain grid search + suffix-only selector walk resume
+        cap_r = 0
+        repair_mask = torch.zeros_like(stage1_mask)
+        if u_cnt > 0 and verify_grid:
+            if impute == "boundary":
+                fill_c = observed.gather(1, (stage1_lens - 1).clamp_min(0)[:, None]).squeeze(1).clamp(0.0, 1.0)
+            else:
+                s1_sum = (observed.clamp_min(0.0) * stage1_mask.float()).sum(dim=1)
+                fill_c = (s1_sum / stage1_lens.float().clamp_min(1.0)).clamp(0.0, 1.0)
+            fill_c = torch.where(stage1_lens > 0, fill_c, torch.zeros_like(fill_c))
+
+            est_conf = torch.where(
+                stage1_mask, observed.clamp(0.0, 1.0), fill_c[:, None].expand(batch, depth)
+            )
+            est_conf = est_conf.masked_fill(~legal, 0.0)
+            est_surv = torch.cumprod(est_conf.to(torch.float32), dim=1)
+
+            a_vals = est_surv[stage1_mask].sort(descending=True).values
+            rem_mask = legal & (~stage1_mask)
+            b_scores = est_surv.masked_fill(~rem_mask, -1.0)
+            b_vals, b_order = b_scores.T.contiguous().flatten().sort(descending=True, stable=True)
+
+            head_ms = self.head_ms or {}
+            capacities = sorted(self.topk_head.buckets)
+            head_p_ms = float(head_ms.get(cap_p, 0.0))
+            r_candidates = extract_repair_plateaus(
+                head_ms, capacities, u_cnt, rel_tol=plateau_tol, max_points=8
+            )
+            best_eff_r, best_cap_r, _ = select_online_rk_exact(
+                a_vals=a_vals,
+                b_vals=b_vals,
+                bs=batch,
+                p_eval=p_eval,
+                u_cnt=u_cnt,
+                r_candidates=r_candidates,
+                verify_grid=verify_grid,
+                head_p_ms=head_p_ms,
+                paired=paired,
+                draft_base_ms=draft_base_ms,
+            )
+            if best_cap_r > 0 and best_eff_r > 0:
+                cap_r = best_cap_r
+                chosen_dm = b_order[:best_eff_r]
+                row_major = chosen_dm.remainder(batch) * depth + chosen_dm.div(batch, rounding_mode="floor")
+                _eval_rows(row_major, cap_r)
+                repair_mask.reshape(-1).index_fill_(0, row_major, True)
+
+                combined_mask = stage1_mask | repair_mask
+                cand_3d = cand_buf[:count].view(batch, depth, top_k)
+                unary_3d = unary_buf[:count].view(batch, depth, top_k)
+                lse_2d = lse_buf[:count].view(batch, depth)
+
+                ext_tokens, ext_conf, ext_q = ragged_prefix_selector_walk(
+                    self.selector,
+                    hidden_states=hidden,
+                    candidate_ids=cand_3d,
+                    unary_logits=unary_3d,
+                    lse_all=lse_2d,
+                    anchor_token_ids=anchor_token_ids,
+                    valid_mask=combined_mask,
+                    temperatures=temperatures,
+                    greedy_mask=greedy_mask,
+                    uniforms=uniforms,
+                    start_tokens=tokens,
+                    start_pos=stage1_lens,
+                )
+                tokens = torch.where(repair_mask, ext_tokens, tokens)
+                observed = torch.where(repair_mask, ext_conf, observed)
+                q_rows = torch.where(repair_mask.unsqueeze(-1), ext_q, q_rows)
+
+        total_mask = stage1_mask | repair_mask
+        lengths = total_mask.sum(dim=1)
+        repairs = repair_mask.sum(dim=1)
+        layout = torch.stack((lengths, repairs), dim=1).cpu().tolist()
+        cand_limits = [int(row[0]) for row in layout]
+        repair_exec = sum(int(row[1]) for row in layout)
+        return BlockDraftProposal(
+            tokens=tokens,
+            confidence=observed.clamp_min(0.0),
+            candidate_limits=cand_limits,
+            candidate_ids=cand_3d,
+            q_rows=q_rows,
+            pilot_rows=int(cap_p),
+            repair_rows_budget=int(cap_r),
+            repair_rows_executed=repair_exec,
+        )
