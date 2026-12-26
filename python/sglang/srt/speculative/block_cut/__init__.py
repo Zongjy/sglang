@@ -10,6 +10,7 @@ from .frontier import (
 )
 from .online_rk import (
     compute_stage1_plan_from_avg_len,
+    extract_head_plateaus,
     extract_repair_plateaus,
     project_online_draft_cut,
     select_online_rk_exact,
@@ -39,6 +40,7 @@ __all__ = [
     "rank_chain",
     "ranked_gains",
     "compute_stage1_plan_from_avg_len",
+    "extract_head_plateaus",
     "extract_repair_plateaus",
     "project_online_draft_cut",
     "select_online_rk_exact",

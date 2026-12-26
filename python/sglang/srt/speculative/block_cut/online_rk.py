@@ -28,7 +28,46 @@ from typing import Callable, Optional
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.speculative.psd_tbo.draft_cut import extract_head_plateaus
+def extract_head_plateaus(head_ms_map, *, max_rows, rel_tol=0.08, max_points=8):
+    """Extract non-dominated plateau tops from a profiled {rows: ms} LM-head map.
+
+    Any smaller row count whose measured latency stays within `rel_tol` of a
+    larger row count is Pareto-dominated (strictly less information at the same
+    GPU wave latency) and merged into the plateau right endpoint.
+    """
+    pts = sorted(
+        (int(r), float(ms))
+        for r, ms in (head_ms_map or {}).items()
+        if 0 < int(r) <= int(max_rows) and float(ms) > 0.0
+    )
+    if not pts:
+        return []
+
+    def _merge(tol):
+        out = []
+        anchor_ms = pts[0][1]
+        best_r, best_ms = pts[0]
+        for r, ms in pts[1:]:
+            if ms <= anchor_ms * (1.0 + tol):
+                best_r, best_ms = r, ms
+            else:
+                out.append((best_r, best_ms))
+                anchor_ms = ms
+                best_r, best_ms = r, ms
+        out.append((best_r, best_ms))
+        return out
+
+    tol = float(rel_tol)
+    plateaus = _merge(tol)
+    while len(plateaus) > max_points and tol < 0.50:
+        tol = min(0.50, tol * 1.35 + 0.02)
+        plateaus = _merge(tol)
+    if len(plateaus) > max_points:
+        step = (len(plateaus) - 1) / max(1, max_points - 1)
+        idxs = sorted({int(round(i * step)) for i in range(max_points)})
+        plateaus = [plateaus[i] for i in idxs]
+    return plateaus
+
 
 
 def _snap_capacity(capacities: list[int], rows: int) -> Optional[int]:
