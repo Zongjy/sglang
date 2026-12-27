@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import csv
 from pathlib import Path
+import sys
 import numpy as np
 import matplotlib.pyplot as plt
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from plot_style import PALETTE, apply_paper_style, save_fig
 
 

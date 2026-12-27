@@ -17,7 +17,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SPEC_DEC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SPEC_DEC_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 REPO_DIR="$(cd "$SPEC_DEC_DIR/../.." && pwd)"
 PY="${PY:-$REPO_DIR/.venv/bin/python}"
 CFG="${CFG:-$SPEC_DEC_DIR/results/qwen3-8b_ablation_serial/ablation.toml}"
