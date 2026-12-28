@@ -408,6 +408,9 @@ def _worker_env(endpoint, settings, role="target"):
         NCCL_DEBUG=os.getenv("NCCL_DEBUG", "WARN"),
         HF_HUB_OFFLINE=os.getenv("HF_HUB_OFFLINE", settings.hf_hub_offline),
     )
+    for k in ("SGLANG_ENABLE_JIT_DEEPGEMM", "SGLANG_JIT_DEEPGEMM_PRECOMPILE"):
+        if k in os.environ:
+            env[k] = os.environ[k]
     if remote_draft(settings):
         net = settings.nccl_net or os.getenv("NCCL_NET", "IB")
         env["NCCL_NET"] = net
