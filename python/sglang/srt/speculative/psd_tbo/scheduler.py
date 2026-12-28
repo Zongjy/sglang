@@ -430,8 +430,10 @@ class TwoMicroBatchScheduler:
             ),
             verify_cut_policy="cut",
             lane_count=len(self.batches),
-            verify_cut_objective=("off" if getattr(self.args, "verify_cut", "off") != "auto"
-                           else "tbo_period"),
+            verify_cut_objective=(
+                "off" if getattr(self.args, "verify_cut", "off") != "auto"
+                else ("serial_sum" if os.environ.get("SGLANG_PSD_OBJECTIVE", "").strip().lower() == "serial_sum" else "tbo_period")
+            ),
             busy_seconds=busy_seconds,
             mean_active_requests_while_busy=(
                 sum(int(n) * seconds for n, seconds in activity.items()) / busy_seconds
@@ -557,28 +559,26 @@ class TwoMicroBatchScheduler:
         if hasattr(self, "_pending_probe_meta"):
             probe_meta = self._pending_probe_meta[lane]
             self._pending_probe_meta[lane] = None
-        if self.cost is not None and self.rank == 0 and dense:
+        plan_done = tuple(response.get("draft_cut_budget", (0, 0)))
+        can_observe_cut = (
+            not dense
+            and len(plan_done) == 2
+            and bool(getattr(self.cost, "draft_head_ms", None))
+        )
+        if self.cost is not None and self.rank == 0 and (dense or can_observe_cut):
             pure_decode = all(self.batches[lane]["packet"]["starts"])
             geom = self.draft_geometry(lane)
-            if pure_decode and not self.pending_had_prefill and (
-                not choices or draft_service_ms < self.cost.predict("draft", *geom)
-            ):
-                self.cost.observe("draft", *geom, draft_service_ms)
-            for choice in choices:
-                bs, context = len(choice["keep"]), choice["verify_context"]
-                base_peer = self.cost.predict("draft", *choice["peer_geometry"])
-                reference = self.cost.predict(
-                    "draft", bs, context, self.cost.profile["overlap_committed"]
-                )
-                self.cost.observe(
-                    "overlap_draft",
-                    bs,
-                    context,
-                    choice["verify_graph_tokens"] / bs,
-                    max(0.001, draft_service_ms - base_peer + reference),
-                )
+            saved_head_ms = 0.0
+            if can_observe_cut:
+                dense_pred = self.cost.predict_draft(*geom)
+                cut_pred = self.cost.predict_draft(*geom, draft_plan=plan_done)
+                saved_head_ms = max(0.0, dense_pred - cut_pred)
+            equiv_dense_ms = draft_service_ms + saved_head_ms
+            if pure_decode and not self.pending_had_prefill:
+                self.cost.observe("draft", *geom, equiv_dense_ms)
             if (
-                isinstance(getattr(self, "draft_cut", None), JointBudgetAllocator)
+                dense
+                and isinstance(getattr(self, "draft_cut", None), JointBudgetAllocator)
                 and probe_meta is not None
                 and probe_meta.get("is_probe")
                 and "confidence" in response
@@ -1079,7 +1079,7 @@ class TwoMicroBatchScheduler:
                 cost=cost,
                 context=context,
                 committed=committed,
-                paired=eff_paired,
+                paired=(eff_paired and os.environ.get("SGLANG_PSD_OBJECTIVE", "").strip().lower() != "serial_sum"),
                 include_aux=(getattr(self, "async_overlap", None) == "on"),
             )
             packet["draft_cut_budget"] = [0, 0]
@@ -1496,7 +1496,8 @@ class TwoMicroBatchScheduler:
             )
         return cost.select(
             confidence, limits, context, peer, self.args.auto_overlap_margin,
-            objective="tbo_period", overhead_ms=overhead_ms,
+            objective=("serial_sum" if os.environ.get("SGLANG_PSD_OBJECTIVE", "").strip().lower() == "serial_sum" else "tbo_period"),
+            overhead_ms=overhead_ms,
             peer_draft_plan=peer_plan,
             peer_aux_ms=peer_aux_ms,
         )

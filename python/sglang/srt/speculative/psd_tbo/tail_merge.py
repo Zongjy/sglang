@@ -45,11 +45,7 @@ def choose_tail_merge(cost, left: TailLane, right: TailLane):
                 draft.draft_context_tokens,
                 row_ratio=draft.draft_row_ratio,
             )
-            reference = cost.predict(
-                "draft", size, context, cost.profile["overlap_committed"]
-            )
-            contention = cost.predict("overlap_draft", size, context, length) - reference
-            rpc_ms = base + max(0.0, contention)
+            rpc_ms = base
         draft_ms = rpc_ms + draft.cut_ms + draft.aux_ms
         return max(verify_ms, draft_ms), min(verify_ms, draft_ms)
 
@@ -115,9 +111,7 @@ def choose_serial_vs_tbo(
         v_len = verify_length(v_bs, v_bs * verify_tokens)
         v_ms = cost.predict("verify", v_bs, context, v_len)
         base = _predict_draft(cost, d_bs, context, committed, row_ratio=draft_row_ratio)
-        ref = cost.predict("draft", v_bs, context, cost.profile["overlap_committed"])
-        contention = cost.predict("overlap_draft", v_bs, context, v_len) - ref
-        d_ms = base + max(0.0, contention) + aux_ms
+        d_ms = base + aux_ms
         return max(v_ms, d_ms)
 
     paired_ms = half_phase(left_bs, right_bs) + half_phase(right_bs, left_bs)

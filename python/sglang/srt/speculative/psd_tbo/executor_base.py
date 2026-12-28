@@ -60,7 +60,7 @@ def load_checkpoint_tensor(path, key, *, device="cuda:0"):
     text_config = config.get("text_config", config)
     embedding = (
         "model.language_model.embed_tokens.weight"
-        if config.get("model_type") in ("qwen3_5", "qwen3_5_moe")
+        if config.get("model_type") in ("qwen3_5", "qwen3_5_moe", "gemma4", "muse_glimmer")
         else "model.embed_tokens.weight"
     )
     if key == "model.embed_tokens.weight" or (
@@ -109,13 +109,30 @@ class TargetFeatureProjector:
         self.device = device
         self.fc_weight = None
         self.hidden_norm = None
+        fc_keys = ("fc.weight", "encoder.fc.weight")
+        norm_keys = ("hidden_norm.weight", "encoder.output_norm_enc.weight")
         if rank == 0:
-            self.fc_weight = load_checkpoint_tensor(
-                draft_model_path, "fc.weight", device=device
-            )
-            norm_weight = load_checkpoint_tensor(
-                draft_model_path, "hidden_norm.weight", device=device
-            )
+            for k in fc_keys:
+                try:
+                    self.fc_weight = load_checkpoint_tensor(
+                        draft_model_path, k, device=device
+                    )
+                    break
+                except ValueError:
+                    continue
+            if self.fc_weight is None:
+                raise ValueError(f"checkpoint does not contain any of {fc_keys}")
+            norm_weight = None
+            for k in norm_keys:
+                try:
+                    norm_weight = load_checkpoint_tensor(
+                        draft_model_path, k, device=device
+                    )
+                    break
+                except ValueError:
+                    continue
+            if norm_weight is None:
+                raise ValueError(f"checkpoint does not contain any of {norm_keys}")
             self.out_features, self.in_features = (
                 int(self.fc_weight.shape[0]),
                 int(self.fc_weight.shape[1]),
@@ -128,10 +145,12 @@ class TargetFeatureProjector:
             index = checkpoint / "model.safetensors.index.json"
             if index.is_file():
                 weight_map = json.loads(index.read_text())["weight_map"]
-                shards = (
-                    [checkpoint / weight_map["fc.weight"]]
-                    if "fc.weight" in weight_map
-                    else []
+                shards = sorted(
+                    {
+                        checkpoint / weight_map[k]
+                        for k in (*fc_keys, *norm_keys)
+                        if k in weight_map
+                    }
                 )
             else:
                 shards = sorted(checkpoint.glob("*.safetensors"))
@@ -140,12 +159,16 @@ class TargetFeatureProjector:
             for shard in shards:
                 with safe_open(shard, framework="pt", device="cpu") as reader:
                     keys = reader.keys()
-                    if "fc.weight" in keys:
-                        shape = reader.get_slice("fc.weight").get_shape()
-                    if "hidden_norm.weight" in keys:
+                    for k in fc_keys:
+                        if k in keys:
+                            shape = reader.get_slice(k).get_shape()
+                            break
+                    if any(k in keys for k in norm_keys):
                         has_norm = True
             if shape is None or not has_norm:
-                raise ValueError("checkpoint does not contain fc.weight and hidden_norm.weight")
+                raise ValueError(
+                    f"checkpoint does not contain fc ({fc_keys}) and norm ({norm_keys})"
+                )
             self.out_features, self.in_features = int(shape[0]), int(shape[1])
 
     def __call__(self, features):
@@ -224,6 +247,21 @@ class NativeExecutor:
         self.capture_target_features = self.capabilities.uses_target_features
         tp = 1 if draft else args.target_tp
         target_path = resolve_checkpoint(args.model)
+        target_cfg = json.loads((target_path / "config.json").read_text())
+        target_attn_backend = (
+            "triton"
+            if target_cfg.get("model_type") in ("gemma4", "gemma4_text", "muse_glimmer", "muse_glimmer_text")
+            else "flashinfer"
+        )
+        draft_attn_backend = "flashinfer"
+        if getattr(args, "draft_model", None):
+            draft_cfg_path = resolve_checkpoint(args.draft_model) / "config.json"
+            if draft_cfg_path.is_file():
+                draft_cfg = json.loads(draft_cfg_path.read_text())
+                if draft_cfg.get("use_sliding_window") or (
+                    "sliding_attention" in (draft_cfg.get("layer_types") or ())
+                ):
+                    draft_attn_backend = "triton"
         hybrid_options = {}
         self.hybrid_target = None
         if not draft:
@@ -251,8 +289,13 @@ class NativeExecutor:
             cuda_graph_max_bs_decode=args.microbatch,
             disable_radix_cache=True,
             skip_tokenizer_init=True,
-            attention_backend="flashinfer",
-            speculative_draft_attention_backend="flashinfer",
+            attention_backend=target_attn_backend,
+            speculative_draft_attention_backend=draft_attn_backend,
+            **(
+                dict(swa_full_tokens_ratio=1.0, chunked_prefill_size=-1)
+                if (target_attn_backend == "triton" or draft_attn_backend == "triton")
+                else {}
+            ),
             random_seed=1,
             page_size=1,
         )
@@ -282,7 +325,7 @@ class NativeExecutor:
             nccl_port=args.local_port,
             is_draft_worker=draft,
             context_length=self.capacity,
-            draft_attention_backend="flashinfer" if draft else None,
+            draft_attention_backend=draft_attn_backend if draft else None,
         )
         self.runner = self.worker.model_runner
         if not draft:
@@ -361,7 +404,7 @@ class NativeExecutor:
             if envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get() < workspace_bytes:
                 envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(workspace_bytes)
         self.worker.init_attention_backends()
-        if not draft and not hybrid_options:
+        if not draft and not hybrid_options and target_attn_backend == "flashinfer":
             from sglang.srt.layers.attention.flashinfer_verify_tile64 import (
                 enable_verify_tile64,
             )
@@ -377,7 +420,7 @@ class NativeExecutor:
             backends.extend(self.runner.decode_attn_backend_group or [])
             for backend in {id(b): b for b in backends if b is not None}.values():
                 enlarge_prefill_plan_workspace(backend, args.microbatch)
-        if hybrid_options:
+        if hybrid_options.get("enable_linear_replayssm_spec"):
             from .hybrid_target import HybridTargetState
 
             self.hybrid_target = HybridTargetState(self.runner, self.request_count)

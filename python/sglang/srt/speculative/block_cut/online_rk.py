@@ -270,7 +270,12 @@ def select_online_rk_exact(
     else:
         cycle_ms = (v_ms_t[:, None] + draft_ms_t[None, :]).clamp_min(1e-4)
 
-    tps = exp_mat / cycle_ms - 1e-6 * r_ms_t[None, :]
+    if paired:
+        free_draft = (draft_ms_t[None, :] + ov_t[:, None]) <= v_ms_t[:, None]
+        tie = torch.where(free_draft, 1e-6 * eff_r_t[None, :].float(), -1e-6 * r_ms_t[None, :])
+    else:
+        tie = -1e-6 * r_ms_t[None, :]
+    tps = exp_mat / cycle_ms + tie
     flat_best = int(tps.reshape(-1).argmax().item())
     best_ki = flat_best // num_r
     best_ri = flat_best % num_r

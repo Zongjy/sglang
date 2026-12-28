@@ -40,29 +40,29 @@ class RemoteDraftExecutor(NativeExecutor):
             raise ValueError("psd_tbo does not support Domino DFlash")
         self.mask = cfg.mask_token_id
         self.model.set_block_size(self.window)
-        self.embedding = load_checkpoint_tensor(args.model, "model.embed_tokens.weight")
-        self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
-        mask_path = resolve_checkpoint(args.draft_model) / "mask_embedding.pt"
-        if mask_path.exists():
-            saved = torch.load(mask_path, map_location=self.device, weights_only=True)
-            if saved["mask_token_id"] != self.mask or saved.get("per_position"):
-                raise ValueError("unsupported trained mask embedding")
-            self.embedding[self.mask].copy_(saved["embedding"])
-        from .cuda_graph import (
-            BoundedDraftHead,
-            ContextKVGraphs,
-            DraftHead,
-            enlarge_prefill_plan_workspace,
+        target_cfg = json.loads((resolve_checkpoint(args.model) / "config.json").read_text())
+        target_text_cfg = target_cfg.get("text_config", target_cfg)
+        if self.runner.model_config.vocab_size is None:
+            self.runner.model_config.vocab_size = 1
+        output_multiplier = cfg.output_multiplier
+        final_logit_softcapping = cfg.final_logit_softcapping
+        self.embed_scale = (
+            math.sqrt(float(target_text_cfg["hidden_size"]))
+            if target_cfg.get("model_type") in ("gemma4", "gemma4_text")
+            else 1.0
         )
-
-        self._fused_kv_helper = self._init_fused_kv_helper()
-        self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
+        self.embedding = load_checkpoint_tensor(args.model, "model.embed_tokens.weight")
         mask_path = resolve_checkpoint(args.draft_model) / "mask_embedding.pt"
         if mask_path.exists():
+            self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
             saved = torch.load(mask_path, map_location=self.device, weights_only=True)
             if saved["mask_token_id"] != self.mask or saved.get("per_position"):
                 raise ValueError("unsupported trained mask embedding")
             self.embedding[self.mask].copy_(saved["embedding"])
+        elif target_text_cfg.get("tie_word_embeddings", False):
+            self.head = self.embedding
+        else:
+            self.head = load_checkpoint_tensor(args.model, "lm_head.weight")
         from .cuda_graph import (
             BoundedDraftHead,
             ContextKVGraphs,
@@ -107,7 +107,14 @@ class RemoteDraftExecutor(NativeExecutor):
             )
             self.proposer = self.selector_proposer
         else:
-            self.draft_head = DraftHead(self.head, self.window, args.microbatch, fused=fused)
+            self.draft_head = DraftHead(
+                self.head,
+                self.window,
+                args.microbatch,
+                fused=fused,
+                output_multiplier=output_multiplier,
+                final_logit_softcapping=final_logit_softcapping,
+            )
             if self.graph_enabled:
                 self.runner.capture_tail_hooks.append(self.draft_head.capture_hook)
             self.worker.init_cuda_graphs(capture_decode_cuda_graph=self.graph_enabled)
@@ -134,7 +141,11 @@ class RemoteDraftExecutor(NativeExecutor):
                     self.runner.decode_cuda_graph_runner = self.dense_graph
                     self.runner.capture_tail_hooks.append(capture_head)
                 self.bounded_head = BoundedDraftHead(
-                    self.head, args.microbatch * (self.window - 1), fused=fused
+                    self.head,
+                    args.microbatch * (self.window - 1),
+                    fused=fused,
+                    output_multiplier=output_multiplier,
+                    final_logit_softcapping=final_logit_softcapping,
                 )
             self.proposer = IndependentBlockProposer(
                 draft_head=self.draft_head,
@@ -462,7 +473,12 @@ class RemoteDraftExecutor(NativeExecutor):
                 counts=[self.window] * batch,
                 tokens=tokens.flatten(),
                 draft=True,
-                embeds=F.embedding(tokens.flatten(), self.embedding),
+                embeds=(
+                    F.embedding(tokens.flatten(), self.embedding)
+                    * getattr(self, "embed_scale", 1.0)
+                    if getattr(self, "embed_scale", 1.0) != 1.0
+                    else F.embedding(tokens.flatten(), self.embedding)
+                ),
                 model_gate=model_gate,
             )
             graph = self.runner.decode_cuda_graph_runner

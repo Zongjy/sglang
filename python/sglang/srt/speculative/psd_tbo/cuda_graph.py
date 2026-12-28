@@ -48,11 +48,29 @@ def run_bucket(state):
     return state.result
 
 
-def chunked_greedy(hidden, weight, chunk=128, *, fused=False):
+def chunked_greedy(
+    hidden,
+    weight,
+    chunk=128,
+    *,
+    fused=False,
+    output_multiplier=1.0,
+    final_logit_softcapping=None,
+):
     """Greedy token and softmax confidence, in fixed vocabulary chunks."""
     proposed, confidence = [], []
     for part in hidden.split(chunk):
         logits = F.linear(part, weight)
+        if output_multiplier != 1.0:
+            logits.mul_(float(output_multiplier))
+        if final_logit_softcapping is not None:
+            cap = float(final_logit_softcapping)
+            if logits.is_cuda:
+                from sglang.srt.layers.logits_processor import fused_softcap
+
+                fused_softcap(logits, cap)
+            else:
+                logits = (logits.float() / cap).tanh().mul(cap).to(logits.dtype)
         if fused:
             from ..draft_distribution_confidence import greedy_tokens_and_confidence
 
@@ -172,8 +190,19 @@ class DraftHead:
     another draft replay; the response owns a separate candidate tensor.
     """
 
-    def __init__(self, weight, window, max_batch, *, fused=False):
+    def __init__(
+        self,
+        weight,
+        window,
+        max_batch,
+        *,
+        fused=False,
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    ):
         self.fused = fused
+        self.output_multiplier = float(output_multiplier)
+        self.final_logit_softcapping = final_logit_softcapping
         # Wider chunks amortize vocabulary reduction and GEMM launches.
         self.chunk = 256 if fused else 128
         self.weight, self.window = weight, window
@@ -188,7 +217,12 @@ class DraftHead:
             -1, self.weight.shape[1]
         )
         proposed, confidence = chunked_greedy(
-            hidden, self.weight, chunk=self.chunk, fused=self.fused
+            hidden,
+            self.weight,
+            chunk=self.chunk,
+            fused=self.fused,
+            output_multiplier=self.output_multiplier,
+            final_logit_softcapping=self.final_logit_softcapping,
         )
         return proposed.view(batch, -1), confidence.view(batch, -1)
 
@@ -208,19 +242,44 @@ class BoundedDraftHead:
     """Replay packed vocabulary projections at supported row counts."""
 
     class Bucket:
-        def __init__(self, hidden, weight, chunk, fused):
+        def __init__(
+            self,
+            hidden,
+            weight,
+            chunk,
+            fused,
+            output_multiplier=1.0,
+            final_logit_softcapping=None,
+        ):
             self.hidden = hidden
             self.weight = weight
             self.chunk = chunk
             self.fused = fused
+            self.output_multiplier = float(output_multiplier)
+            self.final_logit_softcapping = final_logit_softcapping
 
         def run_model(self):
             return chunked_greedy(
-                self.hidden, self.weight, chunk=self.chunk, fused=self.fused,
+                self.hidden,
+                self.weight,
+                chunk=self.chunk,
+                fused=self.fused,
+                output_multiplier=self.output_multiplier,
+                final_logit_softcapping=self.final_logit_softcapping,
             )
 
-    def __init__(self, weight, max_rows, *, fused=False):
+    def __init__(
+        self,
+        weight,
+        max_rows,
+        *,
+        fused=False,
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    ):
         self.buckets = {}
+        self.output_multiplier = float(output_multiplier)
+        self.final_logit_softcapping = final_logit_softcapping
         grid = range(DRAFT_CUT_ROW_QUANTUM, max_rows, DRAFT_CUT_ROW_QUANTUM)
         if not grid:
             return
@@ -231,8 +290,16 @@ class BoundedDraftHead:
         bytes_per_row = weight.shape[0] * (weight.element_size() + 2 * 4)
         max_chunk = max(128, available // (2 * bytes_per_row))
         self.buckets = capture_cuda_buckets(
-            weight.device, grid,
-            lambda rows: self.Bucket(hidden[:rows], weight, min(rows, max_chunk), fused),
+            weight.device,
+            grid,
+            lambda rows: self.Bucket(
+                hidden[:rows],
+                weight,
+                min(rows, max_chunk),
+                fused,
+                output_multiplier=output_multiplier,
+                final_logit_softcapping=final_logit_softcapping,
+            ),
         )
         self.head_ms = {}
         stream = torch.cuda.current_stream(weight.device)

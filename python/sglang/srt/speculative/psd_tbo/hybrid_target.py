@@ -12,8 +12,10 @@ def hybrid_target_options(checkpoint, args, *, optimized=True):
     """Select the ReplaySSM-backed packed verify path for Qwen3.5 text input."""
     config = json.loads((checkpoint / "config.json").read_text())
     model_type = config.get("model_type")
-    if model_type in {"qwen3", "llama"}:
+    if model_type in {"qwen3", "llama", "gemma4", "gemma4_text"}:
         return {}
+    if model_type in {"muse_glimmer", "muse_glimmer_text"}:
+        return dict(language_model_only=True) if "vision_config" in config else {}
     if model_type not in {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"}:
         raise ValueError(f"unsupported PSD target model_type: {model_type!r}")
     if (

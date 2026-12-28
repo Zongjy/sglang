@@ -15,6 +15,8 @@ selection via:
 
 from __future__ import annotations
 
+import math
+
 from collections import deque
 
 import torch
@@ -427,7 +429,7 @@ class OnlineDraftCutController:
         self.depth = int(block_size) - 1
         self.hist_t = int(hist_t)
         self.min_sparse_batch = max(1, int(min_sparse_batch))
-        self.stats = dict(steps=0, online_steps=0, dense_cold_steps=0)
+        self.stats = dict(steps=0, online_steps=0, dense_cold_steps=0, dense_verify_bound_steps=0)
 
     @staticmethod
     def request_avg_len(request: dict) -> float:
@@ -487,6 +489,24 @@ class OnlineDraftCutController:
             cost.predict_head_ms(bs, context, committed, dense_rows, dense_rows)
         )
         aux_ms = float(getattr(cost, "aux_post_ms", 0.0)) if include_aux else 0.0
+        if paired:
+            known = [v for v in avg_lens if v >= 0.0]
+            mean_v = (sum(known) / len(known)) if known else 1.0
+            p_est = 0
+            for v, lim in zip(avg_lens, limits):
+                lim_i = int(lim)
+                if lim_i <= 0:
+                    continue
+                eff = v if v >= 0.0 else mean_v
+                p_est += min(lim_i, max(1, int(math.ceil(max(0.0, eff)))))
+            v_expected = verify_grid[-1][1]
+            for k_grid, v_ms_grid, _ in verify_grid:
+                if k_grid >= p_est:
+                    v_expected = float(v_ms_grid)
+                    break
+            if (dense_draft_ms + aux_ms) <= v_expected:
+                self.stats["dense_verify_bound_steps"] += 1
+                return None
         draft_base_ms = max(0.001, dense_draft_ms - dense_head_ms) + aux_ms
         self.stats["online_steps"] += 1
         return dict(

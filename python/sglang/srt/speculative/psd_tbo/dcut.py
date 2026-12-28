@@ -32,7 +32,7 @@ class CostModel:
         grid = profile.get("verify_graph_tokens", [])
         if grid != sorted(set(grid)) or any(type(n) is not int or n <= 0 for n in grid):
             raise ValueError("invalid verify graph grid")
-        kinds = ["verify", "draft", "overlap_draft"]
+        kinds = ["verify", "draft"]
         if "serial_verify" in profile:
             kinds.append("serial_verify")
         for kind in kinds:
@@ -192,11 +192,6 @@ class CostModel:
             if (not paired) and bs <= self.max_profiled_batch("serial_verify")
             else "verify"
         )
-        reference_draft = (
-            self.predict("draft", bs, context, self.profile.get("overlap_committed", min(4, window)))
-            if paired
-            else 0.0
-        )
         grid = self.profile.get("verify_graph_tokens", ())
         result = []
         seen_k = set()
@@ -211,12 +206,7 @@ class CostModel:
                 seen_k.add(k)
                 length = positions / bs
                 v_ms = float(self.predict(verify_kind, bs, context, length))
-                ov_delta = (
-                    max(0.0, float(self.predict("overlap_draft", bs, context, length)) - float(reference_draft))
-                    if paired
-                    else 0.0
-                )
-                result.append((k, v_ms, ov_delta))
+                result.append((k, v_ms, 0.0))
         if not result:
             for length in range(2, window + 1):
                 k = min(legal, bs * (length - 1))
@@ -224,12 +214,7 @@ class CostModel:
                     continue
                 seen_k.add(k)
                 v_ms = float(self.predict(verify_kind, bs, context, length))
-                ov_delta = (
-                    max(0.0, float(self.predict("overlap_draft", bs, context, length)) - float(reference_draft))
-                    if paired
-                    else 0.0
-                )
-                result.append((k, v_ms, ov_delta))
+                result.append((k, v_ms, 0.0))
                 if k >= legal:
                     break
         return result
@@ -284,19 +269,10 @@ class CostModel:
         last = bisect_left(grid, bs + legal_budget)
         if last == len(grid):
             raise ValueError("verify budget exceeds captured graph capacity")
-        reference_draft = self.predict(
-            "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
-        )
         costs = {}
         for positions in grid[first:last + 1]:
             length = positions / bs
-            draft_ms = base_draft
-            if objective != "period" and peer is not None:
-                draft_ms = max(
-                    base_draft, base_draft + self.predict("overlap_draft", bs, context, length)
-                    - reference_draft,
-                )
-            costs[positions] = self.predict(verify_kind, bs, context, length), draft_ms
+            costs[positions] = self.predict(verify_kind, bs, context, length), base_draft
         return costs
 
     def select(
@@ -328,7 +304,7 @@ class CostModel:
         """
         bs = len(confidence)
         if (
-            objective not in ("verify", "tbo_period", "period")
+            objective not in ("verify", "tbo_period", "period", "serial_sum")
             or not math.isfinite(overhead_ms)
             or overhead_ms < 0
         ):
@@ -369,25 +345,12 @@ class CostModel:
             verify_curve = [
                 (k, self.predict(verify_kind, bs, context, k)) for k in range(1, window + 1)
             ]
-            reference_draft = self.predict(
-                "draft", bs, context, self.profile.get("overlap_committed", min(4, window))
-            )
-
-            def draft_cost(length):
-                if objective == "period" or peer is None:
-                    return base_draft
-                return max(
-                    base_draft,
-                    base_draft + self.predict("overlap_draft", bs, context, length)
-                    - reference_draft,
-                )
-
-            draft_curve = [(k, draft_cost(k)) for k in range(1, window + 1)]
         gains = _ranked_gains(ranked, bs)
-        best, best_period = None, None
+        best_period = None
 
         def period_cost(verify_ms, draft_ms):
-            return max(verify_ms, draft_ms) + overhead_ms
+            base = (verify_ms + draft_ms) if objective == "serial_sum" else max(verify_ms, draft_ms)
+            return base + overhead_ms
 
         def candidate(index, executed, verify_ms, draft_ms):
             gain = gains[index]
@@ -399,10 +362,9 @@ class CostModel:
                 estimated_draft_ms=draft_ms,
                 objective_mat_per_ms=gain / bs / verify_ms,
                 estimated_period_ms=period_cost(verify_ms, draft_ms),
-                feasible=verify_ms >= margin * draft_ms,
             )
 
-        if graph_costs and objective == "tbo_period":
+        if graph_costs:
             periods = [
                 (min(len(ranked), executed - bs), period_cost(verify_ms, draft_ms))
                 for executed, (verify_ms, draft_ms) in graph_costs.items()
@@ -410,69 +372,24 @@ class CostModel:
             index, bucket = _best_period_budget(gains, bs, periods)
             executed = list(graph_costs)[bucket]
             best_period = candidate(index, executed, *graph_costs[executed])
-        elif graph_costs:
-            # All positions in one captured graph bucket have identical V/D.
-            # Nonnegative prefix gains attain the maximum at its last legal K.
-            lo = 0
-            for executed, (verify_ms, draft_ms) in graph_costs.items():
-                hi = min(len(ranked), executed - bs)
-                period = period_cost(verify_ms, draft_ms)
-                if verify_ms >= margin * draft_ms:
-                    c = candidate(
-                        _earliest_tie(gains, bs, lo, hi, verify_ms), executed, verify_ms, draft_ms
-                    )
-                    if (
-                        best is None
-                        or c["objective_mat_per_ms"] > best["objective_mat_per_ms"]
-                    ):
-                        best = c
-                c = candidate(
-                    _earliest_tie(gains, bs, lo, hi, period), executed, verify_ms, draft_ms
-                )
-                if (
-                    best_period is None
-                    or c["expected_mat"] / period
-                    > best_period["expected_mat"] / best_period["estimated_period_ms"]
-                ):
-                    best_period = c
-                lo = hi + 1
         else:
-            # Eager execution has a different cost at each budget.
+            draft_ms = base_draft if peer is not None else 0.0
             for index in range(len(ranked) + 1):
                 positions = bs + index
                 executed = self.executed_positions(positions)
-                if graph_costs:
-                    verify_ms, draft_ms = graph_costs[executed]
-                else:
-                    verify_ms = interpolate(verify_curve, positions / bs)
-                    draft_ms = (
-                        interpolate(draft_curve, positions / bs)
-                        if peer is not None
-                        else 0.0
-                    )
+                verify_ms = interpolate(verify_curve, positions / bs)
                 c = candidate(index, executed, verify_ms, draft_ms)
-                if c["feasible"] and (
-                    best is None
-                    or c["objective_mat_per_ms"] > best["objective_mat_per_ms"]
-                ):
-                    best = c
                 if (
                     best_period is None
                     or c["expected_mat"] / c["estimated_period_ms"]
                     > best_period["expected_mat"] / best_period["estimated_period_ms"]
                 ):
                     best_period = c
-        if objective in ("period", "tbo_period"):
-            selected = best_period
-            reason = ("max_mat_per_tbo_period" if objective == "tbo_period"
-                      else "max_mat_per_period")
-        else:
-            selected = best or best_period
-            reason = (
-                "no_peer"
-                if peer is None
-                else "feasible" if best is not None else "no_feasible_budget"
-            )
+        selected = best_period
+        reason = (
+            "max_mat_per_serial_sum" if objective == "serial_sum"
+            else "max_mat_per_tbo_period"
+        )
         keep = _chain_keep(ranked, bs, selected["verify_positions"] - bs)
         selected["keep"] = keep
         selected.update(
