@@ -1097,7 +1097,12 @@ class Gemma4ForCausalLM(PreTrainedModel):
         self.model = Gemma4TextModel(
             config=config, quant_config=quant_config, prefix=add_prefix("model", prefix)
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(
+            config,
+            skip_all_gather=(
+                self.pp_group.world_size == 1 and self.config.tie_word_embeddings
+            ),
+        )
 
         # tie_word_embeddings ties lm_head to embed_tokens, but with PP those
         # tensors live on opposite ranks (first vs last).  In the PP > 1 case

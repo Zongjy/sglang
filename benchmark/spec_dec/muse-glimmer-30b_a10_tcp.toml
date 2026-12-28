@@ -1,0 +1,89 @@
+# meta-models/Muse-Glimmer-30B + meta-models/Muse-Glimmer-30B-assistant (DFlash1, B=16)
+# 2x RTX PRO 6000 (jg03 GPUs 4,5) Target + 1x A10 (gpu02 GPU 0) Draft over TCP.
+[benchmark]
+methods = ["ar", "dflash", "dflash-verify-cut", "dflash-tbo-verify-cut"]
+method-labels = [
+    "AR",
+    "dflash",
+    "dflash+verify-cut",
+    "dflash+verify-cut+draft-cut",
+    "dflash+tbo+verify-cut+async_overlap",
+    "dflash+tbo+verify-cut+draft-cut+async_overlap",
+]
+draft-cut = ["off", "on"]
+async_overlap = ["on"]
+dataset-dir = "dataset/dcut_muse-glimmer-30b_5ds"
+datasets = ["humaneval", "mbpp", "math500", "gsm8k", "sharegpt"]
+concurrency = [64, 128, 192, 256]
+steady-concurrency = true
+num-requests = 768
+request-rate = "saturated"
+repeats = 1
+seed = 1
+
+target-model = "/home/liyi/models/Muse-Glimmer-30B"
+dflash-model = "/home/liyi/models/Muse-Glimmer-30B-assistant"
+draft-target-model = "/home/liyi/models/muse-glimmer-30b-draft-stub"
+draft-dflash-model = "/home/liyi/models/Muse-Glimmer-30B-assistant"
+dflash-draft-tokens = 16
+psd-dflash-backend = "dflash"
+psd-draft-head = "torch"
+psd-draft-head-overrides = ["dflash+tbo+verify-cut+draft-cut+async_overlap=fused"]
+output-root = "results/muse-glimmer-30b_a10_tcp"
+dflash-sps-table = "results/muse-glimmer-30b_a10_tcp/cost/dflash.json"
+psd-cost-profile = "results/muse-glimmer-30b_a10_tcp/cost/{method}_c{concurrency}{draft_head_suffix}{sampling_suffix}.json"
+
+gpus = "2,6"
+psd-gpus = "2,6"
+draft-gpus = "0"
+draft-host = "10.16.81.26"
+draft-repo = "/home/liyi/sglang"
+draft-python = "/home/liyi/sglang/bin/draft-python"
+target-address = "172.18.41.221"
+target-iface = "eno5np0"
+draft-iface = "ens4f1np1"
+nccl-net = "Socket"
+http-port = 29750
+transport-port = 29760
+local-port = 29850
+draft-local-port = 29860
+
+mem-fraction-static = 0.72
+cuda-graph-bs-decode = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256]
+psd-target-mem-fraction-static = 0.78
+psd-draft-mem-fraction-static = 0.56
+psd-prefill-token-budget = 2048
+psd-pending-packet-mib = 256
+target-kv-offload-fraction = 0.0
+prompt-max-tokens = 818
+max-tokens = 1024
+ignore-eos = false
+temperature = 0.0
+top-p = 1.0
+warmup-requests = 32
+warmup-max-tokens = 1024
+warmup-concurrency = 32
+startup-timeout = 1800
+case-timeout = 7200
+request-timeout-s = 3600
+cooldown-s = 2
+hf-hub-offline = "1"
+auto-profile-contexts = [128, 512, 1024, 1536]
+auto-profile-samples = 3
+
+[profile]
+kind = "all"
+draft-kind = "dflash"
+2d = true
+batch-size = [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256]
+verify-caps = [1, 2, 3, 4, 8, 16]
+input-len = 128
+min-steady-steps = 12
+min-steady-seconds = 0.2
+repeats = 1
+reuse = true
+
+[prepare]
+max-source-rows = 1000
+[prepare.sources]
+sharegpt = "dataset/sharegpt.jsonl"

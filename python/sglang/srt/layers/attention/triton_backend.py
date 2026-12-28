@@ -143,6 +143,7 @@ class TritonAttnBackend(AttentionBackend):
     # CUDA-graph replay rebuilds metadata from preallocated kv_indptr/kv_indices
     # buffers; it never reads seq_lens_cpu / seq_lens_sum.
     needs_cpu_seq_lens: bool = False
+    supports_ragged_verify_graph: bool = True
 
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
@@ -567,14 +568,31 @@ class TritonAttnBackend(AttentionBackend):
             and getattr(spec_info, "draft_token_num", None) is not None
         ):
             num_draft_tokens = int(spec_info.draft_token_num)
-        qo_indptr = self.qo_indptr[: bs + 1]
-        qo_indptr[: bs + 1] = torch.arange(
-            0,
-            (1 + bs) * num_draft_tokens,
-            step=num_draft_tokens,
-            dtype=torch.int32,
-            device=self.device,
+        ragged_layout = (
+            getattr(spec_info, "ragged_verify_layout", None)
+            if spec_info is not None
+            else None
         )
+        qo_indptr = self.qo_indptr[: bs + 1]
+        verify_lens = None
+        if ragged_layout is not None:
+            padded = (
+                ragged_layout
+                if (ragged_layout.bs == bs and ragged_layout.cap is not None)
+                else ragged_layout.padded_to_bucket(
+                    padded_bs=bs, cap=num_draft_tokens
+                )
+            )
+            qo_indptr.copy_(padded.qo_indptr_device)
+            verify_lens = padded.verify_lens
+        else:
+            qo_indptr[: bs + 1] = torch.arange(
+                0,
+                (1 + bs) * num_draft_tokens,
+                step=num_draft_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            )
         kv_indptr = self._fill_kv_indptr_and_indices(
             bs, seq_lens, req_pool_indices, self.cuda_graph_kv_indices
         )
@@ -608,7 +626,10 @@ class TritonAttnBackend(AttentionBackend):
             custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
         else:
             custom_mask = None
-        seq_mask_len = num_draft_tokens * (seq_lens + num_draft_tokens)
+        if verify_lens is not None:
+            seq_mask_len = verify_lens * (seq_lens[:bs] + verify_lens)
+        else:
+            seq_mask_len = num_draft_tokens * (seq_lens + num_draft_tokens)
         mask_indptr = self.mask_indptr[: bs + 1]
         mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         return (
@@ -898,13 +919,21 @@ class TritonAttnBackend(AttentionBackend):
                 and getattr(spec_info, "draft_token_num", None) is not None
             ):
                 num_draft_tokens = int(spec_info.draft_token_num)
-            qo_indptr = torch.arange(
-                0,
-                (1 + bs) * num_draft_tokens,
-                step=num_draft_tokens,
-                dtype=torch.int32,
-                device=self.device,
+            ragged_layout = (
+                getattr(spec_info, "ragged_verify_layout", None)
+                if spec_info is not None
+                else None
             )
+            if ragged_layout is not None:
+                qo_indptr = ragged_layout.qo_indptr_device
+            else:
+                qo_indptr = torch.arange(
+                    0,
+                    (1 + bs) * num_draft_tokens,
+                    step=num_draft_tokens,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             # gpu_only: seq_lens_sum may be None; over-allocate is safe (ragged write).
             seq_lens_sum = forward_batch.seq_lens_sum
             if seq_lens_sum is None:
@@ -938,13 +967,23 @@ class TritonAttnBackend(AttentionBackend):
                 )
 
             custom_mask = spec_info.custom_mask
-            seq_mask_len = num_draft_tokens * (
-                forward_batch.seq_lens + num_draft_tokens
-            )
+            if ragged_layout is not None:
+                seq_mask_len = ragged_layout.verify_lens * (
+                    forward_batch.seq_lens + ragged_layout.verify_lens
+                )
+                max_extend_len = (
+                    max(ragged_layout.verify_lens_cpu)
+                    if ragged_layout.verify_lens_cpu is not None
+                    else num_draft_tokens
+                )
+            else:
+                seq_mask_len = num_draft_tokens * (
+                    forward_batch.seq_lens + num_draft_tokens
+                )
+                max_extend_len = num_draft_tokens
             mask_indptr = self.mask_indptr
             mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
             mask_indptr = mask_indptr[: bs + 1]
-            max_extend_len = num_draft_tokens
             num_kv_splits = None
             attn_logits = None
             attn_lse = None
@@ -1707,6 +1746,7 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd is not None
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 k.contiguous(),
@@ -2015,7 +2055,15 @@ class TritonAttnBackend(AttentionBackend):
                 )
             else:
                 # Infer from spec_info: prefix_len = seq_len - draft_token_num
-                if forward_batch.spec_info is not None and hasattr(
+                if forward_batch.spec_info is not None and (
+                    getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+                    is not None
+                ):
+                    rl = forward_batch.spec_info.ragged_verify_layout
+                    vl = rl.verify_lens[:bs] if rl.bs >= bs else rl.padded_to_bucket(padded_bs=bs, cap=self.num_draft_tokens).verify_lens
+                    extend_prefix_lens = forward_batch.seq_lens[:bs] - vl
+                    window_start_pos = extend_prefix_lens - window_kv_lens
+                elif forward_batch.spec_info is not None and hasattr(
                     forward_batch.spec_info, "draft_token_num"
                 ):
                     extend_prefix_lens = (
@@ -2051,7 +2099,17 @@ class TritonAttnBackend(AttentionBackend):
         # In speculative decoding, we can infer these from spec_info or compute them
         if forward_batch.extend_seq_lens is None:
             # TARGET_VERIFY mode: infer extend_seq_lens from spec_info
-            if forward_batch.spec_info is not None and hasattr(
+            if forward_batch.spec_info is not None and (
+                getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+                is not None
+            ):
+                rl = forward_batch.spec_info.ragged_verify_layout
+                extend_seq_lens = (
+                    rl.verify_lens[:bs]
+                    if rl.bs >= bs
+                    else rl.padded_to_bucket(padded_bs=bs, cap=self.num_draft_tokens).verify_lens
+                )
+            elif forward_batch.spec_info is not None and hasattr(
                 forward_batch.spec_info, "draft_token_num"
             ):
                 draft_token_num = forward_batch.spec_info.draft_token_num

@@ -268,10 +268,32 @@ def _native_admission_limit(settings, concurrency):
     return concurrency + 1 if settings.fixed_batch else concurrency
 
 
+def _is_gemma4_model(path):
+    cfg_path = Path(path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        return json.loads(cfg_path.read_text()).get("model_type") in ("gemma4", "gemma4_text")
+    except (OSError, ValueError):
+        return False
+
+
+def _is_muse_glimmer_model(path):
+    cfg_path = Path(path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        return json.loads(cfg_path.read_text()).get("model_type") in ("muse_glimmer", "muse_glimmer_text")
+    except (OSError, ValueError):
+        return False
+
+
 def _server_command(method, settings, concurrency):
     inherited = os.environ.get("PYTHONPATH")
+    is_gemma4 = _is_gemma4_model(settings.target_model)
+    is_muse_glimmer = _is_muse_glimmer_model(settings.target_model)
     entrypoint = [settings.sglang_bin, "serve"]
-    if settings.gdn_replayssm and settings.sglang_bin == str(REPO / ".venv/bin/sglang"):
+    if (settings.gdn_replayssm or is_gemma4 or is_muse_glimmer) and settings.sglang_bin == str(REPO / ".venv/bin/sglang"):
         # A shared virtualenv's CLI script may point at another source tree.
         entrypoint = [settings.python_bin, "-m", "sglang.launch_server"]
     argv = [
@@ -314,6 +336,16 @@ def _server_command(method, settings, concurrency):
         argv += ["--cuda-graph-bs-decode", *(str(b) for b in tiers)]
     if settings.chunked_prefill_size is not None:
         argv += ["--chunked-prefill-size", str(settings.chunked_prefill_size)]
+    if (settings.gdn_replayssm or is_gemma4 or is_muse_glimmer) and "--context-length" not in method.args:
+        # Cap Triton cuda_graph_kv_indices (max_num_tokens * max_context_len * 8 B)
+        # to the workload context bound instead of 128K-256K default (saves ~4-8 GiB).
+        native_ctx = max(
+            4096,
+            (settings.prompt_max_tokens or 2048)
+            + max(settings.warmup_max_tokens, settings.max_tokens)
+            + 512,
+        )
+        argv += ["--context-length", str(native_ctx)]
     if settings.gdn_replayssm:
         argv += [
             "--attention-backend", "flashinfer",
@@ -332,10 +364,27 @@ def _server_command(method, settings, concurrency):
             ]
         else:
             argv.append("--enable-linear-replayssm")
+    elif is_gemma4:
+        argv += [
+            "--attention-backend", "triton",
+            "--disable-custom-all-reduce",
+        ]
+        if "--speculative-algorithm" in method.args:
+            argv += ["--speculative-draft-attention-backend", "triton"]
+    elif is_muse_glimmer:
+        argv += [
+            "--attention-backend", "triton",
+            "--language-model-only",
+            "--disable-custom-all-reduce",
+            "--max-total-tokens", "655360",
+        ]
+        if "--speculative-algorithm" in method.args:
+            argv += ["--speculative-draft-attention-backend", "triton"]
     env = (
         ("CUDA_VISIBLE_DEVICES", settings.gpus),
         *method.env,
-        *((("NCCL_IB_DISABLE", "1"),) if settings.gdn_replayssm else ()),
+        *((("NCCL_IB_DISABLE", "1"),) if (settings.gdn_replayssm or is_gemma4 or is_muse_glimmer) else ()),
+        *((("SGLANG_SWA_EVICTION_INTERVAL", "4"),) if (is_gemma4 or is_muse_glimmer) else ()),
         ("PYTHONPATH", f"{REPO}/python" + (f":{inherited}" if inherited else "")),
         ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
         ("HF_HUB_OFFLINE", settings.hf_hub_offline),

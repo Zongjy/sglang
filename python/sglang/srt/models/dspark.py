@@ -34,14 +34,18 @@ StepSampler = Callable[[torch.Tensor, int], torch.Tensor]
 def gather_and_crop_vocab(
     local_logits: torch.Tensor, lm_head: nn.Module
 ) -> torch.Tensor:
+    org_vocab_size = getattr(lm_head, "org_vocab_size", None)
+    if org_vocab_size is None:
+        # Unsharded nn.Embedding (e.g. Gemma4 tied embedding) already holds full vocab.
+        return local_logits
     full_logits = tensor_model_parallel_all_gather(local_logits, dim=-1)
-    return full_logits[..., : int(lm_head.org_vocab_size)]
+    return full_logits[..., : int(org_vocab_size)]
 
 
 def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
-    quant_method = lm_head.quant_method
+    quant_method = getattr(lm_head, "quant_method", None)
     if should_apply_lm_head_quant_method(lm_head, quant_method):
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
@@ -553,6 +557,8 @@ class DSparkDraftMixin:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self._fused_kv_write_cache = None
         self.logits_mup_width_multiplier = None
+        self.logits_output_multiplier = 1.0
+        self.logits_final_softcapping = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
         self.is_independent_draft = not dspark_config.require_markov()
         self.gamma = int(dspark_config.resolve_gamma(default=self.block_size))
@@ -609,6 +615,26 @@ class DSparkDraftMixin:
             hidden = hidden / self.logits_mup_width_multiplier
         local_logits = project_through_lm_head(hidden, self.lm_head)
         base_logits = gather_and_crop_vocab(local_logits, self.lm_head)
+        out_mult = getattr(self, "logits_output_multiplier", 1.0)
+        if out_mult == 1.0:
+            out_mult = getattr(self.draft_config, "output_multiplier", 1.0)
+        if out_mult is not None and float(out_mult) != 1.0:
+            base_logits.mul_(float(out_mult))
+        softcap = getattr(self, "logits_final_softcapping", None)
+        if softcap is None:
+            softcap = getattr(self.draft_config, "final_logit_softcapping", None)
+        if softcap is not None:
+            cap = float(softcap)
+            if base_logits.is_cuda:
+                from sglang.srt.layers.logits_processor import fused_softcap
+
+                if not base_logits.is_contiguous():
+                    base_logits = base_logits.contiguous()
+                fused_softcap(base_logits, cap)
+            else:
+                base_logits = (
+                    (base_logits.float() / cap).tanh().mul(cap).to(base_logits.dtype)
+                )
         return base_logits, None
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):

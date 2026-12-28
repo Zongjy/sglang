@@ -778,7 +778,7 @@ class ModelConfig:
         if (
             is_draft_model
             and self.speculative_algorithm == "DSPARK"
-            and self.hf_config.architectures[0] == "DFlashDraftModel"
+            and self.hf_config.architectures[0] in ("DFlashDraftModel", "MuseGlimmerAssistantModel")
         ):
             from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 

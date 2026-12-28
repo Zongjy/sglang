@@ -1036,50 +1036,66 @@ class DFlashWorkerV2(BaseSpecWorker):
             need_min_p_sampling=False,
             vocab_size=vocab_size,
         )
-        candidates = torch.zeros((bs, block_size), dtype=torch.int64, device=device)
-        target_logits = torch.zeros(
-            (bs * block_size, vocab_size), dtype=torch.float32, device=device
-        )
-
-        # Size the process-lifetime chain buffers before anything borrows. The
-        # cache is keyed on device index, so pass the resolved device, not "cuda".
-        _get_or_create_chain_verify_buffers(
-            bs=bs, draft_token_num=block_size, device=target_logits.device
-        )
-        # One unborrowed pass, so any workspace a kernel caches for the process
-        # lifetime lands outside graph storage and off the measured peak.
-        with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
-            self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
-            )
-
-        borrowing = graph_pool_borrow_enabled()
+        candidates = None
+        target_logits = None
         try:
-            peak_bytes = self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
+            candidates = torch.zeros((bs, block_size), dtype=torch.int64, device=device)
+            target_logits = torch.zeros(
+                (bs * block_size, vocab_size), dtype=torch.float32, device=device
             )
+
+            # Size the process-lifetime chain buffers before anything borrows. The
+            # cache is keyed on device index, so pass the resolved device, not "cuda".
+            _get_or_create_chain_verify_buffers(
+                bs=bs, draft_token_num=block_size, device=target_logits.device
+            )
+            # One unborrowed pass, so any workspace a kernel caches for the process
+            # lifetime lands outside graph storage and off the measured peak.
+            with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
+                self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+
+            borrowing = graph_pool_borrow_enabled()
+            try:
+                peak_bytes = self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+            except torch.OutOfMemoryError:
+                if not borrowing:
+                    raise
+                reason = (
+                    "DFLASH sampling rehearsal exhausted graph-pool memory for the "
+                    f"{bs}x{block_size}x{vocab_size} verify probability matrices"
+                )
+                logger.warning(
+                    "Graph pool %s; disabling borrowing and reserving the measured "
+                    "headroom in the post-capture KV sizing instead",
+                    reason,
+                )
+                disable_graph_pool_borrow(reason)
+                peak_bytes = self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
         except torch.OutOfMemoryError:
-            if not borrowing:
-                raise
-            reason = (
-                "DFLASH sampling rehearsal exhausted graph-pool memory for the "
-                f"{bs}x{block_size}x{vocab_size} verify probability matrices"
-            )
             logger.warning(
-                "Graph pool %s; disabling borrowing and reserving the measured "
-                "headroom in the post-capture KV sizing instead",
-                reason,
+                "DFLASH sampling rehearsal skipped due to OOM at bs=%d block_size=%d "
+                "vocab_size=%d; falling back to model_runner.prewarm_sampling()",
+                bs,
+                block_size,
+                vocab_size,
             )
-            disable_graph_pool_borrow(reason)
-            peak_bytes = self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
-            )
+            target_logits = None
+            candidates = None
+            sampling_info = None
+            torch.cuda.empty_cache()
+            return self.model_runner.prewarm_sampling()
 
         sampling_input_bytes = target_logits.numel() * target_logits.element_size()
         result = SamplingPrewarmResult(

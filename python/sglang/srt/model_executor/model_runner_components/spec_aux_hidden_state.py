@@ -25,10 +25,12 @@ _MUSE_LAYER_OUTPUT_DRAFT_ARCHITECTURES = frozenset(
 
 def _map_muse_target_layer_ids(*, target_hf_config, draft_hf_config, layer_ids):
     architectures = getattr(draft_hf_config, "architectures", None) or []
+    draft_model_type = getattr(draft_hf_config, "model_type", None)
     uses_layer_outputs = getattr(
         target_hf_config, "model_type", None
-    ) == "muse_glimmer" and bool(
-        _MUSE_LAYER_OUTPUT_DRAFT_ARCHITECTURES.intersection(architectures)
+    ) == "muse_glimmer" and (
+        bool(_MUSE_LAYER_OUTPUT_DRAFT_ARCHITECTURES.intersection(architectures))
+        or draft_model_type == "muse_glimmer_assistant"
     )
     return [i + 1 for i in layer_ids] if uses_layer_outputs else layer_ids
 
@@ -178,14 +180,6 @@ def _resolve_dflash_aux_hidden_state(
             draft_num_layers=int(draft_num_layers),
         )
 
-        # These Muse drafts use HF layer-output ids, while the Muse target captures
-        # before each layer. Legacy Muse drafts already store layer-input ids.
-        target_layer_ids = _map_muse_target_layer_ids(
-            target_hf_config=model_config.hf_config,
-            draft_hf_config=draft_model_config.hf_config,
-            layer_ids=target_layer_ids,
-        )
-
         if spec_algorithm.is_dspark():
             from sglang.srt.speculative.dspark_components.dspark_config import (
                 parse_dspark_draft_config,
@@ -198,6 +192,14 @@ def _resolve_dflash_aux_hidden_state(
             # validates both independent and Markov draft configurations.
             if dspark_draft_config.target_layer_ids is not None:
                 target_layer_ids = list(dspark_draft_config.target_layer_ids)
+
+        # These Muse drafts use HF layer-output ids, while the Muse target captures
+        # before each layer. Legacy Muse drafts already store layer-input ids.
+        target_layer_ids = _map_muse_target_layer_ids(
+            target_hf_config=model_config.hf_config,
+            draft_hf_config=draft_model_config.hf_config,
+            layer_ids=target_layer_ids,
+        )
 
         config.dflash_use_aux_hidden_state = True
         config.dflash_draft_num_layers = int(draft_num_layers)

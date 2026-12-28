@@ -887,13 +887,13 @@ class SWAChunkCapPoolConfigurator(HybridSWAPoolConfigurator):
                 int((available_bytes - fixed_swa_bytes) // full_cell_size) // page_size
             ) * page_size
         if full_tokens <= 0:
-            raise RuntimeError(
+            logger.warning(
                 f"SWA pool cap ({swa_tokens} tokens, "
                 f"{fixed_swa_bytes / (1 << 30):.2f} GiB) leaves no room for the full "
-                f"KV pool within the available {available_bytes / (1 << 30):.2f} GiB. "
-                f"Reduce --max-running-requests, lower SGLANG_SWA_EVICTION_INTERVAL, "
-                f"or increase --mem-fraction-static."
+                f"KV pool within the available {available_bytes / (1 << 30):.2f} GiB; "
+                f"falling back to ratio-based HybridSWAPoolConfigurator."
             )
+            return super().calculate_pool_sizes(available_bytes, page_size)
         return MemoryPoolConfig(
             max_total_num_tokens=full_tokens,
             full_max_total_num_tokens=full_tokens,

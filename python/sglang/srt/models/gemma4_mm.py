@@ -268,8 +268,11 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         else:
             self.lm_head = PPMissingLayer()
 
-        # Create logits processor for the multimodal model
-        self.logits_processor = LogitsProcessor(config.text_config)
+        # Create logits processor for the multimodal model.
+        # When tied to the unsharded nn.Embedding, each TP rank already holds full vocab logits.
+        self.logits_processor = LogitsProcessor(
+            config.text_config, skip_all_gather=self.lm_head_is_tied
+        )
         self.capture_aux_hidden_states = False
 
         self.post_init()

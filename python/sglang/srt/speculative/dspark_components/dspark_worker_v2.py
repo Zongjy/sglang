@@ -193,6 +193,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.draft_model.logits_mup_width_multiplier = getattr(
             target_model_config.hf_text_config, "logits_mup_width_multiplier", None
         )
+        draft_cfg = getattr(self.draft_model, "draft_config", None)
+        self.draft_model.logits_output_multiplier = float(
+            getattr(draft_cfg, "output_multiplier", 1.0) if draft_cfg is not None else 1.0
+        )
+        self.draft_model.logits_final_softcapping = (
+            getattr(draft_cfg, "final_logit_softcapping", None) if draft_cfg is not None else None
+        )
         self._target_is_mambaish = mambaish_config(target_model_config) is not None
         runtime_config = resolve_runtime_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config,
