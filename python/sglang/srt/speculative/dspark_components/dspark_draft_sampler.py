@@ -95,7 +95,7 @@ class DsparkDraftSampler:
         self.exp_noise = None
         self.corrected_out = None
         if folded_sampling:
-            vocab = int(model.lm_head.org_vocab_size)
+            vocab = int(getattr(model.lm_head, "org_vocab_size", model.lm_head.weight.shape[0]))
             self.temperatures = torch.ones(
                 (max_bs,), dtype=torch.float32, device=device
             )
