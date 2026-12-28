@@ -239,7 +239,7 @@ def _resolve_folded_sampling(
         return False
     if mode == DsparkFoldedSampling.FORCE:
         return True
-    vocab = int(model.lm_head.org_vocab_size)
+    vocab = int(getattr(model.lm_head, "org_vocab_size", model.lm_head.weight.shape[0]))
     noise_rows = (
         max_bs * gamma
         if isinstance(model.markov_head, IndependentDraftHead)
