@@ -1,4 +1,6 @@
 import logging
+import time
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import Callable, Optional, Protocol, runtime_checkable
@@ -410,6 +412,11 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._forced_budget_frac: Optional[float] = None
         self._need_mamba_verify_commit = False
+        self._sps_records = (
+            deque(maxlen=200_000) if envs.SGLANG_DSPARK_ENABLE_SPS_RECORD.get() else None
+        )
+        self._sps_prev_stamp: Optional[float] = None
+        self._sps_forward_ct = 0
 
         if self._is_pd_prefill and not self._draft_is_moe:
             self.draft_model.prune_to_ctx_kv_injection()
@@ -613,10 +620,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         }
 
     def dump_info_records(self) -> Optional[dict]:
-        return None
+        if self._sps_records is None:
+            return None
+        return {
+            "mode": self._verify_planner.mode_value,
+            "gamma": self.gamma,
+            "verify_num_draft_tokens": self.verify_num_draft_tokens,
+            "simulate_acc_len": (
+                self._simulate_acc_len if self._simulate_acc_len > 0 else None
+            ),
+            "components": ["core", "step_cpu_time"],
+            "records": list(self._sps_records),
+        }
 
     def clear_info_records(self) -> None:
-        pass
+        if self._sps_records is not None:
+            self._sps_records.clear()
+        self._sps_prev_stamp = None
 
     def validate_tree_profile_case(self, config) -> None:
         if self._tree_decoder is None:
@@ -1179,6 +1199,29 @@ class DSparkWorkerV2(BaseSpecWorker):
                 run_compact=run_compact,
             )
         logits_output.hidden_states = None
+
+        if self._sps_records is not None:
+            now = time.perf_counter()
+            step_cpu_ms = (
+                (now - self._sps_prev_stamp) * 1000.0
+                if self._sps_prev_stamp is not None
+                else None
+            )
+            self._sps_prev_stamp = now
+            self._sps_forward_ct += 1
+            num_verify_tokens = (
+                int(layout.verify_lens[:bs].sum().item())
+                if layout is not None
+                else int(bs * verify_window)
+            )
+            self._sps_records.append(
+                {
+                    "forward_ct": self._sps_forward_ct,
+                    "num_running_reqs": int(bs),
+                    "num_verify_tokens": num_verify_tokens,
+                    "step_cpu_ms": step_cpu_ms,
+                }
+            )
 
         next_draft_input = make_next_draft_input(
             bonus_tokens=accept.bonus,
