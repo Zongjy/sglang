@@ -116,8 +116,8 @@ def plot_throughput_per_gpu(args, datasets, labels):
     if drawn:
         add_shared_legend(fig, axes, footer_inches=footer_inches)
         price_note = (
-            f"Cost-normalized (preset={preset}): Target=${target_price:.2f}/hr, "
-            f"Draft=${draft_price:.2f}/hr."
+            f"Cost-normalized (preset={preset}): Target=\\${target_price:.2f}/hr, "
+            f"Draft=\\${draft_price:.2f}/hr."
         )
         tps_note = "TPS = 1 / mean TPOT."
         if args.windowed:
