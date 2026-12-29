@@ -3,7 +3,7 @@
 
 TPS = 1 / mean_tpot_s (decode speed, excluding TTFT and client queueing).
 Throughput/GPU uses the recorded device count or the equivalent count set by --weight.
-Total throughput (throughput.pdf) is output token/s for the recorded measurement window.
+Total throughput (bsz_throughput.pdf) is output token/s for the recorded measurement window.
 Each method's curve connects measured batch/concurrency points without fitting.
 Colors and markers identify methods; all batch sizes use the same method marker.
 TBO methods use dashed lines. All other methods use solid lines.
@@ -186,6 +186,33 @@ def nonnegative_number(value):
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"expected a nonnegative finite number, got {value!r}")
     return number
+
+
+# Vast.ai public on-demand median hourly GPU rental prices (USD/GPU-hr).
+GPU_COST_PRESETS = {
+    "4090-a10": (0.44, 0.24, "RTX 4090 ($0.44/hr) + A10 ($0.24/hr)"),
+    "4090-48g-a10": (0.60, 0.24, "RTX 4090-48GB ($0.60/hr) + A10 ($0.24/hr)"),
+    "pro6000-a10": (1.57, 0.24, "RTX PRO 6000 S ($1.57/hr) + A10 ($0.24/hr)"),
+}
+
+
+def resolve_gpu_prices(args):
+    preset = getattr(args, "gpu_preset", "auto")
+    if preset == "auto":
+        hint = str(args.csv_path).lower()
+        if any(k in hint for k in ("pro6000", "122b", "coder-next", "27b", "muse-glimmer", "gemma4-31b", "probe_qwen3.5-35b-a3b")):
+            preset = "pro6000-a10"
+        else:
+            preset = "4090-a10"
+    base_target, base_draft, _ = GPU_COST_PRESETS[preset]
+    target_price = args.target_gpu_price if args.target_gpu_price is not None else base_target
+    draft_price = args.draft_gpu_price if args.draft_gpu_price is not None else base_draft
+    return target_price, draft_price, preset
+
+
+def is_remote_draft_label(label):
+    parts = set(canonical_label(label).lower().split("+"))
+    return bool(parts & {"tbo", "sbo-spectre", "ssd", "minedraft", "psd"}) or "sbo-spectre" in label.lower()
 
 
 def gpu_count(args, dataset, label, row):
@@ -507,7 +534,7 @@ def plot_load_metric(args, datasets, labels, column, ylabel, name, *, scale=1,
 def plot_throughput(args, datasets, labels):
     """Total output throughput per load point, without GPU normalization."""
     plot_load_metric(args, datasets, labels, "throughput_tok_s",
-                     f"{args.throughput_name} (token/s)", "throughput")
+                     f"{args.throughput_name} (token/s)", "bsz_throughput")
 
 
 def plot_goodput(args, datasets, labels):
@@ -616,6 +643,24 @@ def prepare_plots(argv=None, *, frontier_only=False):
         "--weight", metavar="METHOD=W", action="append", default=[],
         help="throughput/GPU only: method or glob and hardware weight relative to the "
              "target group; divide total throughput by --target-gpus times W (repeatable)",
+    )
+    parser.add_argument(
+        "--gpu-preset",
+        choices=("auto", *GPU_COST_PRESETS.keys()),
+        default="auto",
+        help="public GPU hourly price preset for cost-normalized TPS-throughput plot (default: auto)",
+    )
+    parser.add_argument(
+        "--target-gpu-price",
+        type=positive_number,
+        default=None,
+        help="override target GPU hourly rental price in USD/hr for cost normalization",
+    )
+    parser.add_argument(
+        "--draft-gpu-price",
+        type=positive_number,
+        default=None,
+        help="override draft GPU hourly rental price in USD/hr for cost normalization",
     )
     parser.add_argument(
         "--gpu-count",
