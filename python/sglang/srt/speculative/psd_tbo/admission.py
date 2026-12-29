@@ -10,7 +10,8 @@ from sglang.srt.managers.min_free_slots_delayer import (
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.chunk_cache import ChunkCache
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.chunk_cache import ChunkCache, SWAChunkCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 
@@ -49,12 +50,18 @@ class PrefillAdmission:
 
     def __init__(self, runner, chunk_size, max_prefill_tokens, max_requests=None):
         self.allocator = runner.token_to_kv_pool_allocator
-        self.cache = ChunkCache(CacheInitParams(
+        cache_params = CacheInitParams(
             disable=True,
             req_to_token_pool=runner.req_to_token_pool,
             token_to_kv_pool_allocator=self.allocator,
             page_size=1,
-        ))
+            sliding_window_size=getattr(runner, "sliding_window_size", None),
+            chunked_prefill_size=chunk_size,
+        )
+        if isinstance(self.allocator, SWATokenToKVPoolAllocator):
+            self.cache = SWAChunkCache(cache_params)
+        else:
+            self.cache = ChunkCache(cache_params)
         self.chunk_size = chunk_size
         self.max_prefill_tokens = max_prefill_tokens
         self.max_requests = max_requests
