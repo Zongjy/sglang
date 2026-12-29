@@ -250,7 +250,7 @@ class NativeExecutor:
         target_cfg = json.loads((target_path / "config.json").read_text())
         target_attn_backend = (
             "triton"
-            if target_cfg.get("model_type") in ("gemma4", "gemma4_text", "muse_glimmer", "muse_glimmer_text")
+            if target_cfg.get("model_type") in ("gemma4", "gemma4_text", "muse_glimmer", "muse_glimmer_text", "gpt_oss")
             else "flashinfer"
         )
         draft_attn_backend = "flashinfer"
