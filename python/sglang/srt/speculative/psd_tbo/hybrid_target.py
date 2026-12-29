@@ -16,7 +16,7 @@ def hybrid_target_options(checkpoint, args, *, optimized=True):
         return {}
     if model_type in {"muse_glimmer", "muse_glimmer_text"}:
         return dict(language_model_only=True) if "vision_config" in config else {}
-    if model_type not in {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"}:
+    if model_type not in {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text", "qwen3_next"}:
         raise ValueError(f"unsupported PSD target model_type: {model_type!r}")
     if (
         not optimized

@@ -288,6 +288,16 @@ def _is_muse_glimmer_model(path):
         return False
 
 
+def _has_vision_config(path):
+    cfg_path = Path(path) / "config.json"
+    if not cfg_path.is_file():
+        return "qwen3.5" in str(path).lower()
+    try:
+        return "vision_config" in json.loads(cfg_path.read_text())
+    except (OSError, ValueError):
+        return False
+
+
 def _server_command(method, settings, concurrency):
     inherited = os.environ.get("PYTHONPATH")
     is_gemma4 = _is_gemma4_model(settings.target_model)
@@ -352,9 +362,10 @@ def _server_command(method, settings, concurrency):
             "--linear-attn-prefill-backend", "triton",
             "--linear-attn-decode-backend", "triton",
             "--mamba-ssm-dtype", "float32",
-            "--language-only",
             "--disable-custom-all-reduce",
         ]
+        if _has_vision_config(settings.target_model):
+            argv.append("--language-only")
         if "--speculative-algorithm" in method.args:
             argv += [
                 "--enable-linear-replayssm-spec",
