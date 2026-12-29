@@ -298,6 +298,18 @@ def _is_gpt_oss_model(path):
         return False
 
 
+def _has_large_context(path, threshold=65536):
+    cfg_path = Path(path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text())
+        mpe = cfg.get("max_position_embeddings") or cfg.get("text_config", {}).get("max_position_embeddings") or 0
+        return int(mpe) >= threshold
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _has_vision_config(path):
     cfg_path = Path(path) / "config.json"
     if not cfg_path.is_file():
@@ -357,7 +369,7 @@ def _server_command(method, settings, concurrency):
         argv += ["--cuda-graph-bs-decode", *(str(b) for b in tiers)]
     if settings.chunked_prefill_size is not None:
         argv += ["--chunked-prefill-size", str(settings.chunked_prefill_size)]
-    if (settings.gdn_replayssm or is_gemma4 or is_muse_glimmer or is_gpt_oss) and "--context-length" not in method.args:
+    if (settings.gdn_replayssm or is_gemma4 or is_muse_glimmer or is_gpt_oss or _has_large_context(settings.target_model)) and "--context-length" not in method.args:
         # Cap Triton cuda_graph_kv_indices (max_num_tokens * max_context_len * 8 B)
         # to the workload context bound instead of 128K-256K default (saves ~4-8 GiB).
         native_ctx = max(
