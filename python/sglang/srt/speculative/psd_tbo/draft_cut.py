@@ -463,6 +463,8 @@ class OnlineDraftCutController:
         committed: float,
         paired: bool,
         include_aux: bool,
+        peer_verify_ms: float | None = None,
+        peer_draft_ms: float | None = None,
     ):
         self.stats["steps"] += 1
         avg_lens = [self.request_avg_len(req) for req in requests]
@@ -490,20 +492,23 @@ class OnlineDraftCutController:
         )
         aux_ms = float(getattr(cost, "aux_post_ms", 0.0)) if include_aux else 0.0
         if paired:
-            known = [v for v in avg_lens if v >= 0.0]
-            mean_v = (sum(known) / len(known)) if known else 1.0
-            p_est = 0
-            for v, lim in zip(avg_lens, limits):
-                lim_i = int(lim)
-                if lim_i <= 0:
-                    continue
-                eff = v if v >= 0.0 else mean_v
-                p_est += min(lim_i, max(1, int(math.ceil(max(0.0, eff)))))
-            v_expected = verify_grid[-1][1]
-            for k_grid, v_ms_grid, _ in verify_grid:
-                if k_grid >= p_est:
-                    v_expected = float(v_ms_grid)
-                    break
+            if peer_verify_ms is not None and peer_verify_ms > 0.0:
+                v_expected = float(peer_verify_ms)
+            else:
+                known = [v for v in avg_lens if v >= 0.0]
+                mean_v = (sum(known) / len(known)) if known else 1.0
+                p_est = 0
+                for v, lim in zip(avg_lens, limits):
+                    lim_i = int(lim)
+                    if lim_i <= 0:
+                        continue
+                    eff = v if v >= 0.0 else mean_v
+                    p_est += min(lim_i, max(1, int(math.ceil(max(0.0, eff)))))
+                v_expected = verify_grid[-1][1]
+                for k_grid, v_ms_grid, _ in verify_grid:
+                    if k_grid >= p_est:
+                        v_expected = float(v_ms_grid)
+                        break
             if (dense_draft_ms + aux_ms) <= v_expected:
                 self.stats["dense_verify_bound_steps"] += 1
                 return None
@@ -515,6 +520,8 @@ class OnlineDraftCutController:
             draft_base_ms=draft_base_ms,
             dense_head_ms=dense_head_ms,
             paired=bool(paired),
+            peer_verify_ms=peer_verify_ms,
+            peer_draft_ms=peer_draft_ms,
         )
 
     def snapshot_summary(self) -> dict:

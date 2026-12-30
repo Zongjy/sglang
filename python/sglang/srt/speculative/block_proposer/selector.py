@@ -802,6 +802,8 @@ class SelectorBlockProposer:
         verify_grid: list,
         paired: bool = False,
         draft_base_ms: float = 0.0,
+        peer_verify_ms: Optional[float] = None,
+        peer_draft_ms: Optional[float] = None,
         sampling=None,
         temperatures: Optional[torch.Tensor] = None,
         greedy_mask: Optional[torch.Tensor] = None,
@@ -908,6 +910,8 @@ class SelectorBlockProposer:
                 head_p_ms=head_p_ms,
                 paired=paired,
                 draft_base_ms=draft_base_ms,
+                peer_verify_ms=peer_verify_ms,
+                peer_draft_ms=peer_draft_ms,
             )
             if best_cap_r > 0 and best_eff_r > 0:
                 cap_r = best_cap_r

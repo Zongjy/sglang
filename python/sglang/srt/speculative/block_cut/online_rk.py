@@ -207,6 +207,8 @@ def select_online_rk_exact(
     *,
     paired: bool = False,
     draft_base_ms: float = 0.0,
+    peer_verify_ms: Optional[float] = None,
+    peer_draft_ms: Optional[float] = None,
 ) -> tuple[int, int, int]:
     """Fully vectorized exact closed-form swap-gain grid search over (R, K) (~0.15 ms on GPU)."""
     device = a_vals.device
@@ -264,16 +266,28 @@ def select_online_rk_exact(
 
     draft_ms_t = float(draft_base_ms) + float(head_p_ms) + r_ms_t
     if paired:
-        cycle_ms = torch.maximum(
-            v_ms_t[:, None], draft_ms_t[None, :] + ov_t[:, None]
-        ).clamp_min(1e-4)
-    else:
-        cycle_ms = (v_ms_t[:, None] + draft_ms_t[None, :]).clamp_min(1e-4)
-
-    if paired:
-        free_draft = (draft_ms_t[None, :] + ov_t[:, None]) <= v_ms_t[:, None]
+        if peer_verify_ms is not None and peer_verify_ms > 0.0:
+            cur_half = torch.maximum(
+                torch.full_like(draft_ms_t, float(peer_verify_ms)),
+                draft_ms_t,
+            )[None, :]
+            if peer_draft_ms is not None and peer_draft_ms > 0.0:
+                next_draft = torch.full(
+                    (1, num_r), float(peer_draft_ms), dtype=torch.float32, device=device
+                )
+            else:
+                next_draft = draft_ms_t[None, :]
+            next_half = torch.maximum(v_ms_t[:, None], next_draft + ov_t[:, None])
+            cycle_ms = (0.5 * (cur_half + next_half)).clamp_min(1e-4)
+            free_draft = (draft_ms_t[None, :] <= float(peer_verify_ms)).expand(num_k, num_r)
+        else:
+            cycle_ms = torch.maximum(
+                v_ms_t[:, None], draft_ms_t[None, :] + ov_t[:, None]
+            ).clamp_min(1e-4)
+            free_draft = (draft_ms_t[None, :] + ov_t[:, None]) <= v_ms_t[:, None]
         tie = torch.where(free_draft, 1e-6 * eff_r_t[None, :].float(), -1e-6 * r_ms_t[None, :])
     else:
+        cycle_ms = (v_ms_t[:, None] + draft_ms_t[None, :]).clamp_min(1e-4)
         tie = -1e-6 * r_ms_t[None, :]
     tps = exp_mat / cycle_ms + tie
     flat_best = int(tps.reshape(-1).argmax().item())
@@ -297,6 +311,8 @@ def project_online_draft_cut(
     legal_total: Optional[int] = None,
     paired: bool = False,
     draft_base_ms: float = 0.0,
+    peer_verify_ms: Optional[float] = None,
+    peer_draft_ms: Optional[float] = None,
     impute: str = "mean",
     plateau_tol: float = 0.05,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
@@ -360,6 +376,8 @@ def project_online_draft_cut(
             head_p_ms=head_p_ms,
             paired=paired,
             draft_base_ms=draft_base_ms,
+            peer_verify_ms=peer_verify_ms,
+            peer_draft_ms=peer_draft_ms,
         )
         if best_cap_r > 0 and best_eff_r > 0:
             cap_r = best_cap_r

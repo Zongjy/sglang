@@ -53,7 +53,14 @@ def new_scheduler(
     executor = Executor()
     executor.runner, executor.args = runner, args
     executor.forward, executor.release = forward, releases.extend
-    s = TwoMicroBatchScheduler(executor, None, args, 0, NS(put=emitted.append))
+    def _record_event(ev):
+        if ev.get("type") == "tokens_batch":
+            for rid, delta, meta in ev["items"]:
+                emitted.append(dict(type="tokens", rid=rid, output_ids=delta, meta_info=meta))
+        else:
+            emitted.append(ev)
+
+    s = TwoMicroBatchScheduler(executor, None, args, 0, NS(put=_record_event))
     s.prefill_admission = PrefillAdmission(runner, chunk, 1024)
     s.calls, s.releases, s.emitted = calls, releases, emitted
     s.enqueue = lambda rid, tokens, limit=8: s.controls(

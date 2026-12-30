@@ -80,6 +80,7 @@ class VerifyWorkspace:
         self.device, self.window = device, window
         self.host_metadata = torch.empty((max_batch, 2), dtype=torch.int32,
                                          pin_memory=True)
+        self._host_meta_np = self.host_metadata.numpy()
         self.metadata = torch.empty((max_batch, 2), dtype=torch.int32, device=device)
         self.record = torch.empty((max_batch, window + 3), dtype=torch.int64,
                                   device=device)
@@ -88,11 +89,12 @@ class VerifyWorkspace:
 
     def prepare(self, candidates, keep):
         batch = len(keep)
-        offset, entries = 0, []
-        for count in keep:
-            entries.append((count, offset))
+        offset = 0
+        host_np = self._host_meta_np
+        for idx, count in enumerate(keep):
+            host_np[idx, 0] = count
+            host_np[idx, 1] = offset
             offset += count
-        self.host_metadata[:batch].copy_(torch.tensor(entries, dtype=torch.int32))
         self.metadata[:batch].copy_(self.host_metadata[:batch], non_blocking=True)
         tokens = torch.empty(offset, device=self.device, dtype=torch.int64)
         _flatten_candidates[(batch,)](

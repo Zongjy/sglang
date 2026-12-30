@@ -352,6 +352,8 @@ class RemoteDraftExecutor(NativeExecutor):
                 draft_cut_base_ms=message.get("draft_cut_base_ms", 0.0),
                 draft_cut_dense_head_ms=message.get("draft_cut_dense_head_ms"),
                 draft_cut_paired=message.get("draft_cut_paired", False),
+                draft_cut_peer_verify_ms=message.get("draft_cut_peer_verify_ms"),
+                draft_cut_peer_draft_ms=message.get("draft_cut_peer_draft_ms"),
                 wire_bin=wire_bin,
                 sampling=sampling,
             )
@@ -369,6 +371,7 @@ class RemoteDraftExecutor(NativeExecutor):
                 probe_priors=None, draft_cut_mode=None, probe_avg_lens=None,
                 draft_cut_verify_grid=None, draft_cut_base_ms=0.0,
                 draft_cut_dense_head_ms=None, draft_cut_paired=False,
+                draft_cut_peer_verify_ms=None, draft_cut_peer_draft_ms=None,
                 wire_bin=False, sampling=None):
         from .cuda_graph import project_bounded_draft_cut
 
@@ -503,6 +506,8 @@ class RemoteDraftExecutor(NativeExecutor):
                     verify_grid=draft_cut_verify_grid or [],
                     paired=bool(draft_cut_paired),
                     draft_base_ms=float(draft_cut_base_ms),
+                    peer_verify_ms=draft_cut_peer_verify_ms,
+                    peer_draft_ms=draft_cut_peer_draft_ms,
                     sampling=sampling,
                 )
                 pilot = proposal.pilot_rows
@@ -586,6 +591,8 @@ class RemoteDraftExecutor(NativeExecutor):
                     legal_total=online_legal_total,
                     paired=bool(draft_cut_paired),
                     draft_base_ms=float(draft_cut_base_ms),
+                    peer_verify_ms=draft_cut_peer_verify_ms,
+                    peer_draft_ms=draft_cut_peer_draft_ms,
                 )
             else:
                 limits, _ = cut_geometry.unbind()

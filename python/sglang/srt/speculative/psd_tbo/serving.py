@@ -75,6 +75,13 @@ class Frontend:
                 channel = self.active.get(event["rid"])
                 if channel is not None:
                     channel.put_nowait(event)
+            elif kind == "tokens_batch":
+                for rid, delta_ids, meta in event["items"]:
+                    channel = self.active.get(rid)
+                    if channel is not None:
+                        channel.put_nowait(
+                            dict(type="tokens_delta", delta_ids=delta_ids, meta_info=meta)
+                        )
 
     def app(self):
         @asynccontextmanager
@@ -183,8 +190,11 @@ class Frontend:
                 )
             )
 
+            is_stream = bool(body.get("stream", False))
+
             async def outputs():
                 finished = False
+                accumulated_ids = []
                 try:
                     while True:
                         event = await channel.get()
@@ -192,11 +202,20 @@ class Frontend:
                             raise RuntimeError(event["error"])
                         meta = event["meta_info"]
                         finished = meta["finish_reason"] is not None
+                        if event["type"] == "tokens_delta":
+                            accumulated_ids.extend(event["delta_ids"])
+                            if not is_stream and not finished:
+                                continue
+                            out_ids = list(accumulated_ids)
+                        else:
+                            out_ids = event["output_ids"]
+                            if not is_stream and not finished:
+                                continue
                         text = self.tokenizer.decode(
-                            event["output_ids"], skip_special_tokens=True
+                            out_ids, skip_special_tokens=True
                         )
                         yield dict(
-                            text=text, output_ids=event["output_ids"], meta_info=meta
+                            text=text, output_ids=out_ids, meta_info=meta
                         )
                         if finished:
                             break

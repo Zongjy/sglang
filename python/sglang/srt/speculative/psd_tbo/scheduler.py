@@ -625,6 +625,17 @@ class TwoMicroBatchScheduler:
             candidates = torch.tensor(
                 tokens, device=self.executor.device, dtype=torch.int64
             )
+        if (
+            self.rank != 0
+            and "prepared_verify" not in response
+            and "cut_decision" in response
+            and getattr(self, "async_overlap", None) is not None
+            and hasattr(self.executor, "stage_verify")
+            and getattr(self.executor, "lane_workspaces", None) is not None
+        ):
+            response["prepared_verify"] = self.executor.stage_verify(
+                lane, candidates, response["cut_decision"]["keep"]
+            )
         if "prepared_verify" in response:
             self.stats["aux_staged_steps"] += 1
         self.ready[lane] = response, candidates
@@ -1072,6 +1083,28 @@ class TwoMicroBatchScheduler:
                 if bs > 0 and batch.get("packet") and batch["packet"].get("counts")
                 else 1.0
             )
+            peer_verify_ms = None
+            peer_draft_ms = None
+            peer_lane = 1 - lane
+            if eff_paired and len(self.ready) > peer_lane and self.ready[peer_lane] is not None:
+                peer_resp = self.ready[peer_lane][0]
+                peer_dec = peer_resp.get("cut_decision") if isinstance(peer_resp, dict) else None
+                if peer_dec is not None and peer_dec.get("estimated_verify_ms") is not None:
+                    peer_verify_ms = float(peer_dec["estimated_verify_ms"])
+                if cost is not None and self.batches[peer_lane] is not None:
+                    peer_geom = self.draft_geometry(peer_lane)
+                    peer_plan = (
+                        self._last_draft_plan[peer_lane]
+                        if hasattr(self, "_last_draft_plan") and len(self._last_draft_plan) > peer_lane
+                        else None
+                    )
+                    peer_draft_ms = float(
+                        cost.predict_draft(
+                            *peer_geom,
+                            draft_plan=peer_plan,
+                            include_aux=(getattr(self, "async_overlap", None) == "on"),
+                        )
+                    )
             online = controller.plan_online_step(
                 bs,
                 limits,
@@ -1081,6 +1114,8 @@ class TwoMicroBatchScheduler:
                 committed=committed,
                 paired=(eff_paired and os.environ.get("SGLANG_PSD_OBJECTIVE", "").strip().lower() != "serial_sum"),
                 include_aux=(getattr(self, "async_overlap", None) == "on"),
+                peer_verify_ms=peer_verify_ms,
+                peer_draft_ms=peer_draft_ms,
             )
             packet["draft_cut_budget"] = [0, 0]
             packet["draft_cut_k"] = 0
@@ -1093,6 +1128,10 @@ class TwoMicroBatchScheduler:
                 packet["draft_cut_base_ms"] = float(online["draft_base_ms"])
                 packet["draft_cut_dense_head_ms"] = float(online["dense_head_ms"])
                 packet["draft_cut_paired"] = bool(online["paired"])
+                if online.get("peer_verify_ms") is not None:
+                    packet["draft_cut_peer_verify_ms"] = float(online["peer_verify_ms"])
+                if online.get("peer_draft_ms") is not None:
+                    packet["draft_cut_peer_draft_ms"] = float(online["peer_draft_ms"])
             return
         plan, k_ref, priors, is_probe, probe_reason = controller.plan_step(
             bs,
@@ -1259,17 +1298,26 @@ class TwoMicroBatchScheduler:
         self.batches[lane] = select_batch(batch, keep)
 
     def emit_tokens(self, lane, phase_ms=None):
+        if self.rank != 0:
+            return
         batch = self.batches[lane]
+        items = []
+        window = self.executor.window
         for i, slot in enumerate(batch["ids"]):
             request = self.members[slot]
-            if request["rid"] in self.cancelled:
+            rid = request["rid"]
+            if rid in self.cancelled:
                 continue
             output = batch["output"][i]
-            if len(output) > request["limit"]:
+            out_len = len(output)
+            if out_len > request["limit"]:
                 raise RuntimeError("decoder exceeded max_new_tokens")
+            prev_len = request.get("emitted_len", 0)
+            delta = output[prev_len:]
+            request["emitted_len"] = out_len
             count = request["verify_ct"]
             meta = dict(
-                completion_tokens=len(output),
+                completion_tokens=out_len,
                 prompt_tokens=len(request["tokens"]),
                 spec_verify_ct=count,
                 spec_num_correct_drafts=request["correct"],
@@ -1278,26 +1326,21 @@ class TwoMicroBatchScheduler:
                 ),
                 spec_cap_length=request["kept"] / count if count else None,
                 spec_verify_cut_keep_ratio=(
-                    request["kept"] / (count * self.executor.window) if count else None
+                    request["kept"] / (count * window) if count else None
                 ),
                 finish_reason=(
                     {"type": "length", "length": request["limit"]}
-                    if len(output) == request["limit"]
+                    if out_len == request["limit"]
                     else (
-                        {"type": "stop", "length": len(output)}
+                        {"type": "stop", "length": out_len}
                         if request["stopped"]
                         else None
                     )
                 ),
             )
-            self.emit(
-                dict(
-                    type="tokens",
-                    rid=request["rid"],
-                    output_ids=list(output),
-                    meta_info=meta,
-                )
-            )
+            items.append((rid, delta, meta))
+        if items:
+            self.emit(dict(type="tokens_batch", items=items))
 
     def _pop_free_slot(self, lane):
         if self.free[lane]:
@@ -1371,7 +1414,7 @@ class TwoMicroBatchScheduler:
             self.kv_reservations[slot] = reservation
             self.kv_reserved_tokens += reservation
             queued_bytes += request_bytes
-            request.update(verify_ct=0, correct=0, kept=0, stopped=False)
+            request.update(verify_ct=0, correct=0, kept=0, stopped=False, emitted_len=0)
             self.members[slot] = request
             slots.append(slot)
         if not slots:
